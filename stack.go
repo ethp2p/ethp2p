@@ -179,14 +179,6 @@ func (s *Stack) acceptLoop() {
 	}
 }
 
-// handshakenConn is a connection whose HELLOs are exchanged and which has not
-// yet been admitted or rejected.
-type handshakenConn struct {
-	conn  *transport.Conn
-	ctl   *control.Session
-	hello control.PeerHello
-}
-
 // supervise hands a connection that just passed TLS to its peer's supervisor,
 // starting one when needed. From here the supervisor owns the connection: it
 // runs the handshake under ctx (the stack's context for accepted connections,
@@ -225,7 +217,8 @@ func (s *Stack) supervise(ctx context.Context, conn *transport.Conn, result chan
 // GOAWAY_TIMEOUT bounds the GOAWAY write, so the supervisor never waits for
 // it. goAway is false when the peer closed the connection or the underlying QUIC connection ended.
 // done, if given, closes once the connection's traffic is accounted.
-func (s *Stack) closeConn(conn *transport.Conn, ctl *control.Session, code wire.Code, goAway bool, done chan<- struct{}) {
+func (s *Stack) closeConn(ctl *control.Session, code wire.Code, goAway bool, done chan<- struct{}) {
+	conn := ctl.Conn()
 	s.wg.Go(func() {
 		ctl.Close(code, goAway)
 		s.mu.Lock()

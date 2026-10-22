@@ -15,7 +15,7 @@ import (
 
 // goAwayTimeout is GOAWAY_TIMEOUT. It bounds GOAWAY and FIN, so a peer
 // that stops reading cannot stall a connection's release.
-var goAwayTimeout = time.Second
+const goAwayTimeout = time.Second
 
 // Control runs the control protocol for one stack: it owns our HELLO, fixed
 // by New, and opens a Session on each connection.
@@ -70,8 +70,9 @@ type Session struct {
 // the connection, and writes its header and HELLO before returning, so a connection's
 // Session exists only once its HELLO is written and Close may always
 // send GOAWAY. The open and the write both end when ctx ends; the caller
-// gives ctx the HELLO deadline (HELLO_TIMEOUT from the handshake's start). A HELLO is at most MAX_CONTROL_FRAME, so the write blocks only on a
-// peer that grants less stream or connection credit than that.
+// gives ctx the HELLO deadline (HELLO_TIMEOUT from the handshake's start). A
+// HELLO is at most MAX_CONTROL_FRAME, so the write blocks only on a peer that
+// grants less stream or connection credit than that.
 //
 // On failure it releases the connection without GOAWAY, since the peer never read
 // our HELLO, and returns the cause. One code, computed once, both resets a
@@ -114,7 +115,7 @@ func helloWriteCode(ctx context.Context, err error) wire.Code {
 // awaitHello waits until ctx ends for the peer's first unidirectional
 // stream, its control stream, and reads its header and HELLO. The caller
 // gives ctx the same HELLO deadline as openSession. Bidirectional streams
-// stay in transport's queue until the supervisor reads them after admission.
+// stay in transport's queue until the connection is admitted.
 // On failure it releases the connection and returns the cause; transport resets
 // streams still queued with Closing.
 func (s *Session) awaitHello(ctx context.Context) (PeerHello, error) {
@@ -147,8 +148,8 @@ func (s *Session) awaitHello(ctx context.Context) (PeerHello, error) {
 	}
 	s.peer = in
 	s.mu.Unlock()
-	// One context covers the read, so Stack.Close or a cancelled Connect ends
-	// it at once rather than at the HELLO deadline. The deadline itself is
+	// One context covers the read, so the caller cancelling ctx ends it at
+	// once rather than at the HELLO deadline. The deadline itself is
 	// left to the read: its stream deadline ends it at the same instant, and
 	// readFailure classifies it ControlViolation, so the callback must not
 	// win the close race with Closing.
@@ -175,7 +176,8 @@ func (s *Session) awaitHello(ctx context.Context) (PeerHello, error) {
 // which must be GOAWAY. It reports the connection's closing code and whether we
 // still owe the peer a GOAWAY. If the stream ends or fails first,
 // classifyReadError decides. It reports ok false when the stack closed the
-// connection itself or the underlying QUIC connection ended, since then nothing is left to do.
+// connection itself or the underlying QUIC connection ended, since then
+// nothing is left to do.
 func (s *Session) AwaitGoAway() (code wire.Code, goAway, ok bool) {
 	parsed, err := ReadGoAway(s.peer)
 	if err != nil {
@@ -217,10 +219,13 @@ func (s *Session) readFailure(err error) error {
 	return &transport.ConnClosedError{Code: code, Remote: !goAway}
 }
 
+// Conn returns the connection the session runs on.
+func (s *Session) Conn() *transport.Conn { return s.conn }
+
 // Close is the connection's only release: it ends our control stream within
 // GOAWAY_TIMEOUT, writing GOAWAY first when goAway is set, cancels reading
-// the peer's unless the peer closed it, and releases the connection with code. code
-// must be a stack code.
+// the peer's unless the peer closed it, and releases the connection with code.
+// code must be a stack code.
 func (s *Session) Close(code wire.Code, goAway bool) {
 	s.closeOnce.Do(func() {
 		s.closing.Store(true)

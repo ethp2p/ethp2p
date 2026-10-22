@@ -144,22 +144,21 @@ func (sup *peerSupervisor) startHandshake(ctx context.Context, conn *transport.C
 	s.wg.Go(func() {
 		defer cancel()
 		ctl, hello, err := s.control.Handshake(hctx, conn)
-		v := &handshakenConn{conn: conn, ctl: ctl, hello: hello}
-		sup.post(func() { sup.handshaken(conn, v, err, result) })
+		sup.post(func() { sup.handshaken(conn, ctl, hello, err, result) })
 	})
 }
 
 // handshaken receives a handshake's outcome. A failed handshake has already
 // released its connection. result, if non-nil, gets the admission outcome.
-func (sup *peerSupervisor) handshaken(conn *transport.Conn, v *handshakenConn, err error, result chan<- error) {
+func (sup *peerSupervisor) handshaken(conn *transport.Conn, ctl *control.Session, hello control.PeerHello, err error, result chan<- error) {
 	aborted := sup.pending[conn].aborted
 	delete(sup.pending, conn)
 	if err == nil {
 		if aborted {
-			sup.reject(v, wire.Closing)
+			sup.reject(ctl, wire.Closing)
 			err = ErrDisconnected
 		} else {
-			err = sup.attach(v)
+			err = sup.attach(ctl, hello)
 		}
 	}
 	if result != nil {
@@ -193,40 +192,40 @@ func (sup *peerSupervisor) tryExit() bool {
 // attach runs the admission checks and returns their outcome. The record
 // and protocol checks run before taking the table mutex, so a connection that shares
 // no protocol never displaces a working connection; they call no consumer code.
-func (sup *peerSupervisor) attach(v *handshakenConn) error {
+func (sup *peerSupervisor) attach(ctl *control.Session, hello control.PeerHello) error {
 	id := sup.id
-	conn := v.conn
+	conn := ctl.Conn()
 	var rec *enr.Record
-	if len(v.hello.Record) != 0 {
+	if len(hello.Record) != 0 {
 		var err error
-		rec, err = enr.Decode(v.hello.Record)
+		rec, err = enr.Decode(hello.Record)
 		if err != nil || rec.PeerID() != id {
-			sup.reject(v, wire.ControlViolation)
+			sup.reject(ctl, wire.ControlViolation)
 			return &transport.ConnClosedError{Code: wire.ControlViolation}
 		}
 	}
 	// Registration is immutable after Start, so protocols needs no lock.
 	var protocols []*Registration
 	for _, protocol := range sup.stack.registrations {
-		if protocol.sharedWith(v.hello.Protocols) {
+		if protocol.sharedWith(hello.Protocols) {
 			protocols = append(protocols, protocol)
 		}
 	}
 	if len(protocols) == 0 {
-		sup.reject(v, wire.NoSharedProtocols)
+		sup.reject(ctl, wire.NoSharedProtocols)
 		return &transport.ConnClosedError{Code: wire.NoSharedProtocols}
 	}
 	s := sup.stack
 	s.mu.Lock()
 	if s.state == stateClosed {
 		s.mu.Unlock()
-		sup.reject(v, wire.Closing)
+		sup.reject(ctl, wire.Closing)
 		return ErrStackClosed
 	}
 	d := s.dials[id]
 	if conn.Outbound() && d != nil && d.state == dialDisconnected {
 		s.mu.Unlock()
-		sup.reject(v, wire.Closing)
+		sup.reject(ctl, wire.Closing)
 		return ErrDisconnected
 	}
 	old := sup.conn
@@ -236,7 +235,7 @@ func (sup *peerSupervisor) attach(v *handshakenConn) error {
 			wantOutbound := s.transport.PeerID() < id
 			if conn.Outbound() != wantOutbound {
 				s.mu.Unlock()
-				sup.reject(v, wire.Duplicate)
+				sup.reject(ctl, wire.Duplicate)
 				return nil
 			}
 		}
@@ -255,7 +254,7 @@ func (sup *peerSupervisor) attach(v *handshakenConn) error {
 		// The replaced connection's PeerDowns precede the new connection's PeerUps.
 		sup.dropConn(wire.Duplicate, true, nil)
 	}
-	sup.conn, sup.ctl = conn, v.ctl
+	sup.conn, sup.ctl = conn, ctl
 	sup.connCtx, sup.connCancel = context.WithCancel(context.Background())
 	routes := make(map[wire.Protocol]*peerDelivery)
 	var handles []*peerDelivery
@@ -273,7 +272,6 @@ func (sup *peerSupervisor) attach(v *handshakenConn) error {
 	s.mu.Lock()
 	sup.info = info
 	s.mu.Unlock()
-	ctl := v.ctl
 	s.wg.Go(func() {
 		code, goAway, ok := ctl.AwaitGoAway()
 		if ok {
@@ -292,8 +290,8 @@ func (sup *peerSupervisor) attach(v *handshakenConn) error {
 // reject releases a connection that admission did not take, in a goroutine joined
 // by Close, so GOAWAY_TIMEOUT never blocks run. The connection never reached
 // s.connections, so it has no traffic to account.
-func (sup *peerSupervisor) reject(v *handshakenConn, code wire.Code) {
-	sup.stack.wg.Go(func() { v.ctl.Close(code, true) })
+func (sup *peerSupervisor) reject(ctl *control.Session, code wire.Code) {
+	sup.stack.wg.Go(func() { ctl.Close(code, true) })
 }
 
 // readHeaders starts header reads from each transport queue up to that
@@ -415,7 +413,7 @@ func (sup *peerSupervisor) dropConn(code wire.Code, goAway bool, done chan<- str
 	s.mu.Lock()
 	sup.info = nil
 	s.mu.Unlock()
-	s.closeConn(conn, ctl, code, goAway, done)
+	s.closeConn(ctl, code, goAway, done)
 }
 
 // handleClosed ends the connection once no protocol holds it anymore.
