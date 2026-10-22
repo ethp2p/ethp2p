@@ -51,9 +51,9 @@ import (
 	"golang.org/x/crypto/sha3"
 )
 
-// maxRecordSize is checked before parsing, so RLP nesting depth and memory are
+// MaxRecordSize is checked before parsing, so RLP nesting depth and memory are
 // bounded. Sign checks it too, since it decodes the record it signs.
-const maxRecordSize = 300
+const MaxRecordSize = 300
 
 // ErrMissing reports that a record has no entry under the requested key.
 var ErrMissing = errors.New("ENR key is missing")
@@ -69,8 +69,8 @@ type Record struct {
 // Decode parses canonical RLP bytes and verifies the v4 signature. The record
 // keeps raw, so the caller must not modify it afterwards.
 func Decode(raw []byte) (*Record, error) {
-	if len(raw) > maxRecordSize {
-		return nil, fmt.Errorf("ENR exceeds %d-byte limit", maxRecordSize)
+	if len(raw) > MaxRecordSize {
+		return nil, fmt.Errorf("ENR exceeds %d-byte limit", MaxRecordSize)
 	}
 	root, rest, err := decodeRLP(raw)
 	if err != nil {

@@ -127,7 +127,7 @@ func (n *Net) Node(name string, opts ...NodeOption) *Node {
 	n.recorder.registerPeer(string(nd.ID), name)
 	config := broadcast.EngineConfig{Observer: observer{name: name, recorder: n.recorder}}
 	nd.Engine = broadcast.NewEngine(config)
-	nd.Stack, err = ethp2p.NewStack(endpoint.Ethp2p(), ethp2p.Config{Record: nd.Record})
+	nd.Stack, err = ethp2p.NewStack(endpoint.Ethp2p(), ethp2p.Config{ENR: nd.Record})
 	if err != nil {
 		panic(err)
 	}

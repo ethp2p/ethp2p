@@ -30,7 +30,7 @@ type peerSupervisor struct {
 	// stack.mu, read without it by Peer.Record.
 	record atomic.Pointer[enr.Record]
 
-	wake chan struct{} // capacity 1; signalled after every inbox append
+	wakeCh chan struct{} // capacity 1; signalled after every inbox append
 	// inbox is run's work in arrival order: a new view, a Peer.Close,
 	// Disconnect or Stack.Close. stack.mu.
 	inbox []func()
@@ -79,7 +79,7 @@ func (sup *peerSupervisor) post(req func()) bool {
 // wake already makes run drain the whole inbox.
 func (sup *peerSupervisor) signal() {
 	select {
-	case sup.wake <- struct{}{}:
+	case sup.wakeCh <- struct{}{}:
 	default:
 	}
 }
@@ -95,7 +95,7 @@ func (sup *peerSupervisor) run() {
 			done = sup.conn.Done()
 		}
 		select {
-		case <-sup.wake:
+		case <-sup.wakeCh:
 			sup.drainInbox()
 		case <-streams:
 			sup.readHeaders()
@@ -149,8 +149,8 @@ func (sup *peerSupervisor) attach(v *pendingView) error {
 		}
 	}
 	// Registration is immutable after Start, so protocols needs no lock.
-	var protocols []*Protocol
-	for _, protocol := range sup.stack.protocols {
+	var protocols []*Registration
+	for _, protocol := range sup.stack.registrations {
 		if protocol.sharedWith(v.hello.Protocols) {
 			protocols = append(protocols, protocol)
 		}
@@ -161,7 +161,7 @@ func (sup *peerSupervisor) attach(v *pendingView) error {
 	}
 	s := sup.stack
 	s.mu.Lock()
-	if s.ctx.Err() != nil {
+	if s.state == stateClosed {
 		s.mu.Unlock()
 		sup.reject(v, wire.Closing)
 		return ErrStackClosed
@@ -259,7 +259,7 @@ func (sup *peerSupervisor) readHeaders() {
 			}
 			sup.reading[d]++
 			sup.stack.wg.Go(func() {
-				hctx, cancel := context.WithTimeout(ctx, sup.stack.config.headerTimeout())
+				hctx, cancel := context.WithTimeout(ctx, sup.stack.config.HeaderTimeout)
 				defer cancel()
 				sel, err := readHeader(hctx, s)
 				if !sup.post(func() { sup.headerRead(conn, d, s, sel, err) }) && err == nil {

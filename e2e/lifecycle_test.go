@@ -15,7 +15,7 @@ import (
 func TestEngineCloseCleanup(t *testing.T) {
 	harness.Run(t, func(t *testing.T, n *harness.Net) {
 		const probeProtocol wire.Protocol = 17
-		var probeA, probeB *ethp2p.Protocol
+		var probeA, probeB *ethp2p.Registration
 		wakeA, wakeB := make(chan struct{}, 1), make(chan struct{}, 1)
 		a := n.Node("a", harness.BeforeStart(func(s *ethp2p.Stack) {
 			var err error

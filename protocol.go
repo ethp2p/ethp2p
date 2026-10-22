@@ -16,9 +16,9 @@ import (
 	"github.com/quic-go/quic-go"
 )
 
-// Protocol is one registered protocol: its number, event queue and wake
+// Registration is one registered protocol: its number, event queue and wake
 // channel. It is shared with a peer when the peer's Hello lists its number.
-type Protocol struct {
+type Registration struct {
 	id    wire.Protocol
 	wake  chan<- struct{}
 	mu    sync.Mutex
@@ -28,14 +28,14 @@ type Protocol struct {
 // Register assigns wake to the protocol numbered id. id must not be the
 // control protocol, the reserved number, or one already registered. Invalid
 // registrations leave the stack unchanged. All setup must finish before Start.
-func (s *Stack) Register(id wire.Protocol, wake chan<- struct{}) (*Protocol, error) {
+func (s *Stack) Register(id wire.Protocol, wake chan<- struct{}) (*Registration, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.ctx.Err() != nil {
-		return nil, ErrStackClosed
-	}
-	if s.helloBytes != nil {
+	switch s.state {
+	case stateStarted:
 		return nil, errors.New("stack registration is closed")
+	case stateClosed:
+		return nil, ErrStackClosed
 	}
 	if wake == nil || cap(wake) == 0 {
 		return nil, errors.New("wake channel must have capacity at least one")
@@ -43,16 +43,16 @@ func (s *Stack) Register(id wire.Protocol, wake chan<- struct{}) (*Protocol, err
 	if id == control.ControlProtocol || id == wire.ReservedProtocol {
 		return nil, fmt.Errorf("protocol %d cannot be registered", id)
 	}
-	if len(s.protocols) == control.MaxProtocols {
+	if len(s.registrations) == control.MaxProtocols {
 		return nil, fmt.Errorf("too many protocols: limit %d", control.MaxProtocols)
 	}
-	for _, protocol := range s.protocols {
+	for _, protocol := range s.registrations {
 		if protocol.id == id {
 			return nil, fmt.Errorf("protocol %d already registered", id)
 		}
 	}
-	protocol := &Protocol{id: id, wake: wake}
-	s.protocols = append(s.protocols, protocol)
+	protocol := &Registration{id: id, wake: wake}
+	s.registrations = append(s.registrations, protocol)
 	return protocol, nil
 }
 
@@ -60,7 +60,7 @@ func (s *Stack) Register(id wire.Protocol, wake chan<- struct{}) (*Protocol, err
 // peer delivers PeerUp, its streams in FIFO order, then PeerDown. A returned
 // Streams still queued on peer closure are cancelled by the stack and are
 // never returned.
-func (f *Protocol) Next() (Event, bool) {
+func (f *Registration) Next() (Event, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	front := f.ready.Front()
@@ -96,14 +96,14 @@ func (f *Protocol) Next() (Event, bool) {
 
 // sharedWith reports whether the protocol's number is in the peer's protocols,
 // which readHello validated as strictly ascending.
-func (f *Protocol) sharedWith(protocols []wire.Protocol) bool {
+func (f *Registration) sharedWith(protocols []wire.Protocol) bool {
 	_, found := slices.BinarySearch(protocols, f.id)
 	return found
 }
 
 // addPeer queues a PeerUp for a new handle. The caller fills in
 // peer.delivery from the result.
-func (f *Protocol) addPeer(p *Peer) *peerDelivery {
+func (f *Registration) addPeer(p *Peer) *peerDelivery {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	d := &peerDelivery{protocol: f, peer: p}
@@ -113,7 +113,7 @@ func (f *Protocol) addPeer(p *Peer) *peerDelivery {
 
 // signal wakes the consumer without blocking. The consumer drains until Next
 // reports empty before waiting, so no wake is ever lost.
-func (f *Protocol) signal() {
+func (f *Registration) signal() {
 	select {
 	case f.wake <- struct{}{}:
 	default:
@@ -161,7 +161,7 @@ type Peer struct {
 	cancel   context.CancelFunc
 	id       identity.PeerID
 	sup      *peerSupervisor // Record source; receives Close notifications
-	protocol *Protocol
+	protocol *Registration
 	conn     *transport.Conn
 	delivery *peerDelivery
 }
@@ -247,7 +247,7 @@ func (p *Peer) Close(code wire.Code) {
 // peerDelivery belongs to one protocol mutex. Keeping its terminal state even
 // after removal lets an accidental late push reset its own stream.
 type peerDelivery struct {
-	protocol *Protocol
+	protocol *Registration
 	peer     *Peer
 	up       bool
 	down     bool

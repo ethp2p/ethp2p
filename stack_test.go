@@ -131,7 +131,7 @@ func disconnectTest(t *testing.T, s *Stack, id identity.PeerID) {
 }
 
 // registerTestProtocol registers id with a fresh wake channel.
-func registerTestProtocol(t *testing.T, s *Stack, id wire.Protocol) (*Protocol, chan struct{}) {
+func registerTestProtocol(t *testing.T, s *Stack, id wire.Protocol) (*Registration, chan struct{}) {
 	t.Helper()
 	wake := make(chan struct{}, 1)
 	protocol, err := s.Register(id, wake)
@@ -141,7 +141,7 @@ func registerTestProtocol(t *testing.T, s *Stack, id wire.Protocol) (*Protocol, 
 	return protocol, wake
 }
 
-func awaitEvent(t *testing.T, f *Protocol, wake <-chan struct{}) Event {
+func awaitEvent(t *testing.T, f *Registration, wake <-chan struct{}) Event {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), testTimeout)
 	defer cancel()
@@ -158,7 +158,7 @@ func awaitEvent(t *testing.T, f *Protocol, wake <-chan struct{}) Event {
 	}
 }
 
-func awaitPeer(t *testing.T, f *Protocol, wake <-chan struct{}) *Peer {
+func awaitPeer(t *testing.T, f *Registration, wake <-chan struct{}) *Peer {
 	t.Helper()
 	event := awaitEvent(t, f, wake)
 	if event.Kind != PeerUp {
@@ -167,7 +167,7 @@ func awaitPeer(t *testing.T, f *Protocol, wake <-chan struct{}) *Peer {
 	return event.Peer
 }
 
-func awaitStreamEvent(t *testing.T, f *Protocol, wake <-chan struct{}) Event {
+func awaitStreamEvent(t *testing.T, f *Registration, wake <-chan struct{}) Event {
 	t.Helper()
 	event := awaitEvent(t, f, wake)
 	if event.Kind != StreamIn {
@@ -197,7 +197,7 @@ func TestStackRegistrationAndLifecycle(t *testing.T) {
 	if _, err := NewStack(nil, Config{}); err == nil {
 		t.Fatal("nil transport accepted")
 	}
-	if _, err := NewStack(p.client.Eth, Config{Record: p.server.Record(t, 1)}); err == nil {
+	if _, err := NewStack(p.client.Eth, Config{ENR: p.server.Record(t, 1)}); err == nil {
 		t.Fatal("wrong local identity accepted")
 	}
 	s := newTestStack(t, p.server)

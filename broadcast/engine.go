@@ -22,6 +22,16 @@ type EngineConfig struct {
 type Engine struct {
 	config EngineConfig
 
+	wg     sync.WaitGroup
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	// proto is set by Register before the event loop starts (Register
+	// starts it), so the loop reads it without synchronization.
+	proto        *ethp2p.Registration
+	started      bool
+	deliveryWake chan struct{}
+
 	channels map[ChannelID]*channelHandle
 
 	// peers contains the current ready binding for each authenticated peer ID.
@@ -36,16 +46,6 @@ type Engine struct {
 	bindings map[peerHandle]*PeerConn
 
 	eventCh chan func()
-
-	wg     sync.WaitGroup
-	ctx    context.Context
-	cancel context.CancelFunc
-
-	// proto is set by Register before the event loop starts (Register
-	// starts it), so the loop reads it without synchronization.
-	proto        *ethp2p.Protocol
-	started      bool
-	deliveryWake chan struct{}
 }
 
 // NewEngine constructs an Engine. Its event loop is not running yet:

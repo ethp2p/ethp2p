@@ -9,6 +9,8 @@ import (
 	"github.com/quic-go/quic-go"
 )
 
+// TODO: do we need all these wrappers?
+
 // Protocol streams end with a code, under these rules:
 //
 //   - Read, Write, Close return their error and never cancel a side.
@@ -51,23 +53,21 @@ type Stream interface {
 	Read([]byte) (int, error)
 	// Write writes protocol data to the stream.
 	Write([]byte) (int, error)
+
 	// Close sends FIN after all data written to the stream.
 	Close() error
 	// CancelRead stops reading with an outcome code.
 	CancelRead(wire.Code)
 	// CancelWrite aborts the write side with an outcome code.
 	CancelWrite(wire.Code)
-	// SetDeadline sets or clears both the read and write deadlines.
+
 	SetDeadline(time.Time) error
-	// SetReadDeadline sets or clears the read deadline.
 	SetReadDeadline(time.Time) error
-	// SetWriteDeadline sets or clears the write deadline.
 	SetWriteDeadline(time.Time) error
 }
 
 // ResetError reports the code received when a peer reset a stream's read side.
 type ResetError struct {
-	// Code is the decoded stack or protocol outcome.
 	Code  wire.Code
 	cause error
 }
@@ -111,41 +111,41 @@ func (s *sendStream) SetWriteDeadline(deadline time.Time) error {
 	return s.stream.SetWriteDeadline(deadline)
 }
 
-type receiveStream struct {
+type recvStream struct {
 	stream receivedStream
 }
 
-func (s *receiveStream) Read(p []byte) (int, error) {
+func (s *recvStream) Read(p []byte) (int, error) {
 	n, err := s.stream.Read(p)
 	return n, resetError(err)
 }
 
-func (s *receiveStream) CancelRead(code wire.Code) {
+func (s *recvStream) CancelRead(code wire.Code) {
 	s.stream.CancelRead(streamCode(code))
 }
 
-func (s *receiveStream) SetReadDeadline(deadline time.Time) error {
+func (s *recvStream) SetReadDeadline(deadline time.Time) error {
 	return s.stream.SetReadDeadline(deadline)
 }
 
-type bidirectionalStream struct {
+type bidiStream struct {
 	*quic.Stream
 }
 
-func (s *bidirectionalStream) Read(p []byte) (int, error) {
+func (s *bidiStream) Read(p []byte) (int, error) {
 	n, err := s.Stream.Read(p)
 	return n, resetError(err)
 }
 
-func (s *bidirectionalStream) CancelRead(code wire.Code) {
+func (s *bidiStream) CancelRead(code wire.Code) {
 	s.Stream.CancelRead(streamCode(code))
 }
 
-func (s *bidirectionalStream) CancelWrite(code wire.Code) {
+func (s *bidiStream) CancelWrite(code wire.Code) {
 	s.Stream.CancelWrite(streamCode(code))
 }
 
-func (s *bidirectionalStream) SetDeadline(deadline time.Time) error {
+func (s *bidiStream) SetDeadline(deadline time.Time) error {
 	return errors.Join(s.SetReadDeadline(deadline), s.SetWriteDeadline(deadline))
 }
 
@@ -154,14 +154,14 @@ func wrapSendStream(stream *quic.SendStream) SendStream {
 }
 
 func wrapBidirectionalStream(stream *quic.Stream) Stream {
-	return &bidirectionalStream{Stream: stream}
+	return &bidiStream{Stream: stream}
 }
 
 func wrapReceiveStream(stream receivedStream) ReceiveStream {
 	if bidirectional, ok := stream.(*quic.Stream); ok {
 		return wrapBidirectionalStream(bidirectional)
 	}
-	return &receiveStream{stream: stream}
+	return &recvStream{stream: stream}
 }
 
 func resetError(err error) error {

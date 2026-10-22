@@ -15,7 +15,7 @@ import (
 
 // Observe queue admission without transferring stream ownership to the test.
 // This distinguishes streams pending in the stack from those still in QUIC.
-func waitPending(t *testing.T, f *Protocol, count int) {
+func waitPending(t *testing.T, f *Registration, count int) {
 	t.Helper()
 	deadline := time.Now().Add(testTimeout)
 	for time.Now().Before(deadline) {

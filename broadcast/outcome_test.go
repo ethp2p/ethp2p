@@ -154,7 +154,7 @@ type outcomeFixture struct {
 	ctx   context.Context
 	conn  *transport.Conn
 	peer  *ethp2p.Peer
-	proto *ethp2p.Protocol
+	proto *ethp2p.Registration
 	wake  chan struct{}
 }
 
@@ -258,7 +258,7 @@ func (p *wireSendProbe) CancelWriteCodes() []uint64 {
 	return nil
 }
 
-func nextOutcomeEvent(t *testing.T, proto *ethp2p.Protocol, wake <-chan struct{}) ethp2p.Event {
+func nextOutcomeEvent(t *testing.T, proto *ethp2p.Registration, wake <-chan struct{}) ethp2p.Event {
 	t.Helper()
 	timeout := time.NewTimer(time.Second)
 	defer timeout.Stop()

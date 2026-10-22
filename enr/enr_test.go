@@ -414,7 +414,7 @@ func TestDecodeRejectsMalformedRecords(t *testing.T) {
 		{name: "length overrun", raw: []byte{0xf8, 0x40, 0x80}},
 		{name: "truncated input", raw: truncated},
 		{name: "trailing bytes", raw: trailing},
-		{name: "record exceeds 300 bytes", raw: bytes.Repeat([]byte{0x80}, maxRecordSize+1)},
+		{name: "record exceeds 300 bytes", raw: bytes.Repeat([]byte{0x80}, MaxRecordSize+1)},
 		// Validly signed, so only the identity checks can reject these.
 		{name: "signed non-v4 scheme", raw: signEntries(key, 1, []entry{
 			{key: "id", value: encodeBytes("v5")}, {key: "secp256k1", value: publicKey},

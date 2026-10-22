@@ -14,6 +14,9 @@ import (
 	"github.com/quic-go/quic-go"
 )
 
+// TODO: all of this needs to live in control/
+// TODO: control also goes through stack.Register.
+
 // goAwayTimeout is GOAWAY_TIMEOUT. It bounds GOAWAY and FIN, so a peer
 // that stops reading cannot stall a view's release.
 var goAwayTimeout = time.Second

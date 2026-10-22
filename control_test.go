@@ -30,7 +30,7 @@ const maxControlFrame = 16 << 10
 // before the raw peer reads GOAWAY.
 type rawControlPeer struct {
 	stack        *Stack
-	prot         *Protocol
+	prot         *Registration
 	wake         chan struct{}
 	raw          *quic.Conn
 	out          *quic.SendStream // our control stream, header written; nil without one

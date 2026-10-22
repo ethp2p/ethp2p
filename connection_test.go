@@ -98,11 +98,11 @@ func TestConnectRecordsAndSnapshot(t *testing.T) {
 	// Retain libp2p to exercise GoAway while the physical connection stays open.
 	keepLibp2p(t, a)
 	keepLibp2p(t, b)
-	left, err := NewStack(a.Eth, Config{Record: a.Record(t, 1)})
+	left, err := NewStack(a.Eth, Config{ENR: a.Record(t, 1)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	right, err := NewStack(b.Eth, Config{Record: b.Record(t, 2)})
+	right, err := NewStack(b.Eth, Config{ENR: b.Record(t, 2)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -157,11 +157,11 @@ func TestStackCloseReleasesViews(t *testing.T) {
 	// Retain libp2p to exercise GoAway while the physical connection stays open.
 	keepLibp2p(t, a)
 	keepLibp2p(t, b)
-	left, err := NewStack(a.Eth, Config{Record: a.Record(t, 1)})
+	left, err := NewStack(a.Eth, Config{ENR: a.Record(t, 1)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	right, err := NewStack(b.Eth, Config{Record: b.Record(t, 2)})
+	right, err := NewStack(b.Eth, Config{ENR: b.Record(t, 2)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -179,7 +179,7 @@ func TestStackCloseReleasesViews(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, sub := range []struct {
-		prot *Protocol
+		prot *Registration
 		wake chan struct{}
 	}{{ls, lsWake}, {rs, rsWake}} {
 		e := awaitEvent(t, sub.prot, sub.wake)

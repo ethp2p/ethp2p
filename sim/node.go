@@ -148,7 +148,7 @@ func newBroadcastNode(
 		_ = endpoint.Close()
 		return nil, err
 	}
-	stack, err := ethp2p.NewStack(endpoint.Ethp2p(), ethp2p.Config{Record: record})
+	stack, err := ethp2p.NewStack(endpoint.Ethp2p(), ethp2p.Config{ENR: record})
 	if err != nil {
 		_ = endpoint.Close()
 		return nil, err

@@ -8,7 +8,7 @@
 //
 //   - Streams: [Stack.Register] declares a protocol by its number, the
 //     stack reads every incoming stream header and routes the stream,
-//     [Protocol.Next] delivers the streams routed to a protocol,
+//     [Registration.Next] delivers the streams routed to a protocol,
 //     [Peer.OpenStream] and [Peer.OpenUniStream] open streams and write their
 //     headers, and [Peer.Close] stops serving a protocol to one peer.
 //   - Control protocol: the stack opens each view's control stream and
@@ -78,11 +78,11 @@
 // HELLO lists its number; a stream for a protocol that is not shared is reset
 // with wire.UnsupportedProtocol. The stack reads only a stream's header and
 // forwards the rest unread: what the stream is for is the protocol's to read.
-// Streams wait per peer for [Protocol.Next]; the stack sets no bound of its
+// Streams wait per peer for [Registration.Next]; the stack sets no bound of its
 // own, as the view's QUIC stream limits bound them.
 //
 // The stack signals the wake channel without blocking after every enqueue, so
-// a consumer must call [Protocol.Next] until it reports none before waiting.
+// a consumer must call [Registration.Next] until it reports none before waiting.
 // Next serves peers in turn, one event per turn. For each handle it returns
 // [PeerUp] first, then [StreamIn] events in the order their stream headers
 // were read, then exactly one [PeerDown] carrying the view's close code or the
