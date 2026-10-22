@@ -255,7 +255,7 @@ func (t *Endpoint) acceptLoop(ln *quic.Listener) {
 			conn := newConn(raw, &t.wg, acceptedPeerID(raw), t.ctx, t.classifyTimeout)
 			// Offer libp2p first: when ethp2p delivery is detached, the
 			// ethp2p release below is the last one, so the raw close carries
-			// Closing and the dialer observes a ViewClosedError with that code.
+			// Closing and the dialer observes a ConnClosedError with that code.
 			t.offerLibp2p(conn.libp2p())
 			t.offerEthp2p(conn)
 			conn.startDispatchers()

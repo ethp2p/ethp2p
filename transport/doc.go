@@ -17,7 +17,7 @@
 //     reads every stream header.
 //   - Connection lifecycle: the CONNECTION_CLOSE code of a released view
 //     ([Conn.CloseWithCode]) and the reading of a peer's close
-//     ([ViewClosedError]). Package ethp2p runs the control protocol.
+//     ([ConnClosedError]). Package ethp2p runs the control protocol.
 //   - libp2p compatibility: [Endpoint.Libp2p] and the split of each
 //     ethp2p_0 connection into two views.
 //
@@ -118,11 +118,11 @@
 //
 // [Conn.CloseWithCode] releases the view without writing anything on its
 // streams; the caller sends GOAWAY first. Queued streams are reset with
-// Closing. View methods then return a [ViewClosedError] with the stack code
-// and closure origin; [ErrViewClosed] matches these view closures. If ethp2p
+// Closing. View methods then return a [ConnClosedError] with the stack code
+// and closure origin; [ErrConnClosed] matches these view closures. If ethp2p
 // releases the last physical connection view, CONNECTION_CLOSE carries the
 // stack code. A remote application close with a recognized even stack code
-// becomes ViewClosedError; odd and unknown codes, local closes, and other QUIC
+// becomes ConnClosedError; odd and unknown codes, local closes, and other QUIC
 // errors remain unchanged, and [ConnectionClosed] tells them from stream
 // failures. A libp2p-last zero-code close means Unspecified for a still-open
 // ethp2p view; it cannot replace a closure already recorded. QUIC datagrams are negotiated but not exposed until the Datagrams spec

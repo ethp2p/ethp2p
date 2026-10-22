@@ -124,7 +124,7 @@ func TestRawConnectionClosureKeepsQuicCause(t *testing.T) {
 	if app, ok := errors.AsType[*quic.ApplicationError](err); !ok || app.ErrorCode != 99 || !app.Remote {
 		t.Fatalf("raw connection closure = %v, want quic ApplicationError", err)
 	}
-	if errors.Is(err, transport.ErrViewClosed) {
+	if errors.Is(err, transport.ErrConnClosed) {
 		t.Fatalf("raw connection closure mapped to view closure: %v", err)
 	}
 }

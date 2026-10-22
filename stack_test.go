@@ -97,7 +97,7 @@ func (p *testPair) connect(t *testing.T, client, server *Stack) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		// A dialed view reaches the stack through handshake and attach, as in
+		// A dialed connection reaches the stack through handshake and attach, as in
 		// Connect.
 		v, err := client.handshake(ctx, conn)
 		if err != nil {
@@ -111,7 +111,7 @@ func (p *testPair) connect(t *testing.T, client, server *Stack) {
 			t.Fatal(err)
 		}
 	}
-	// The stack owns its view; wait for admission instead of reaching in.
+	// The stack owns its connection; wait for admission instead of reaching in.
 	waitFor(t, func() bool { return len(server.Connections()) == 1 })
 	p.clientLib, err = cl.Accept(ctx)
 	if err != nil {

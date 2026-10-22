@@ -169,7 +169,7 @@ func newBroadcastNode(
 		_ = endpoint.Close()
 		return nil, fmt.Errorf("failed to subscribe: %w", err)
 	}
-	// Start requires both views wired, even though RS nodes run no libp2p host.
+	// Start requires both transports wired, even though RS nodes run no libp2p host.
 	_ = endpoint.Libp2p()
 	if err := endpoint.Start(); err != nil {
 		_ = stack.Close()

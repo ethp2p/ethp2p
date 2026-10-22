@@ -38,7 +38,7 @@ type Node struct {
 	ctx          context.Context
 	cancel       context.CancelFunc
 	mu           sync.Mutex
-	libViews     []libView
+	libConns     []libConn
 	closeErr     error
 	wg           sync.WaitGroup
 	once         sync.Once
@@ -46,7 +46,7 @@ type Node struct {
 	channelOrder []broadcast.ChannelID
 }
 
-type libView struct {
+type libConn struct {
 	remote string
 	conn   quicreuse.QUICConn
 }
@@ -77,32 +77,32 @@ func (nd *Node) closeError() error {
 	return nd.closeErr
 }
 
-func (nd *Node) trackLibView(conn quicreuse.QUICConn) {
+func (nd *Node) trackLibConn(conn quicreuse.QUICConn) {
 	remote := conn.RemoteAddr().(*net.UDPAddr).IP.String()
 	nd.mu.Lock()
-	nd.libViews = append(nd.libViews, libView{remote: remote, conn: conn})
+	nd.libConns = append(nd.libConns, libConn{remote: remote, conn: conn})
 	nd.mu.Unlock()
 }
 
-func (nd *Node) closeLibViewsFor(other *Node) {
+func (nd *Node) closeLibConnsFor(other *Node) {
 	remote := ""
 	if other != nil {
 		remote = other.packet.LocalAddr().(*net.UDPAddr).IP.String()
 	}
 	nd.mu.Lock()
 	var closing []quicreuse.QUICConn
-	kept := nd.libViews[:0]
-	for _, view := range nd.libViews {
-		if remote == "" || view.remote == remote {
-			closing = append(closing, view.conn)
+	kept := nd.libConns[:0]
+	for _, lc := range nd.libConns {
+		if remote == "" || lc.remote == remote {
+			closing = append(closing, lc.conn)
 		} else {
-			kept = append(kept, view)
+			kept = append(kept, lc)
 		}
 	}
-	nd.libViews = kept
+	nd.libConns = kept
 	nd.mu.Unlock()
-	for _, view := range closing {
-		nd.recordClose(view.CloseWithError(0, "link closed"))
+	for _, conn := range closing {
+		nd.recordClose(conn.CloseWithError(0, "link closed"))
 	}
 }
 
@@ -111,7 +111,7 @@ func (nd *Node) Close() {
 	nd.once.Do(func() {
 		nd.cancel()
 		nd.net.removeNodeLinks(nd)
-		nd.closeLibViewsFor(nil)
+		nd.closeLibConnsFor(nil)
 		if nd.libListener != nil {
 			nd.recordClose(nd.libListener.Close())
 		}
@@ -128,8 +128,8 @@ func (nd *Node) Close() {
 	})
 }
 
-// Libp2pListener registers and receives the libp2p view of a shared QUIC
-// connection. Call before Connect. The harness closes accepted views on
+// Libp2pListener registers and receives the libp2p side of a shared QUIC
+// connection. Call before Connect. The harness closes accepted connections on
 // Disconnect or Node.Close; callers may close them sooner.
 func (nd *Node) Libp2pListener(t *testing.T) quicreuse.QUICListener {
 	t.Helper()
@@ -152,7 +152,7 @@ type trackingListener struct {
 func (l *trackingListener) Accept(ctx context.Context) (quicreuse.QUICConn, error) {
 	conn, err := l.base.Accept(ctx)
 	if err == nil {
-		l.owner.trackLibView(conn)
+		l.owner.trackLibConn(conn)
 	}
 	return conn, err
 }

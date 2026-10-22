@@ -40,10 +40,10 @@ func keepLibp2p(t *testing.T, e *transporttest.Endpoint) {
 	}
 }
 
-// releaseLibp2pView accepts and closes e's oldest queued libp2p view. An
-// ethp2p_0 connection has both views, so its physical close
-// waits for its libp2p view to be released too.
-func releaseLibp2pView(t *testing.T, e *transporttest.Endpoint) {
+// releaseLibp2pConn accepts and closes e's oldest queued libp2p connection. An
+// ethp2p_0 QUIC connection has an ethp2p and a libp2p side, so its physical
+// close waits for the libp2p side to be released too.
+func releaseLibp2pConn(t *testing.T, e *transporttest.Endpoint) {
 	t.Helper()
 	listener, err := e.Endpoint.Libp2p().Listen(nil, nil)
 	if err != nil {
@@ -152,7 +152,7 @@ func TestConnectRecordsAndSnapshot(t *testing.T) {
 	}
 }
 
-func TestStackCloseReleasesViews(t *testing.T) {
+func TestStackCloseReleasesConnections(t *testing.T) {
 	a, b := transporttest.NewEndpoint(t), transporttest.NewEndpoint(t)
 	// Retain libp2p to exercise GoAway while the physical connection stays open.
 	keepLibp2p(t, a)
@@ -215,7 +215,7 @@ func TestConnectValidationAndRejection(t *testing.T) {
 		}
 	}
 	err = left.Connect(t.Context(), b.Record(t, 1))
-	closed, ok := errors.AsType[*transport.ViewClosedError](err)
+	closed, ok := errors.AsType[*transport.ConnClosedError](err)
 	if !ok || closed.Code != wire.NoSharedProtocols {
 		t.Fatalf("no shared = %v", err)
 	}
@@ -314,7 +314,7 @@ func TestSimultaneousConnectConverges(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// Opposite directions keep the view dialed by the lower peer on both sides.
+	// Opposite directions keep the connection dialed by the lower peer on both sides.
 	lowerOutbound := a.Endpoint.PeerID() < b.Endpoint.PeerID()
 	waitFor(t, func() bool {
 		l, r := left.Connections(), right.Connections()
@@ -361,7 +361,7 @@ func TestDisconnectBeforeAttach(t *testing.T) {
 	select {
 	case <-conn.Done():
 	case <-time.After(testTimeout):
-		t.Fatal("rejected view remained open")
+		t.Fatal("rejected connection remained open")
 	}
 	left.mu.Lock()
 	delete(left.dials, id)
@@ -371,7 +371,7 @@ func TestDisconnectBeforeAttach(t *testing.T) {
 	}
 }
 
-func TestRestartReplacesView(t *testing.T) {
+func TestRestartReplacesConnection(t *testing.T) {
 	a, b := transporttest.NewEndpoint(t), transporttest.NewEndpoint(t)
 	left, right := newTestStack(t, a), newTestStack(t, b)
 	lfam, lWake := registerTestProtocol(t, left, 1)

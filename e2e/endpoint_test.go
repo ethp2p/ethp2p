@@ -23,31 +23,31 @@ func TestEndpointBroadcastRoundTrip(t *testing.T) {
 		}
 		ctx, cancel := context.WithTimeout(t.Context(), harness.DefaultTimeout)
 		defer cancel()
-		viewA, err := la.Accept(ctx)
+		connA, err := la.Accept(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer viewA.CloseWithError(0, "done")
-		viewB, err := lb.Accept(ctx)
+		defer connA.CloseWithError(0, "done")
+		connB, err := lb.Accept(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer viewB.CloseWithError(0, "done")
-		// A multistream-select stream routes to the libp2p view while
-		// broadcast's ethp2p view remains live on the same physical connection.
-		out, err := viewA.OpenStreamSync(ctx)
+		defer connB.CloseWithError(0, "done")
+		// A multistream-select stream routes to the libp2p side while
+		// broadcast's ethp2p side remains live on the same QUIC connection.
+		out, err := connA.OpenStreamSync(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer out.Close()
 		// A multistream-select header: varint length 19, then the protocol line.
 		// No ethp2p stream header begins with 0x13, because protocol 19 is
-		// reserved, so the endpoint routes the stream to the libp2p view.
+		// reserved, so the endpoint routes the stream to the libp2p side.
 		frame := append([]byte{19}, "/multistream/1.0.0\n"...)
 		if _, err := out.Write(frame); err != nil {
 			t.Fatal(err)
 		}
-		in, err := viewB.AcceptStream(ctx)
+		in, err := connB.AcceptStream(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}

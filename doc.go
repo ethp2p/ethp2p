@@ -11,11 +11,11 @@
 //     [Registration.Next] delivers the streams routed to a protocol,
 //     [Peer.OpenStream] and [Peer.OpenUniStream] open streams and write their
 //     headers, and [Peer.Close] stops serving a protocol to one peer.
-//   - Control protocol: the stack opens each view's control stream and
+//   - Control protocol: the stack opens each connection's control stream and
 //     sends the registered protocol numbers and [Config.Record] in HELLO, reads
-//     the peer's HELLO and GOAWAY, and sends GOAWAY when it closes a view;
+//     the peer's HELLO and GOAWAY, and sends GOAWAY when it closes a connection;
 //     [Peer.Record] returns the peer's record.
-//   - Connection lifecycle: [Stack.Connect] and the accept loop admit views
+//   - Connection lifecycle: [Stack.Connect] and the accept loop admit connections
 //     under the duplicate rule; [Stack.Disconnect] and [Stack.Close] close them.
 //
 // The connection itself (QUIC, TLS, the split between ethp2p and libp2p
@@ -27,7 +27,7 @@
 // to the libp2p host, pass its ethp2p transport to [NewStack], register
 // every protocol with [Stack.Register], call Endpoint.Start, then
 // [Stack.Start]. Registration freezes when Start begins. Start builds the
-// HELLO every view sends from the sorted numbers of all registered protocols,
+// HELLO every connection sends from the sorted numbers of all registered protocols,
 // plus [Config.Record] if set; it may be called once. Listener errors are
 // reported by Endpoint.Start, not by Start.
 //
@@ -35,9 +35,9 @@
 // to keep. Discovery, retries, limits and scoring belong to the application,
 // which layers them on Connect, Disconnect and PeerUp.
 //
-// [Stack.Close] cancels in-flight dials, stops accepting views, closes every
-// view with wire.Closing, and waits for every
-// stack goroutine. It returns after every view the stack admitted has been
+// [Stack.Close] cancels in-flight dials, stops accepting connections, closes every
+// connection with wire.Closing, and waits for every
+// stack goroutine. It returns after every connection the stack admitted has been
 // released, and never closes the endpoint or the socket. Shut down in this
 // order: Stack.Close, protocol workers, the libp2p host, the shared endpoint,
 // the packet connection.
@@ -45,9 +45,9 @@
 // # Connecting
 //
 // [Stack.Connect] dials the record's QUIC endpoints in order, requiring the
-// record's identity, until one view is admitted. If the peer already has a
-// view, it only updates the peer's record. It returns nil when the peer has a
-// view at the end, including one that beat the attempt's own view under the
+// record's identity, until one connection is admitted. If the peer already has a
+// connection, it only updates the peer's record. It returns nil when the peer has a
+// connection at the end, including one that beat the attempt's own connection under the
 // duplicate rule. A peer that speaks only libp2p yields
 // transport.ErrDialLegacyPeer and stops the remaining endpoints; the stack
 // remembers nothing about the peer, so retry policy is the caller's.
@@ -56,18 +56,18 @@
 // Connect calls for one peer share one dial driven by the first caller; if
 // that caller's context ends, a waiter with a live context starts a new one.
 //
-// Each view writes our HELLO before reading the peer's. Both operations share
+// Each connection writes our HELLO before reading the peer's. Both operations share
 // HELLO_TIMEOUT, and caller cancellation ends either one. A HELLO write that
-// times out resets the control stream and releases the view with wire.Timeout.
+// times out resets the control stream and releases the connection with wire.Timeout.
 //
-// Dialed and accepted views pass the same admission, in order: the HELLO
+// Dialed and accepted connections pass the same admission, in order: the HELLO
 // exchange, the record check, at least one shared protocol, an open stack, a dial not
-// abandoned by Disconnect, and the duplicate rule. A view that passes gets a
+// abandoned by Disconnect, and the duplicate rule. A connection that passes gets a
 // [ConnID], and each shared protocol gets a [Peer] handle and a [PeerUp].
 //
-// [Stack.Disconnect] cancels any dial to the peer, closes its view with
-// wire.Closing and returns once the view is released. It is not a ban: the
-// peer can dial again. [Stack.Connections] lists connected views, and
+// [Stack.Disconnect] cancels any dial to the peer, closes its connection with
+// wire.Closing and returns once the connection is released. It is not a ban: the
+// peer can dial again. [Stack.Connections] lists active connections, and
 // [Stack.Traffic] reports QUIC bytes, including libp2p bytes on shared
 // connections.
 //
@@ -79,17 +79,17 @@
 // with wire.UnsupportedProtocol. The stack reads only a stream's header and
 // forwards the rest unread: what the stream is for is the protocol's to read.
 // Streams wait per peer for [Registration.Next]; the stack sets no bound of its
-// own, as the view's QUIC stream limits bound them.
+// own, as the connection's QUIC stream limits bound them.
 //
 // The stack signals the wake channel without blocking after every enqueue, so
 // a consumer must call [Registration.Next] until it reports none before waiting.
 // Next serves peers in turn, one event per turn. For each handle it returns
 // [PeerUp] first, then [StreamIn] events in the order their stream headers
-// were read, then exactly one [PeerDown] carrying the view's close code or the
+// were read, then exactly one [PeerDown] carrying the connection's close code or the
 // code passed to [Peer.Close]. A handle whose PeerUp was never returned yields
 // no events. The handle's context ends before its PeerDown is visible. Streams
 // still queued when a handle ends are reset and never returned: with
-// wire.Closing when the view closed, and with wire.UnsupportedProtocol when the
+// wire.Closing when the connection closed, and with wire.UnsupportedProtocol when the
 // handle was closed locally.
 //
 // [Event.Reject] refuses a StreamIn with wire.Refused, and [Event.Cancel]
@@ -100,12 +100,12 @@
 //
 // # Peer handles and streams
 //
-// A [Peer] belongs to one protocol and one view; a new view yields new handles.
+// A [Peer] belongs to one protocol and one connection; a new connection yields new handles.
 // [Peer.OpenStream] and [Peer.OpenUniStream] wait for stream credit and stop
 // at the caller's context or the handle's end. They never return a stream on
 // an ended handle, and they do not wait on incoming delivery. [Peer.Close]
 // resets the handle's queued streams, ends its context, queues PeerDown, and
-// closes the view with wire.NoSharedProtocols once no protocol holds it. Streams already returned
+// closes the connection with wire.NoSharedProtocols once no protocol holds it. Streams already returned
 // stay the caller's.
 //
 // Streams never cancel themselves. Read, Write and Close return their error

@@ -60,7 +60,7 @@ func waitViewError(t *testing.T, result <-chan error) {
 	t.Helper()
 	select {
 	case err := <-result:
-		if !errors.Is(err, ErrViewClosed) {
+		if !errors.Is(err, ErrConnClosed) {
 			t.Fatalf("pending view operation = %v, want view closed", err)
 		}
 	case <-time.After(time.Second):
@@ -80,8 +80,8 @@ func waitEthViewError(t *testing.T, result <-chan error, code wire.Code, remote 
 
 func assertEthViewCause(t *testing.T, err error, code wire.Code, remote bool) {
 	t.Helper()
-	closed, ok := errors.AsType[*ViewClosedError](err)
-	if !ok || closed.Code != code || closed.Remote != remote || !errors.Is(err, ErrViewClosed) {
+	closed, ok := errors.AsType[*ConnClosedError](err)
+	if !ok || closed.Code != code || closed.Remote != remote || !errors.Is(err, ErrConnClosed) {
 		t.Fatalf("view cause = %v, want {%s %t}", err, code, remote)
 	}
 }

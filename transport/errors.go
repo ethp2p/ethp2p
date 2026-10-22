@@ -12,8 +12,8 @@ var (
 	// ErrDialLegacyPeer reports that [Ethp2pTransport.Dial] authenticated the
 	// peer but negotiated libp2p instead of ethp2p_0.
 	ErrDialLegacyPeer = errors.New("peer dialed by ethp2p is legacy")
-	// ErrViewClosed matches any ViewClosedError regardless of its code or origin.
-	ErrViewClosed = errors.New("connection view closed")
+	// ErrConnClosed matches any ConnClosedError regardless of its code or origin.
+	ErrConnClosed = errors.New("ethp2p connection closed")
 
 	// ErrClosed reports an operation on a closed Endpoint or an Accept
 	// on a detached libp2p listener.
@@ -35,29 +35,29 @@ const (
 	appFailure quic.ApplicationErrorCode = 1
 )
 
-// ViewClosedError is the closure cause of an ethp2p view: a local CloseWithCode,
+// ConnClosedError is the closure cause of an ethp2p connection: a local CloseWithCode,
 // or, with Remote set, a peer that closed the connection with a stack code.
-type ViewClosedError struct {
+type ConnClosedError struct {
 	Code   wire.Code
 	Remote bool
 }
 
-func (e *ViewClosedError) Error() string {
+func (e *ConnClosedError) Error() string {
 	if e.Remote {
-		return fmt.Sprintf("peer closed ethp2p view: %s", e.Code)
+		return fmt.Sprintf("peer closed ethp2p connection: %s", e.Code)
 	}
-	return fmt.Sprintf("closed ethp2p view: %s", e.Code)
+	return fmt.Sprintf("closed ethp2p connection: %s", e.Code)
 }
 
-// Is matches ErrViewClosed independently of the code and origin.
-func (e *ViewClosedError) Is(target error) bool { return target == ErrViewClosed }
+// Is matches ErrConnClosed independently of the code and origin.
+func (e *ConnClosedError) Is(target error) bool { return target == ErrConnClosed }
 
 // ethp2pError maps a remote connection close carrying a defined even stack
-// code to a ViewClosedError; a local close's ViewClosedError is kept. An even
+// code to a ConnClosedError; a local close's ConnClosedError is kept. An even
 // code ParseCode does not round-trip is not a stack code: ParseCode's
 // Unspecified fallback would misreport it as a view closure.
 func ethp2pError(err error) error {
-	if _, ok := errors.AsType[*ViewClosedError](err); ok {
+	if _, ok := errors.AsType[*ConnClosedError](err); ok {
 		return err
 	}
 	app, ok := errors.AsType[*quic.ApplicationError](err)
@@ -69,7 +69,7 @@ func ethp2pError(err error) error {
 	if code.Wire() != raw {
 		return err
 	}
-	return &ViewClosedError{Code: code, Remote: true}
+	return &ConnClosedError{Code: code, Remote: true}
 }
 
 // ConnectionClosed reports whether a stream operation failed because the whole

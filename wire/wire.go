@@ -53,13 +53,13 @@ var (
 
 	// BadHeader means the stream header was invalid.
 	BadHeader = Code{value: 8}
-	// UnsupportedProtocol means the stream's protocol is not shared on the view.
+	// UnsupportedProtocol means the stream's protocol is not shared on the connection.
 	UnsupportedProtocol = Code{value: 9}
-	// Closing means the stack view is closing.
+	// Closing means the stack connection is closing.
 	Closing = Code{value: 10}
 	// ControlViolation means the control stream protocol was violated.
 	ControlViolation = Code{value: 11}
-	// NoSharedProtocols means no protocol is shared on the view, or no local
+	// NoSharedProtocols means no protocol is shared on the connection, or no local
 	// protocol still holds it.
 	NoSharedProtocols = Code{value: 12}
 	// Duplicate means another connection to the same peer was kept.

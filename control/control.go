@@ -1,5 +1,5 @@
 // Package control implements the ethp2p control protocol's wire format:
-// the HELLO and GOAWAY frames that open every view, on the view's first
+// the HELLO and GOAWAY frames that open every connection, on the connection's first
 // stream. It is bytes-in/values-out format code; the session lifecycle
 // that reads and writes these frames lives with the supervisor in the
 // root package.
@@ -15,7 +15,7 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// ControlProtocol is the protocol of the control protocol. Every view shares it,
+// ControlProtocol is the protocol of the control protocol. Every connection shares it,
 // and no Hello announces it.
 const ControlProtocol wire.Protocol = 0
 

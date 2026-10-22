@@ -38,23 +38,23 @@ func TestDisconnectReconnectPublish(t *testing.T) {
 		first := n.ConnInfo(t, a, b)
 		ctx, cancel := context.WithTimeout(t.Context(), harness.DefaultTimeout)
 		defer cancel()
-		viewA, err := la.Accept(ctx)
+		connA, err := la.Accept(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
-		viewB, err := lb.Accept(ctx)
+		connB, err := lb.Accept(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
 		n.Disconnect(a, b)
 		n.Within(t, harness.DefaultTimeout, func(ctx context.Context) error {
 			select {
-			case <-viewA.Context().Done():
+			case <-connA.Context().Done():
 			case <-ctx.Done():
 				return ctx.Err()
 			}
 			select {
-			case <-viewB.Context().Done():
+			case <-connB.Context().Done():
 				return nil
 			case <-ctx.Done():
 				return ctx.Err()

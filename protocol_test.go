@@ -23,12 +23,12 @@ func TestProtocolsSharedByCode(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), testTimeout)
 	defer cancel()
 
-	// A peer whose protocols are disjoint from ours shares nothing: the view
+	// A peer whose protocols are disjoint from ours shares nothing: the connection
 	// closes and no event is queued.
-	// The stack rejects the view only after our HELLO arrives, so neither Dial
+	// The stack rejects the connection only after our HELLO arrives, so neither Dial
 	// nor the HELLO write races the rejection. Once both endpoints also
-	// release the connection's libp2p view, the rejection closes the
-	// connection with its code.
+	// release the QUIC connection's libp2p side, the rejection closes the
+	// QUIC connection with its code.
 	disjoint := transporttest.NewEndpoint(t)
 	disjointConn, err := disjoint.Eth.Dial(ctx, server.Endpoint.Addr(), server.Endpoint.PeerID())
 	if err != nil {
@@ -37,12 +37,12 @@ func TestProtocolsSharedByCode(t *testing.T) {
 	if _, err := transporttest.SendHello(ctx, disjointConn, transporttest.Hello{Protocols: []wire.Protocol{9}}); err != nil {
 		t.Fatal(err)
 	}
-	releaseLibp2pView(t, disjoint)
-	releaseLibp2pView(t, server)
+	releaseLibp2pConn(t, disjoint)
+	releaseLibp2pConn(t, server)
 	select {
 	case <-disjointConn.Done():
 	case <-time.After(testTimeout):
-		t.Fatal("unshared view remained open")
+		t.Fatal("unshared connection remained open")
 	}
 	if code := disjointConn.CloseCode(); code != wire.NoSharedProtocols {
 		t.Fatalf("unshared close code = %s", code)
@@ -115,7 +115,7 @@ func TestPeerCloseKeepsOtherProtocol(t *testing.T) {
 		t.Fatalf("extra event after PeerDown: %+v", ev)
 	}
 
-	// The other protocol still delivers streams from the same view.
+	// The other protocol still delivers streams from the same connection.
 	out, err := rightPeerB.OpenUniStream(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -149,7 +149,7 @@ func TestPeerCloseKeepsOtherProtocol(t *testing.T) {
 	}
 }
 
-func TestPeerCloseLastProtocolClosesView(t *testing.T) {
+func TestPeerCloseLastProtocolClosesConnection(t *testing.T) {
 	a, b := transporttest.NewEndpoint(t), transporttest.NewEndpoint(t)
 	left, right := newTestStack(t, a), newTestStack(t, b)
 	leftProt, leftWake := registerTestProtocol(t, left, 1)
@@ -170,7 +170,7 @@ func TestPeerCloseLastProtocolClosesView(t *testing.T) {
 	if down.Kind != PeerDown || down.Code != wire.Refused {
 		t.Fatalf("local down = %+v", down)
 	}
-	// With no protocol holding the view, it closes; the peer learns the reason.
+	// With no protocol holding the connection, it closes; the peer learns the reason.
 	remote := awaitEvent(t, rightProt, rightWake)
 	if remote.Kind != PeerDown || remote.Code != wire.NoSharedProtocols {
 		t.Fatalf("remote down = %+v", remote)

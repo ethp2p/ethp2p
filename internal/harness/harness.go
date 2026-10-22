@@ -169,7 +169,7 @@ func (n *Net) Connect(a, b *Node) {
 	n.links = append(n.links, &connection{a: a, b: b})
 }
 
-// Disconnect releases the stack view and both nodes' accepted libp2p views.
+// Disconnect releases the stack connection and both nodes' accepted libp2p connections.
 // The latency entry remains so packets already in flight still have a route.
 func (n *Net) Disconnect(a, b *Node) {
 	kept := n.links[:0]
@@ -186,8 +186,8 @@ func (n *Net) Disconnect(a, b *Node) {
 	if !found {
 		panic("nodes are not connected")
 	}
-	a.closeLibViewsFor(b)
-	b.closeLibViewsFor(a)
+	a.closeLibConnsFor(b)
+	b.closeLibConnsFor(a)
 }
 
 func (n *Net) removeNodeLinks(node *Node) {

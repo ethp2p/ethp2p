@@ -48,8 +48,8 @@ func AssertEthp2pViewClosed(t *testing.T, conn quicreuse.QUICConn, code wire.Cod
 		t.Fatal("ethp2p sibling did not close")
 	}
 	err := context.Cause(ctx)
-	closed, ok := errors.AsType[*ViewClosedError](err)
-	if !ok || closed.Code != code || closed.Remote != remote || !errors.Is(err, ErrViewClosed) {
+	closed, ok := errors.AsType[*ConnClosedError](err)
+	if !ok || closed.Code != code || closed.Remote != remote || !errors.Is(err, ErrConnClosed) {
 		t.Fatalf("ethp2p sibling cause = %v, want {%s %t}", err, code, remote)
 	}
 }

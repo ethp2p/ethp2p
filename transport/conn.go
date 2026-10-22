@@ -124,7 +124,7 @@ func (c *Conn) Done() <-chan struct{} { return c.ethp2pCtx.Done() }
 // timeout is Timeout; anything else is Unspecified.
 func (c *Conn) CloseCode() wire.Code {
 	err := ethp2pError(context.Cause(c.ethp2pCtx))
-	if closed, ok := errors.AsType[*ViewClosedError](err); ok {
+	if closed, ok := errors.AsType[*ConnClosedError](err); ok {
 		return closed.Code
 	}
 	if c.endpoint.Err() != nil {
@@ -141,7 +141,7 @@ func (c *Conn) Close() { c.CloseWithCode(wire.Closing) }
 // sends no GOAWAY. The first closure cause wins; later calls are no-ops.
 func (c *Conn) CloseWithCode(code wire.Code) {
 	c.closeSide(sideEthp2p, quic.ApplicationErrorCode(code.Wire()), code.String(), func() {
-		c.cancelEthp2p(&ViewClosedError{Code: code})
+		c.cancelEthp2p(&ConnClosedError{Code: code})
 	})
 }
 
@@ -206,7 +206,7 @@ func (c *Conn) closeSide(want side, code quic.ApplicationErrorCode, reason strin
 		onFirst()
 	}
 	if want == sideLibp2p {
-		c.cancelLibp2p(ErrViewClosed)
+		c.cancelLibp2p(ErrConnClosed)
 	}
 	// Releasing the last view closes the connection before its queued streams
 	// are reset, so the resets cannot hand the peer stream credit.

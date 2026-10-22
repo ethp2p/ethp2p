@@ -13,7 +13,7 @@ type dialState uint8
 const (
 	dialInFlight dialState = iota
 	// dialDisconnected: Disconnect landed mid-dial; the attempt's outbound
-	// view is rejected and its result is ErrDisconnected.
+	// connection is rejected and its result is ErrDisconnected.
 	dialDisconnected
 	// dialDriverGone: the driving caller cancelled; a live waiter may
 	// take over with a fresh attempt.

@@ -25,9 +25,9 @@ const (
 const maxControlFrame = 16 << 10
 
 // rawControlPeer speaks the control protocol by hand through quic-go against a
-// stack serving protocol 1. The stack's endpoint keeps a
-// libp2p view, so releasing the ethp2p view does not close the QUIC connection
-// before the raw peer reads GOAWAY.
+// stack serving protocol 1. The stack's endpoint keeps the QUIC connection's
+// libp2p side open, so closing the stack's connection does not close the QUIC
+// connection before the raw peer reads GOAWAY.
 type rawControlPeer struct {
 	stack        *Stack
 	prot         *Registration
@@ -35,7 +35,7 @@ type rawControlPeer struct {
 	raw          *quic.Conn
 	out          *quic.SendStream // our control stream, header written; nil without one
 	stackControl *quic.ReceiveStream
-	peer         *Peer // set once the stack admitted the view
+	peer         *Peer // set once the stack admitted the connection
 }
 
 func newRawControlPeer(t *testing.T) rawControlPeer {
@@ -98,7 +98,7 @@ func startRawControlPeerWith(t *testing.T, openControl bool, config *quic.Config
 }
 
 // newHelloedRawControlPeer sends a valid HELLO for protocol 1 and returns once
-// the stack admitted the view.
+// the stack admitted the connection.
 func newHelloedRawControlPeer(t *testing.T) rawControlPeer {
 	t.Helper()
 	p := newRawControlPeer(t)
@@ -118,7 +118,7 @@ func (p rawControlPeer) writeViolation(t *testing.T, raw []byte) {
 	t.Helper()
 	// The stack can reject the frame's length prefix before Write has
 	// buffered its body. Either a completed write or that exact remote reset
-	// is expected; GOAWAY and the view's end are checked separately.
+	// is expected; GOAWAY and the connection's end are checked separately.
 	_, err := p.out.Write(raw)
 	if err != nil {
 		reset, ok := errors.AsType[*quic.StreamError](err)
@@ -131,7 +131,7 @@ func (p rawControlPeer) writeViolation(t *testing.T, raw []byte) {
 func (p rawControlPeer) assertNoEvent(t *testing.T) {
 	t.Helper()
 	if ev, ok := p.prot.Next(); ok {
-		t.Fatalf("unadmitted view produced %+v", ev)
+		t.Fatalf("unadmitted connection produced %+v", ev)
 	}
 }
 
@@ -341,10 +341,10 @@ func TestControlHelloTimeoutWhileOutboundWriteBlocked(t *testing.T) {
 	p.assertNoEvent(t)
 }
 
-func TestControlHelloWriteFailureClosesView(t *testing.T) {
+func TestControlHelloWriteFailureClosesConnection(t *testing.T) {
 	// A HELLO spanning several packets cannot fit in quic-go's write buffer
 	// while the peer's one-byte window stays exhausted. STOP_SENDING must
-	// therefore fail the pending write and release the view before its deadline.
+	// therefore fail the pending write and release the connection before its deadline.
 	p := startRawControlPeerWith(t, true, &quic.Config{InitialStreamReceiveWindow: 1, MaxStreamReceiveWindow: 1}, false, 1023)
 	p.stackControl.CancelRead(streamCode(wire.Refused))
 	assertRawReadCancel(t, p.out, wire.Closing)
@@ -391,7 +391,7 @@ func TestControlEarlyStreamWaitsForHello(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = out.Close()
-	// The view is not admitted before HELLO arrives.
+	// The connection is not admitted before HELLO arrives.
 	select {
 	case <-p.wake:
 		ev, _ := p.prot.Next()

@@ -107,7 +107,7 @@ func DialRaw(tb testing.TB, ctx context.Context, addr net.Addr, remote identity.
 // NextRawStream pulls the next incoming bidirectional ethp2p stream, unread,
 // waiting on the view's wake channel. A stream already queued is returned even
 // if ctx has ended. Otherwise it returns ctx.Err() or a
-// transport.ErrViewClosed-matching error; if ctx has ended and the view has
+// transport.ErrConnClosed-matching error; if ctx has ended and the view has
 // closed, which one is unspecified.
 func NextRawStream(ctx context.Context, c *transport.Conn) (*quic.Stream, error) {
 	for {
@@ -117,7 +117,7 @@ func NextRawStream(ctx context.Context, c *transport.Conn) (*quic.Stream, error)
 		select {
 		case <-c.Streams():
 		case <-c.Done():
-			return nil, &transport.ViewClosedError{Code: c.CloseCode()}
+			return nil, &transport.ConnClosedError{Code: c.CloseCode()}
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
@@ -134,7 +134,7 @@ func NextRawUniStream(ctx context.Context, c *transport.Conn) (*quic.ReceiveStre
 		select {
 		case <-c.UniStreams():
 		case <-c.Done():
-			return nil, &transport.ViewClosedError{Code: c.CloseCode()}
+			return nil, &transport.ConnClosedError{Code: c.CloseCode()}
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}

@@ -536,7 +536,7 @@ func TestInteropUnconsumedEthp2pKeepsLibp2p(t *testing.T) {
 		conn, err := client.endpoint.Ethp2p().Dial(ctx, h.ethp2pAddr(server), server.endpoint.PeerID())
 		cancel()
 		if err != nil {
-			if closed, ok := errors.AsType[*transport.ViewClosedError](err); !ok || !closed.Remote || closed.Code != wire.Unspecified {
+			if closed, ok := errors.AsType[*transport.ConnClosedError](err); !ok || !closed.Remote || closed.Code != wire.Unspecified {
 				t.Fatalf("client %d ethp2p dial: %v", i, err)
 			}
 		} else {

@@ -266,7 +266,7 @@ func (e *Engine) handlePeerGone(p *PeerConn) {
 		}
 		e.config.Observer.OnPeerGone(p.id, cause)
 	}
-	// A binding that ends before its PeerDown would leave the view open with
+	// A binding that ends before its PeerDown would leave the connection open with
 	// nobody reading broadcast streams; closing the handle releases it.
 	if e.bindings[p.handle] == p {
 		delete(e.bindings, p.handle)
@@ -321,7 +321,7 @@ func (e *Engine) shutdown() {
 	// Every live PeerConn keeps its binding until PeerDown or its own end
 	// removes it, so this also closes every peer with a handshake event still
 	// queued. Senders of unprocessed events escape through ctx.Done(). Closing
-	// each handle releases views no other protocol holds.
+	// each handle releases connections no other protocol holds.
 	for handle, p := range e.bindings {
 		p.Close()
 		handle.Close(wire.Closing)

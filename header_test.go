@@ -21,7 +21,7 @@ func shortenClassifyTimeout(t *testing.T, timeout time.Duration) {
 }
 
 // headerReads reports the header reads in progress in direction d of id's
-// view, read on its supervisor's goroutine.
+// connection, read on its supervisor's goroutine.
 func headerReads(t *testing.T, s *Stack, id identity.PeerID, d int) int {
 	t.Helper()
 	s.mu.Lock()
@@ -149,7 +149,7 @@ func TestHeaderErrors(t *testing.T) {
 				return
 			}
 
-			// Header rejection must leave this admitted view usable in both
+			// Header rejection must leave this admitted connection usable in both
 			// directions, including after a timeout or a truncated FIN.
 			head := wire.AppendHeader(nil, 1)
 			if err := p.rawUni(t, append(slices.Clone(head), "uni recovery payload"...)).Close(); err != nil {

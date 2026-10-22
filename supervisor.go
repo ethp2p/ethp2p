@@ -14,14 +14,14 @@ import (
 	"github.com/quic-go/quic-go"
 )
 
-// peerSupervisor owns every view of one remote peer. Its goroutine (run) is
+// peerSupervisor owns every connection of one remote peer. Its goroutine (run) is
 // the only code that reads or writes conn, routes and handles. Fields marked
 // "stack.mu" are shared with other goroutines.
 //
 // run must never block on a consumer or the network, or routing and requests
 // for this peer stall: it runs no consumer code and takes no consumer lock
-// (a consumer's Peer.Close re-enters through the inbox), it releases views in
-// goroutines (closeView), and it does not hold stack.mu while ending handles,
+// (a consumer's Peer.Close re-enters through the inbox), it releases connections in
+// goroutines (closeConn), and it does not hold stack.mu while ending handles,
 // which takes protocol mutexes and resets streams.
 type peerSupervisor struct {
 	stack *Stack
@@ -31,26 +31,26 @@ type peerSupervisor struct {
 	record atomic.Pointer[enr.Record]
 
 	wakeCh chan struct{} // capacity 1; signalled after every inbox append
-	// inbox is run's work in arrival order: a new view, a Peer.Close,
+	// inbox is run's work in arrival order: a new connection, a Peer.Close,
 	// Disconnect or Stack.Close. stack.mu.
 	inbox []func()
-	info  *ConnInfo // stack.mu; nil unless a view is admitted
+	info  *ConnInfo // stack.mu; nil unless a connection is admitted
 
 	conn    *transport.Conn
 	ctl     *controlSession
 	routes  map[wire.Protocol]*peerDelivery
 	handles []*peerDelivery
-	// viewCtx ends when the view is dropped, which cancels header reads in
+	// connCtx ends when the connection is dropped, which cancels header reads in
 	// progress with Closing.
-	viewCtx    context.Context
-	viewCancel context.CancelFunc
+	connCtx    context.Context
+	connCancel context.CancelFunc
 	// reading counts header reads in progress per direction (uniDir, bidiDir).
 	// Streams waiting for a slot remain in transport's queues.
 	reading [2]int
 }
 
 // maxHeaderReads is MAX_STREAMS_PENDING_CLASSIFY: the stream headers read at
-// once per direction on one view.
+// once per direction on one connection.
 const maxHeaderReads = 4
 
 const (
@@ -61,7 +61,7 @@ const (
 // post appends a request under stack.mu and signals wake. Posting to a
 // supervisor that already exited (a later supervisor for the same peer may
 // exist) is dropped and reports false: the exited supervisor released its
-// view, so a request about that view needs nothing more.
+// connection, so a request about that connection needs nothing more.
 func (sup *peerSupervisor) post(req func()) bool {
 	s := sup.stack
 	s.mu.Lock()
@@ -84,7 +84,7 @@ func (sup *peerSupervisor) signal() {
 	}
 }
 
-// run exits once the peer has no view and no pending work.
+// run exits once the peer has no connection and no pending work.
 func (sup *peerSupervisor) run() {
 	for {
 		var streams, uniStreams <-chan struct{}
@@ -102,7 +102,7 @@ func (sup *peerSupervisor) run() {
 		case <-uniStreams:
 			sup.readHeaders()
 		case <-done:
-			sup.dropView(sup.conn.CloseCode(), false, nil)
+			sup.dropConn(sup.conn.CloseCode(), false, nil)
 		}
 		if sup.conn == nil && sup.tryExit() {
 			return
@@ -134,9 +134,9 @@ func (sup *peerSupervisor) tryExit() bool {
 }
 
 // attach runs the admission checks and returns the Connect result. The record
-// and protocol checks run before taking the table mutex, so a view that shares
-// no protocol never displaces a working view; they call no consumer code.
-func (sup *peerSupervisor) attach(v *pendingView) error {
+// and protocol checks run before taking the table mutex, so a connection that shares
+// no protocol never displaces a working connection; they call no consumer code.
+func (sup *peerSupervisor) attach(v *pendingConn) error {
 	id := sup.id
 	conn := v.ctl.conn
 	var rec *enr.Record
@@ -145,7 +145,7 @@ func (sup *peerSupervisor) attach(v *pendingView) error {
 		rec, err = enr.Decode(v.hello.Record)
 		if err != nil || rec.PeerID() != id {
 			sup.reject(v, wire.ControlViolation)
-			return &transport.ViewClosedError{Code: wire.ControlViolation}
+			return &transport.ConnClosedError{Code: wire.ControlViolation}
 		}
 	}
 	// Registration is immutable after Start, so protocols needs no lock.
@@ -157,7 +157,7 @@ func (sup *peerSupervisor) attach(v *pendingView) error {
 	}
 	if len(protocols) == 0 {
 		sup.reject(v, wire.NoSharedProtocols)
-		return &transport.ViewClosedError{Code: wire.NoSharedProtocols}
+		return &transport.ConnClosedError{Code: wire.NoSharedProtocols}
 	}
 	s := sup.stack
 	s.mu.Lock()
@@ -175,7 +175,7 @@ func (sup *peerSupervisor) attach(v *pendingView) error {
 	old := sup.conn
 	if old != nil {
 		if sup.info.Outbound != conn.Outbound() {
-			// Opposite directions: keep the view dialed by the lower peer.
+			// Opposite directions: keep the connection dialed by the lower peer.
 			wantOutbound := s.transport.PeerID() < id
 			if conn.Outbound() != wantOutbound {
 				s.mu.Unlock()
@@ -183,23 +183,23 @@ func (sup *peerSupervisor) attach(v *pendingView) error {
 				return nil
 			}
 		}
-		// Same direction, or the new view won: the newer view replaces the old.
+		// Same direction, or the new connection won: the newer connection replaces the old.
 	}
 	s.nextID++
 	info := &ConnInfo{ID: s.nextID, Peer: id, Outbound: conn.Outbound(), Since: time.Now()}
 	sup.info = info
-	s.views[conn] = struct{}{}
+	s.connections[conn] = struct{}{}
 	if d != nil {
 		sup.updateRecord(d.rec)
 	}
 	sup.updateRecord(rec)
 	s.mu.Unlock()
 	if old != nil {
-		// The replaced view's PeerDowns precede the new view's PeerUps.
-		sup.dropView(wire.Duplicate, true, nil)
+		// The replaced connection's PeerDowns precede the new connection's PeerUps.
+		sup.dropConn(wire.Duplicate, true, nil)
 	}
 	sup.conn, sup.ctl = conn, v.ctl
-	sup.viewCtx, sup.viewCancel = context.WithCancel(context.Background())
+	sup.connCtx, sup.connCancel = context.WithCancel(context.Background())
 	routes := make(map[wire.Protocol]*peerDelivery)
 	var handles []*peerDelivery
 	for _, protocol := range protocols {
@@ -212,7 +212,7 @@ func (sup *peerSupervisor) attach(v *pendingView) error {
 	}
 	sup.routes = routes
 	sup.handles = handles
-	// dropView above cleared info for the replaced view; restore the new one.
+	// dropConn above cleared info for the replaced connection; restore the new one.
 	s.mu.Lock()
 	sup.info = info
 	s.mu.Unlock()
@@ -220,10 +220,10 @@ func (sup *peerSupervisor) attach(v *pendingView) error {
 	s.wg.Go(func() {
 		code, goAway, ok := ctl.readGoAway()
 		if ok {
-			// A dropped post means the supervisor exited, and with it the view.
+			// A dropped post means the supervisor exited, and with it the connection.
 			sup.post(func() {
 				if sup.conn == conn {
-					sup.dropView(code, goAway, nil)
+					sup.dropConn(code, goAway, nil)
 				}
 			})
 		}
@@ -232,10 +232,10 @@ func (sup *peerSupervisor) attach(v *pendingView) error {
 	return nil
 }
 
-// reject releases a view that admission did not take, in a goroutine joined
-// by Close, so GOAWAY_TIMEOUT never blocks run. The view never reached
-// s.views, so it has no traffic to account.
-func (sup *peerSupervisor) reject(v *pendingView, code wire.Code) {
+// reject releases a connection that admission did not take, in a goroutine joined
+// by Close, so GOAWAY_TIMEOUT never blocks run. The connection never reached
+// s.connections, so it has no traffic to account.
+func (sup *peerSupervisor) reject(v *pendingConn, code wire.Code) {
 	sup.stack.wg.Go(func() { v.release(code) })
 }
 
@@ -244,7 +244,7 @@ func (sup *peerSupervisor) reject(v *pendingView, code wire.Code) {
 // headerRead calls this again when a slot frees, so no wake is lost.
 // Each read runs in its own goroutine and reports back through the inbox.
 func (sup *peerSupervisor) readHeaders() {
-	conn, ctx := sup.conn, sup.viewCtx
+	conn, ctx := sup.conn, sup.connCtx
 	for _, d := range [...]int{uniDir, bidiDir} {
 		for sup.reading[d] < maxHeaderReads {
 			var s receivedStream
@@ -307,7 +307,7 @@ func readHeader(ctx context.Context, s receivedStream) (wire.Protocol, error) {
 }
 
 // headerRead routes a stream whose header read ended. Protocol 0 here is a
-// control violation: the view's one control stream was taken before
+// control violation: the connection's one control stream was taken before
 // admission.
 func (sup *peerSupervisor) headerRead(conn *transport.Conn, d int, s receivedStream, sel wire.Protocol, err error) {
 	if sup.conn != conn {
@@ -322,7 +322,7 @@ func (sup *peerSupervisor) headerRead(conn *transport.Conn, d int, s receivedStr
 		switch {
 		case sel == control.ControlProtocol:
 			cancelReceived(s, wire.ControlViolation)
-			sup.dropView(wire.ControlViolation, true, nil)
+			sup.dropConn(wire.ControlViolation, true, nil)
 			return
 		case route == nil:
 			cancelReceived(s, wire.UnsupportedProtocol)
@@ -333,11 +333,11 @@ func (sup *peerSupervisor) headerRead(conn *transport.Conn, d int, s receivedStr
 	sup.readHeaders()
 }
 
-// dropView ends the current view: every handle gets PeerDown with code, and
-// the view is released with code, sending GOAWAY when goAway is set. done, if
-// given, closes once the view is released. Transport resets streams still
+// dropConn ends the current connection: every handle gets PeerDown with code, and
+// the connection is released with code, sending GOAWAY when goAway is set. done, if
+// given, closes once the connection is released. Transport resets streams still
 // queued with Closing on release.
-func (sup *peerSupervisor) dropView(code wire.Code, goAway bool, done chan<- struct{}) {
+func (sup *peerSupervisor) dropConn(code wire.Code, goAway bool, done chan<- struct{}) {
 	conn, ctl := sup.conn, sup.ctl
 	if conn == nil {
 		if done != nil {
@@ -345,7 +345,7 @@ func (sup *peerSupervisor) dropView(code wire.Code, goAway bool, done chan<- str
 		}
 		return
 	}
-	sup.viewCancel()
+	sup.connCancel()
 	sup.reading = [2]int{}
 	sup.conn, sup.ctl = nil, nil
 	sup.routes = nil
@@ -358,10 +358,10 @@ func (sup *peerSupervisor) dropView(code wire.Code, goAway bool, done chan<- str
 	s.mu.Lock()
 	sup.info = nil
 	s.mu.Unlock()
-	s.closeView(ctl, code, goAway, done)
+	s.closeConn(ctl, code, goAway, done)
 }
 
-// handleClosed ends the view once no protocol holds it anymore.
+// handleClosed ends the connection once no protocol holds it anymore.
 func (sup *peerSupervisor) handleClosed() {
 	if sup.conn == nil {
 		return
@@ -374,7 +374,7 @@ func (sup *peerSupervisor) handleClosed() {
 			return
 		}
 	}
-	sup.dropView(wire.NoSharedProtocols, true, nil)
+	sup.dropConn(wire.NoSharedProtocols, true, nil)
 }
 
 // updateRecord keeps the higher Seq; nil is ignored. It runs under stack.mu:

@@ -126,7 +126,7 @@ func (r *rawBroadcastPeer) awaitGone(t *testing.T) error {
 	}
 }
 
-// awaitRelease waits for the server to release the view: with broadcast the
+// awaitRelease waits for the server to release the connection: with broadcast the
 // only protocol, a closed handle leaves no protocol holding it.
 func (r *rawBroadcastPeer) awaitRelease(t *testing.T) {
 	t.Helper()
@@ -276,7 +276,7 @@ func awaitHeld(t *testing.T, r *rawBroadcastPeer, n int) {
 	}
 }
 
-func TestEngineCloseReleasesViews(t *testing.T) {
+func TestEngineCloseReleasesConnections(t *testing.T) {
 	r := newRawBroadcastPeer(t, nil)
 	r.handshake(t)
 	if err := r.engine.Close(); err != nil {

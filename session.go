@@ -18,12 +18,12 @@ import (
 // TODO: control also goes through stack.Register.
 
 // goAwayTimeout is GOAWAY_TIMEOUT. It bounds GOAWAY and FIN, so a peer
-// that stops reading cannot stall a view's release.
+// that stops reading cannot stall a connection's release.
 var goAwayTimeout = time.Second
 
-// controlSession runs the control protocol on one view and exists only once
+// controlSession runs the control protocol on one connection and exists only once
 // our HELLO is written. The stack opens our control stream before any other
-// stream on the view, and every release of the view goes through close,
+// stream on the connection, and every release of the connection goes through close,
 // so an outgoing GOAWAY always follows HELLO and precedes the release.
 type controlSession struct {
 	conn *transport.Conn
@@ -37,16 +37,16 @@ type controlSession struct {
 }
 
 // openControl opens our control stream, the first stream the stack opens on
-// the view, and writes its header and HELLO before returning, so a view's
+// the connection, and writes its header and HELLO before returning, so a connection's
 // controlSession exists only once its HELLO is written and close may always
 // send GOAWAY. The open and the write both end when ctx ends; the caller
 // gives ctx the HELLO deadline (HELLO_TIMEOUT from the stack receiving the
-// view). A HELLO is at most MAX_CONTROL_FRAME, so the write blocks only on a
+// connection). A HELLO is at most MAX_CONTROL_FRAME, so the write blocks only on a
 // peer that grants less stream or connection credit than that.
 //
-// On failure it releases the view without GOAWAY, since the peer never read
+// On failure it releases the connection without GOAWAY, since the peer never read
 // our HELLO, and returns the cause. One code, computed once, both resets a
-// stream it opened and closes the view: Closing when ctx ended, Timeout at
+// stream it opened and closes the connection: Closing when ctx ended, Timeout at
 // the deadline, Unspecified otherwise. Nothing is reset when the connection
 // ended, and a peer's STOP_SENDING has already reset the stream with the
 // peer's code, which quic-go keeps.
@@ -86,7 +86,7 @@ func helloWriteCode(ctx context.Context, err error) wire.Code {
 // stream, its control stream, and reads its header and HELLO. The caller
 // gives ctx the same HELLO deadline as openControl. Bidirectional streams
 // stay in transport's queue until the supervisor reads them after admission.
-// On failure it releases the view and returns the cause; transport resets
+// On failure it releases the connection and returns the cause; transport resets
 // streams still queued with Closing.
 func (s *controlSession) awaitHello(ctx context.Context) (control.PeerHello, error) {
 	deadline, _ := ctx.Deadline()
@@ -98,11 +98,11 @@ func (s *controlSession) awaitHello(ctx context.Context) (control.PeerHello, err
 			case <-s.conn.UniStreams():
 				continue
 			case <-s.conn.Done():
-				return control.PeerHello{}, &transport.ViewClosedError{Code: s.conn.CloseCode()}
+				return control.PeerHello{}, &transport.ConnClosedError{Code: s.conn.CloseCode()}
 			case <-ctx.Done():
 				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 					s.close(wire.ControlViolation, true)
-					return control.PeerHello{}, &transport.ViewClosedError{Code: wire.ControlViolation}
+					return control.PeerHello{}, &transport.ConnClosedError{Code: wire.ControlViolation}
 				}
 				s.close(wire.Closing, true)
 				return control.PeerHello{}, ctx.Err()
@@ -114,7 +114,7 @@ func (s *controlSession) awaitHello(ctx context.Context) (control.PeerHello, err
 	if s.closing.Load() {
 		s.mu.Unlock()
 		in.CancelRead(streamCode(wire.Closing))
-		return control.PeerHello{}, &transport.ViewClosedError{Code: wire.Closing}
+		return control.PeerHello{}, &transport.ConnClosedError{Code: wire.Closing}
 	}
 	s.peer = in
 	s.mu.Unlock()
@@ -143,10 +143,10 @@ func (s *controlSession) awaitHello(ctx context.Context) (control.PeerHello, err
 }
 
 // readGoAway reads one frame from the peer's control stream after its HELLO,
-// which must be GOAWAY. It reports the view's closing code and whether we
+// which must be GOAWAY. It reports the connection's closing code and whether we
 // still owe the peer a GOAWAY. If the stream ends or fails first,
 // classifyReadError decides. It reports ok false when the stack closed the
-// view itself or the connection ended, since then nothing is left to do.
+// connection itself or the underlying QUIC connection ended, since then nothing is left to do.
 func (s *controlSession) readGoAway() (code wire.Code, goAway, ok bool) {
 	parsed, err := control.ReadGoAway(s.peer)
 	if err != nil {
@@ -155,9 +155,9 @@ func (s *controlSession) readGoAway() (code wire.Code, goAway, ok bool) {
 	return parsed, false, true
 }
 
-// classifyReadError maps a failed control read to the view's closing code and
+// classifyReadError maps a failed control read to the connection's closing code and
 // whether we send GOAWAY. ok is false when the stack is already closing the
-// view or the whole connection ended.
+// connection or the underlying QUIC connection ended.
 func (s *controlSession) classifyReadError(err error, first bool) (code wire.Code, goAway, ok bool) {
 	if s.closing.Load() || transport.ConnectionClosed(err) {
 		return wire.Unspecified, false, false
@@ -176,20 +176,21 @@ func (s *controlSession) classifyReadError(err error, first bool) (code wire.Cod
 	return wire.ControlViolation, true, true
 }
 
-// readFailure closes the view for a failed HELLO read and returns the cause.
-// A connection end is left to the view, which reports it through CloseCode.
+// readFailure closes the connection for a failed HELLO read and returns the cause.
+// An end of the underlying QUIC connection is left to the connection, which
+// reports it through CloseCode.
 func (s *controlSession) readFailure(err error) error {
 	code, goAway, ok := s.classifyReadError(err, true)
 	if !ok {
 		return err
 	}
 	s.close(code, goAway)
-	return &transport.ViewClosedError{Code: code, Remote: !goAway}
+	return &transport.ConnClosedError{Code: code, Remote: !goAway}
 }
 
-// close is the view's only release: it ends our control stream within
+// close is the connection's only release: it ends our control stream within
 // GOAWAY_TIMEOUT, writing GOAWAY first when goAway is set, cancels reading
-// the peer's unless the peer closed it, and releases the view with code. code
+// the peer's unless the peer closed it, and releases the connection with code. code
 // must be a stack code.
 func (s *controlSession) close(code wire.Code, goAway bool) {
 	s.closeOnce.Do(func() {

@@ -154,7 +154,7 @@ func (e Event) Cancel(code wire.Code) {
 // Reject refuses a StreamIn event. Other events are unchanged.
 func (e Event) Reject() { e.Cancel(wire.Refused) }
 
-// Peer is one Protocol's handle for one view. A new view gets a new handle.
+// Peer is one Protocol's handle for one connection. A new connection gets a new handle.
 // Its context ends before the protocol can receive PeerDown.
 type Peer struct {
 	ctx      context.Context
@@ -236,8 +236,8 @@ func (p *Peer) OpenStream(ctx context.Context) (Stream, error) {
 }
 
 // Close ends this handle: queued streams are reset, its context ends, and a
-// local PeerDown with code is queued. Other protocols keep using the view; when
-// no protocol holds it, the stack closes the view. Idempotent.
+// local PeerDown with code is queued. Other protocols keep using the connection; when
+// no protocol holds it, the stack closes the connection. Idempotent.
 func (p *Peer) Close(code wire.Code) {
 	if p.delivery.closePeer(code, wire.UnsupportedProtocol) {
 		p.sup.post(p.sup.handleClosed)
@@ -252,7 +252,7 @@ type peerDelivery struct {
 	up       bool
 	down     bool
 	code     wire.Code
-	// streams is bounded by the view's QUIC stream limits: each holds stream
+	// streams is bounded by the connection's QUIC stream limits: each holds stream
 	// credit until Next returns it or closePeer resets it.
 	streams []receivedStream
 	ready   *list.Element

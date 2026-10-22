@@ -25,9 +25,9 @@ var (
 
 const defaultTimeout = 5 * time.Second
 
-// Stack owns ethp2p views, registration, the control protocol and delivery
+// Stack owns ethp2p connections, registration, the control protocol and delivery
 // queues. Construct it with NewStack; its zero value is not usable. It runs
-// one accept loop, one control handshake per new view, and one supervisor
+// one accept loop, one control handshake per new connection, and one supervisor
 // goroutine per peer.
 type Stack struct {
 	config Config
@@ -35,7 +35,7 @@ type Stack struct {
 	ctx    context.Context // ends in Close; stops the accept loop and handshakes
 	cancel context.CancelFunc
 	// wg holds the accept loop, handshakes, supervisors, control writers and
-	// readers, header reads and closeView goroutines; joined by Close.
+	// readers, header reads and closeConn goroutines; joined by Close.
 	wg sync.WaitGroup
 
 	transport *transport.Ethp2pTransport
@@ -53,7 +53,7 @@ type Stack struct {
 	enr           *enr.Record
 	registrations []*Registration // appended by Register; immutable once serving
 	peers         map[identity.PeerID]*peerSupervisor
-	views         map[*transport.Conn]struct{} // committed views not yet released
+	connections   map[*transport.Conn]struct{} // committed connections not yet released
 	dials         map[identity.PeerID]*dialAttempt
 
 	nextID         ConnID
@@ -76,7 +76,7 @@ type Config struct {
 	// endpoint's identity.
 	ENR *enr.Record
 	// HelloTimeout is HELLO_TIMEOUT, counted from when the stack receives
-	// a view. Zero means 5 seconds.
+	// a connection. Zero means 5 seconds.
 	HelloTimeout time.Duration
 	// HeaderTimeout is CLASSIFY_TIMEOUT for reading one stream header.
 	// Zero means 5 seconds.
@@ -92,10 +92,10 @@ func (c *Config) Effective() Config {
 	}
 }
 
-// ConnID identifies an admitted view locally. IDs increase and are never reused.
+// ConnID identifies an admitted connection locally. IDs increase and are never reused.
 type ConnID uint64
 
-// ConnInfo is a snapshot of an active view.
+// ConnInfo is a snapshot of an active connection.
 type ConnInfo struct {
 	ID   ConnID
 	Peer identity.PeerID
@@ -117,19 +117,19 @@ func NewStack(t *transport.Ethp2pTransport, cfg Config) (*Stack, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 
 	ret := &Stack{
-		transport: t,
-		config:    cfg.Effective(),
-		ctx:       ctx,
-		cancel:    cancel,
-		peers:     make(map[identity.PeerID]*peerSupervisor),
-		views:     make(map[*transport.Conn]struct{}),
-		dials:     make(map[identity.PeerID]*dialAttempt),
+		transport:   t,
+		config:      cfg.Effective(),
+		ctx:         ctx,
+		cancel:      cancel,
+		peers:       make(map[identity.PeerID]*peerSupervisor),
+		connections: make(map[*transport.Conn]struct{}),
+		dials:       make(map[identity.PeerID]*dialAttempt),
 	}
 	return ret, nil
 }
 
-// Start freezes registration, fixes the HELLO every view sends, and starts
-// accepting views. It may be called once. Listening itself begins at
+// Start freezes registration, fixes the HELLO every connection sends, and starts
+// accepting connections. It may be called once. Listening itself begins at
 // Endpoint.Start, which the application calls before Start per
 // the startup choreography.
 func (s *Stack) Start() error {
@@ -165,8 +165,8 @@ func (s *Stack) Start() error {
 	return nil
 }
 
-// acceptLoop runs each inbound view's handshake in its own goroutine, so a
-// peer slow to send HELLO never delays the next accept, then hands the view
+// acceptLoop runs each inbound connection's handshake in its own goroutine, so a
+// peer slow to send HELLO never delays the next accept, then hands the connection
 // to its peer's supervisor.
 func (s *Stack) acceptLoop() {
 	for {
@@ -188,9 +188,9 @@ func (s *Stack) acceptLoop() {
 }
 
 // handshake writes our HELLO (openControl), then waits for the peer's, both
-// within HELLO_TIMEOUT of now. On failure the view is released and the cause
+// within HELLO_TIMEOUT of now. On failure the connection is released and the cause
 // returned.
-func (s *Stack) handshake(ctx context.Context, conn *transport.Conn) (*pendingView, error) {
+func (s *Stack) handshake(ctx context.Context, conn *transport.Conn) (*pendingConn, error) {
 	ctx, cancel := context.WithDeadline(ctx, time.Now().Add(s.config.HelloTimeout))
 	defer cancel()
 	ctl, err := openControl(ctx, conn, s.helloBytes)
@@ -201,21 +201,21 @@ func (s *Stack) handshake(ctx context.Context, conn *transport.Conn) (*pendingVi
 	if err != nil {
 		return nil, err
 	}
-	return &pendingView{ctl: ctl, hello: h}, nil
+	return &pendingConn{ctl: ctl, hello: h}, nil
 }
 
-type pendingView struct {
+type pendingConn struct {
 	ctl   *controlSession
 	hello control.PeerHello
 }
 
-// release sends GOAWAY and releases the view. Transport resets any streams
+// release sends GOAWAY and releases the connection. Transport resets any streams
 // still queued for admission with Closing.
-func (v *pendingView) release(code wire.Code) { v.ctl.close(code, true) }
+func (v *pendingConn) release(code wire.Code) { v.ctl.close(code, true) }
 
-// attach routes a view to its peer's supervisor, starting one when needed.
-// It reports whether the supervisor took the view.
-func (s *Stack) attach(v *pendingView, result chan<- error) bool {
+// attach routes a connection to its peer's supervisor, starting one when needed.
+// It reports whether the supervisor took the connection.
+func (s *Stack) attach(v *pendingConn, result chan<- error) bool {
 	s.mu.Lock()
 	if s.state == stateClosed {
 		s.mu.Unlock()
@@ -239,20 +239,20 @@ func (s *Stack) attach(v *pendingView, result chan<- error) bool {
 	return true
 }
 
-// closeView releases a view with code in a goroutine joined by Close:
+// closeConn releases a connection with code in a goroutine joined by Close:
 // GOAWAY_TIMEOUT bounds the GOAWAY write, so the supervisor never waits for
-// it. goAway is false when the peer closed the view or the connection ended.
-// done, if given, closes once the view's traffic is accounted.
-func (s *Stack) closeView(ctl *controlSession, code wire.Code, goAway bool, done chan<- struct{}) {
+// it. goAway is false when the peer closed the connection or the underlying QUIC connection ended.
+// done, if given, closes once the connection's traffic is accounted.
+func (s *Stack) closeConn(ctl *controlSession, code wire.Code, goAway bool, done chan<- struct{}) {
 	conn := ctl.conn
 	s.wg.Go(func() {
 		ctl.close(code, goAway)
 		s.mu.Lock()
-		if _, ok := s.views[conn]; ok {
+		if _, ok := s.connections[conn]; ok {
 			sent, received := conn.ConnectionStats()
 			s.sent += sent
 			s.received += received
-			delete(s.views, conn)
+			delete(s.connections, conn)
 		}
 		s.mu.Unlock()
 		if done != nil {
@@ -271,8 +271,8 @@ func (s *Stack) localProtocols() []wire.Protocol {
 	return protocols
 }
 
-// Disconnect abandons the peer's dial and releases its view, returning once
-// the view is released. Marking the dial record disconnected keeps an outbound
+// Disconnect abandons the peer's dial and releases its connection, returning once
+// the connection is released. Marking the dial record disconnected keeps an outbound
 // dial that completes afterwards from being accepted; a dial started later
 // gets a fresh record and is unaffected. An unknown peer is a no-op.
 func (s *Stack) Disconnect(id identity.PeerID) error {
@@ -287,18 +287,18 @@ func (s *Stack) Disconnect(id identity.PeerID) error {
 		return nil
 	}
 	done := make(chan struct{})
-	sup.inbox = append(sup.inbox, func() { sup.dropView(wire.Closing, true, done) })
+	sup.inbox = append(sup.inbox, func() { sup.dropConn(wire.Closing, true, done) })
 	s.mu.Unlock()
 	sup.signal()
 	<-done
 	return nil
 }
 
-// Close releases every view without closing the endpoint or socket, then joins
+// Close releases every connection without closing the endpoint or socket, then joins
 // every stack goroutine. It is idempotent: later calls return nil at once.
 // The phases are sequenced: cancel stops the accept loop and handshakes,
 // the accept loop (the only handshake spawner) is joined, supervisors are
-// signalled to drop their views, and only then is wg joined - so no
+// signalled to drop their connections, and only then is wg joined - so no
 // goroutine can be added to wg while Close waits on it.
 func (s *Stack) Close() error {
 	s.mu.Lock()
@@ -314,7 +314,7 @@ func (s *Stack) Close() error {
 	acceptDone := s.acceptDone
 	var sups []*peerSupervisor
 	for _, sup := range s.peers {
-		sup.inbox = append(sup.inbox, func() { sup.dropView(wire.Closing, true, nil) })
+		sup.inbox = append(sup.inbox, func() { sup.dropConn(wire.Closing, true, nil) })
 		sups = append(sups, sup)
 	}
 	s.mu.Unlock()
@@ -324,13 +324,13 @@ func (s *Stack) Close() error {
 	for _, sup := range sups {
 		sup.signal()
 	}
-	// Supervisors and the closeView goroutines they start are all in wg, so
-	// this also waits for every view's release.
+	// Supervisors and the closeConn goroutines they start are all in wg, so
+	// this also waits for every connection's release.
 	s.wg.Wait()
 	return nil
 }
 
-// Connections returns snapshots of connected views sorted by local ConnID.
+// Connections returns snapshots of active connections sorted by local ConnID.
 func (s *Stack) Connections() []ConnInfo {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -344,7 +344,7 @@ func (s *Stack) Connections() []ConnInfo {
 	return infos
 }
 
-// Traffic returns cumulative QUIC traffic across committed views, including
+// Traffic returns cumulative QUIC traffic across committed connections, including
 // released ones. Shared connections include libp2p bytes.
 //
 // TODO: rename to Stats, and return a copy of all connection stats, maybe with a custom type []ConnectionStats with Totals().
@@ -352,7 +352,7 @@ func (s *Stack) Traffic() (sent, received uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	sent, received = s.sent, s.received
-	for conn := range s.views {
+	for conn := range s.connections {
 		a, b := conn.ConnectionStats()
 		sent += a
 		received += b
@@ -458,7 +458,7 @@ func (s *Stack) Connect(ctx context.Context, target *enr.Record) error {
 		case s.state == stateClosed:
 			d.err = ErrStackClosed
 		case s.peers[id] != nil && s.peers[id].info != nil:
-			// The attempt's own view, or one that beat it under the duplicate
+			// The attempt's own connection, or one that beat it under the duplicate
 			// rule, is active: either way the peer is connected.
 			s.peers[id].updateRecord(target)
 		case d.state == dialDisconnected:
@@ -466,7 +466,7 @@ func (s *Stack) Connect(ctx context.Context, target *enr.Record) error {
 		default:
 			d.err = errors.Join(failures...)
 			if d.err == nil {
-				d.err = errors.New("admitted view closed before Connect completed")
+				d.err = errors.New("admitted connection closed before Connect completed")
 			}
 			if ctx.Err() != nil {
 				d.state = dialDriverGone
