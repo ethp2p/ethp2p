@@ -1,0 +1,67 @@
+# Dev tools are pinned here; Go itself comes from go.mod. Run `mise install`
+# once, then `mise tasks` lists the commands below.
+
+[tools]
+buf = "1.57.0"
+golangci-lint = "2.15.0"
+rumdl = "0.2.55"
+staticcheck = "2026.2.1"
+uv = "0.9.20"
+
+[tasks.build]
+description = "Regenerate protobufs and build all Go packages"
+run = ["buf generate", "go build ./..."]
+
+[tasks.proto]
+description = "Regenerate protobufs only"
+run = "buf generate"
+
+[tasks.proto-lint]
+description = "Lint proto files"
+run = "buf lint"
+
+[tasks.install-cli]
+description = "Install Python CLI"
+dir = "sim/cli"
+run = "uv sync"
+
+[tasks.specs]
+description = "Format specs"
+run = "rumdl fmt specs/"
+
+[tasks.topology]
+description = "Generate a topology"
+usage = '''
+arg "[n]" default="10"
+arg "[d]" default="4"
+arg "[seed]" default="42"
+arg "[out]" default="topology.json"
+'''
+run = 'uv run --project sim/cli simctl topology -n "${usage_n?}" -d "${usage_d?}" -s "${usage_seed?}" -o "${usage_out?}"'
+
+[tasks.test-simnet]
+description = "Run simnet tests"
+run = "go test ./sim/... -v"
+
+[tasks.shadow]
+description = "Run a Shadow simulation"
+usage = 'arg "[config]" default="config.yaml"'
+run = 'uv run --project sim/cli simctl run "${usage_config?}" --mode=shadow'
+
+[tasks.build-simnode]
+description = "Build the simnode binary"
+run = "go build -o sim/simcfg/simnode/simnode ./sim/simcfg/simnode"
+
+[tasks.init-config]
+description = "Generate default config"
+usage = 'arg "[out]" default="config.yaml"'
+run = 'uv run --project sim/cli simctl init -o "${usage_out?}"'
+
+[tasks.analyze]
+description = "Open analysis notebook"
+dir = "sim/analysis"
+run = "jupyter notebook broadcast-analysis.ipynb"
+
+[tasks.clean]
+description = "Clean generated files"
+run = "rm -rf runs/ topology.json config.yaml sim/simcfg/simnode/simnode"

@@ -30,8 +30,9 @@ jobs:
       - name: Run go vet
         run: go vet ./...
 
-      - name: Install staticcheck
-        run: go install honnef.co/go/tools/cmd/staticcheck@latest
+      - uses: jdx/mise-action@v5
+        with:
+          install_args: staticcheck
 
       - name: Run staticcheck
         run: staticcheck ./...
@@ -56,7 +57,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: astral-sh/setup-uv@v6
+      - uses: jdx/mise-action@v5
+        with:
+          install_args: uv
 
       - name: Run sim CLI tests
         run: cd sim/cli && uv sync && uv run python -m unittest discover -s tests

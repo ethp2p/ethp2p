@@ -33,13 +33,13 @@ The transport, peering, and control layers follow. In parallel, we are researchi
 | [Reed-Solomon strategy](specs/003-ec-broadcast-rs.md)    | Per-chunk hash verification, bitmap routing, consistent-hash relay dedup |
 | [RLNC strategy](specs/004-ec-broadcast-rlnc.md)          | Ristretto255 arithmetic, rank-based routing, subspace fingerprinting     |
 
-When working on specs, run:
+Dev tools are pinned in `mise.toml`: run `mise install` once, and `mise tasks` lists the project commands. When working on specs, run:
 
 ```bash
-just specs
+mise run specs
 ```
 
-This installs `rumdl` if needed and formats files under `specs/`.
+This formats files under `specs/` with the pinned `rumdl`.
 
 ## Transport
 
