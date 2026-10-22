@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ethp2p/ethp2p/control"
 	"github.com/ethp2p/ethp2p/enr"
 	"github.com/ethp2p/ethp2p/identity"
 	"github.com/ethp2p/ethp2p/transport"
@@ -335,13 +336,9 @@ func TestDisconnectBeforeAttach(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	v, err := left.handshake(ctx, conn)
-	if err != nil {
-		t.Fatal(err)
-	}
 	id := b.Endpoint.PeerID()
 	// Plant the dial record a Connect would hold while dialing, so Disconnect
-	// marks it and the late attach is rejected.
+	// marks it and the late admission is rejected.
 	left.mu.Lock()
 	left.dials[id] = &dialAttempt{done: make(chan struct{}), cancel: func() {}}
 	left.mu.Unlock()
@@ -349,8 +346,8 @@ func TestDisconnectBeforeAttach(t *testing.T) {
 		t.Fatal(err)
 	}
 	result := make(chan error, 1)
-	if !left.attach(v, result) {
-		t.Fatal("attach refused on an open stack")
+	if err := left.supervise(ctx, conn, result); err != nil {
+		t.Fatal(err)
 	}
 	if err := <-result; !errors.Is(err, ErrDisconnected) {
 		t.Fatalf("attach = %v", err)
@@ -368,6 +365,50 @@ func TestDisconnectBeforeAttach(t *testing.T) {
 	left.mu.Unlock()
 	if err := left.Disconnect("unknown"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// An inbound connection still in its handshake belongs to Disconnect: it is
+// released with Closing, and a HELLO sent afterwards admits nothing.
+func TestDisconnectCancelsPendingInbound(t *testing.T) {
+	a, b := transporttest.NewEndpoint(t), transporttest.NewEndpoint(t)
+	// Retain libp2p so the physical connection stays open until GOAWAY is read.
+	keepLibp2p(t, a)
+	left := newTestStack(t, a)
+	prot, _ := registerTestProtocol(t, left, 1)
+	startTestStack(t, left)
+	ctx, cancel := context.WithTimeout(t.Context(), testTimeout)
+	defer cancel()
+	// b runs no stack, so it never answers left's HELLO by itself.
+	conn, err := b.Eth.Dial(ctx, a.Endpoint.Addr(), a.Endpoint.PeerID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// left's HELLO arrives once the handshake has begun.
+	var in *quic.ReceiveStream
+	waitFor(t, func() bool {
+		var ok bool
+		in, ok = conn.NextUniStream()
+		return ok
+	})
+	if _, err := control.ReadHello(in); err != nil {
+		t.Fatal(err)
+	}
+	if err := left.Disconnect(b.Endpoint.PeerID()); err != nil {
+		t.Fatal(err)
+	}
+	// The late HELLO either fails to write or is ignored.
+	hello, err := control.HelloBytes([]wire.Protocol{1}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = openControl(ctx, conn, hello)
+	assertRawGoAway(t, in, wire.Closing)
+	if infos := left.Connections(); len(infos) != 0 {
+		t.Fatalf("disconnected peer admitted: %+v", infos)
+	}
+	if ev, ok := prot.Next(); ok {
+		t.Fatalf("disconnected peer produced %+v", ev)
 	}
 }
 

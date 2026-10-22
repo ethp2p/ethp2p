@@ -165,32 +165,25 @@ func (s *Stack) Start() error {
 	return nil
 }
 
-// acceptLoop runs each inbound connection's handshake in its own goroutine, so a
-// peer slow to send HELLO never delays the next accept, then hands the connection
-// to its peer's supervisor.
+// acceptLoop hands each inbound connection to its peer's supervisor, which runs
+// the handshake, so a peer slow to send HELLO never delays the next accept.
 func (s *Stack) acceptLoop() {
 	for {
 		conn, err := s.transport.Accept(s.ctx)
 		if err != nil {
 			return
 		}
-		// TODO: this immediately starts a peerSupervisor.
 		// TODO: the peerBinding should disappear.
-		// TODO: on incoming connection, we wrap in peerSupervisor and emit the PeerUp to Control
-		// TODO: Control takes over and we await a handshaken event. We may want
-		// TODO:
-		s.wg.Go(func() {
-			if v, err := s.handshake(s.ctx, conn); err == nil && !s.attach(v, nil) {
-				v.release(wire.Closing)
-			}
-		})
+		// TODO: Control takes over the handshake: the supervisor emits the connection's PeerUp to Control and awaits its handshaken event.
+		// A refusal means Close began; supervise already closed the connection.
+		_ = s.supervise(s.ctx, conn, nil)
 	}
 }
 
 // handshake writes our HELLO (openControl), then waits for the peer's, both
 // within HELLO_TIMEOUT of now. On failure the connection is released and the cause
 // returned.
-func (s *Stack) handshake(ctx context.Context, conn *transport.Conn) (*pendingConn, error) {
+func (s *Stack) handshake(ctx context.Context, conn *transport.Conn) (*handshakenConn, error) {
 	ctx, cancel := context.WithDeadline(ctx, time.Now().Add(s.config.HelloTimeout))
 	defer cancel()
 	ctl, err := openControl(ctx, conn, s.helloBytes)
@@ -201,42 +194,52 @@ func (s *Stack) handshake(ctx context.Context, conn *transport.Conn) (*pendingCo
 	if err != nil {
 		return nil, err
 	}
-	return &pendingConn{ctl: ctl, hello: h}, nil
+	return &handshakenConn{ctl: ctl, hello: h}, nil
 }
 
-type pendingConn struct {
+// handshakenConn is a connection whose HELLOs are exchanged and which has not
+// yet been admitted or rejected.
+type handshakenConn struct {
 	ctl   *controlSession
 	hello control.PeerHello
 }
 
 // release sends GOAWAY and releases the connection. Transport resets any streams
 // still queued for admission with Closing.
-func (v *pendingConn) release(code wire.Code) { v.ctl.close(code, true) }
+func (v *handshakenConn) release(code wire.Code) { v.ctl.close(code, true) }
 
-// attach routes a connection to its peer's supervisor, starting one when needed.
-// It reports whether the supervisor took the connection.
-func (s *Stack) attach(v *pendingConn, result chan<- error) bool {
+// supervise hands a connection that just passed TLS to its peer's supervisor,
+// starting one when needed. From here the supervisor owns the connection: it
+// runs the handshake under ctx (the stack's context for accepted connections,
+// the dial's for dialed ones), then admission.
+//
+// A nil return means the supervisor took the connection and, if result is
+// non-nil, will send the admission outcome on it exactly once; result needs
+// capacity one. An error means the stack is closed: the connection was closed
+// here and nothing is sent.
+func (s *Stack) supervise(ctx context.Context, conn *transport.Conn, result chan<- error) error {
 	s.mu.Lock()
 	if s.state == stateClosed {
 		s.mu.Unlock()
-		return false
+		conn.CloseWithCode(wire.Closing)
+		return ErrStackClosed
 	}
-	id := v.ctl.conn.RemotePeerID()
+	id := conn.RemotePeerID()
 	sup := s.peers[id]
 	if sup == nil {
-		sup = &peerSupervisor{stack: s, id: id, wakeCh: make(chan struct{}, 1)}
+		sup = &peerSupervisor{
+			stack:   s,
+			id:      id,
+			wakeCh:  make(chan struct{}, 1),
+			pending: make(map[*transport.Conn]*pendingHandshake),
+		}
 		s.peers[id] = sup
 		s.wg.Go(sup.run)
 	}
-	// result (capacity 1) is Connect's report; the accept loop passes nil.
-	sup.inbox = append(sup.inbox, func() {
-		if err := sup.attach(v); result != nil {
-			result <- err
-		}
-	})
+	sup.inbox = append(sup.inbox, func() { sup.startHandshake(ctx, conn, result) })
 	s.mu.Unlock()
 	sup.signal()
-	return true
+	return nil
 }
 
 // closeConn releases a connection with code in a goroutine joined by Close:
@@ -272,7 +275,9 @@ func (s *Stack) localProtocols() []wire.Protocol {
 }
 
 // Disconnect abandons the peer's dial and releases its connection, returning once
-// the connection is released. Marking the dial record disconnected keeps an outbound
+// the connection is released. Handshakes in progress with the peer are
+// cancelled and their connections rejected, but may still be releasing when
+// Disconnect returns. Marking the dial record disconnected keeps an outbound
 // dial that completes afterwards from being accepted; a dial started later
 // gets a fresh record and is unaffected. An unknown peer is a no-op.
 func (s *Stack) Disconnect(id identity.PeerID) error {
@@ -287,7 +292,10 @@ func (s *Stack) Disconnect(id identity.PeerID) error {
 		return nil
 	}
 	done := make(chan struct{})
-	sup.inbox = append(sup.inbox, func() { sup.dropConn(wire.Closing, true, done) })
+	sup.inbox = append(sup.inbox, func() {
+		sup.cancelPending()
+		sup.dropConn(wire.Closing, true, done)
+	})
 	s.mu.Unlock()
 	sup.signal()
 	<-done
@@ -436,14 +444,9 @@ func (s *Stack) Connect(ctx context.Context, target *enr.Record) error {
 				}
 				continue
 			}
-			v, err := s.handshake(dialCtx, conn)
-			if err != nil {
-				failures = append(failures, err)
-				continue
-			}
 			result := make(chan error, 1)
-			if !s.attach(v, result) {
-				v.release(wire.Closing)
+			if err := s.supervise(dialCtx, conn, result); err != nil {
+				failures = append(failures, err)
 				break
 			}
 			if err := <-result; err != nil {

@@ -97,15 +97,10 @@ func (p *testPair) connect(t *testing.T, client, server *Stack) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		// A dialed connection reaches the stack through handshake and attach, as in
-		// Connect.
-		v, err := client.handshake(ctx, conn)
-		if err != nil {
-			t.Fatal(err)
-		}
+		// A dialed connection reaches the stack through supervise, as in Connect.
 		result := make(chan error, 1)
-		if !client.attach(v, result) {
-			t.Fatal("attach refused on an open stack")
+		if err := client.supervise(ctx, conn, result); err != nil {
+			t.Fatal(err)
 		}
 		if err := <-result; err != nil {
 			t.Fatal(err)

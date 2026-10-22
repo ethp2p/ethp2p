@@ -36,6 +36,10 @@ type peerSupervisor struct {
 	inbox []func()
 	info  *ConnInfo // stack.mu; nil unless a connection is admitted
 
+	// pending holds the connections whose handshake run started and has not
+	// yet heard back from. run only.
+	pending map[*transport.Conn]*pendingHandshake
+
 	conn    *transport.Conn
 	ctl     *controlSession
 	routes  map[wire.Protocol]*peerDelivery
@@ -47,6 +51,15 @@ type peerSupervisor struct {
 	// reading counts header reads in progress per direction (uniDir, bidiDir).
 	// Streams waiting for a slot remain in transport's queues.
 	reading [2]int
+}
+
+// pendingHandshake is a handshake running in its own goroutine, owned by the
+// supervisor from the moment the connection was handed over.
+type pendingHandshake struct {
+	cancel context.CancelFunc
+	// aborted is set by cancelPending: a connection that finishes its
+	// handshake anyway must not be admitted.
+	aborted bool
 }
 
 // maxHeaderReads is MAX_STREAMS_PENDING_CLASSIFY: the stream headers read at
@@ -120,13 +133,56 @@ func (sup *peerSupervisor) drainInbox() {
 	}
 }
 
+// startHandshake runs conn's handshake in a goroutine joined by Close, with
+// the outcome returning through the inbox so that run alone decides admission.
+// A pending handshake keeps run alive (tryExit), so that post is never
+// dropped and a connection that finished its handshake is never left unowned.
+func (sup *peerSupervisor) startHandshake(ctx context.Context, conn *transport.Conn, result chan<- error) {
+	hctx, cancel := context.WithCancel(ctx)
+	sup.pending[conn] = &pendingHandshake{cancel: cancel}
+	s := sup.stack
+	s.wg.Go(func() {
+		defer cancel()
+		v, err := s.handshake(hctx, conn)
+		sup.post(func() { sup.handshaken(conn, v, err, result) })
+	})
+}
+
+// handshaken receives a handshake's outcome. A failed handshake has already
+// released its connection. result, if non-nil, gets the admission outcome.
+func (sup *peerSupervisor) handshaken(conn *transport.Conn, v *handshakenConn, err error, result chan<- error) {
+	aborted := sup.pending[conn].aborted
+	delete(sup.pending, conn)
+	if err == nil {
+		if aborted {
+			sup.reject(v, wire.Closing)
+			err = ErrDisconnected
+		} else {
+			err = sup.attach(v)
+		}
+	}
+	if result != nil {
+		result <- err
+	}
+}
+
+// cancelPending aborts every handshake in progress. Each ends through
+// handshaken: a failed one has released its connection, one that had already
+// succeeded is rejected.
+func (sup *peerSupervisor) cancelPending() {
+	for _, p := range sup.pending {
+		p.aborted = true
+		p.cancel()
+	}
+}
+
 // tryExit removes the supervisor unless work is pending, and reports whether
 // it did.
 func (sup *peerSupervisor) tryExit() bool {
 	s := sup.stack
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if len(sup.inbox) != 0 {
+	if len(sup.inbox) != 0 || len(sup.pending) != 0 {
 		return false
 	}
 	delete(s.peers, sup.id)
@@ -136,7 +192,7 @@ func (sup *peerSupervisor) tryExit() bool {
 // attach runs the admission checks and returns the Connect result. The record
 // and protocol checks run before taking the table mutex, so a connection that shares
 // no protocol never displaces a working connection; they call no consumer code.
-func (sup *peerSupervisor) attach(v *pendingConn) error {
+func (sup *peerSupervisor) attach(v *handshakenConn) error {
 	id := sup.id
 	conn := v.ctl.conn
 	var rec *enr.Record
@@ -235,7 +291,7 @@ func (sup *peerSupervisor) attach(v *pendingConn) error {
 // reject releases a connection that admission did not take, in a goroutine joined
 // by Close, so GOAWAY_TIMEOUT never blocks run. The connection never reached
 // s.connections, so it has no traffic to account.
-func (sup *peerSupervisor) reject(v *pendingConn, code wire.Code) {
+func (sup *peerSupervisor) reject(v *handshakenConn, code wire.Code) {
 	sup.stack.wg.Go(func() { v.release(code) })
 }
 
