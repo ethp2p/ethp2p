@@ -17,7 +17,7 @@ import (
 )
 
 var (
-	// ErrStackClosed reports Start or Connect after stack closure.
+	// ErrStackClosed reports Start, Register or Connect after stack closure.
 	ErrStackClosed = errors.New("stack closed")
 	// ErrDisconnected reports a Connect abandoned by Disconnect.
 	ErrDisconnected = errors.New("connection attempt disconnected")
@@ -75,8 +75,8 @@ type Config struct {
 	// ENR is the optional local record sent in HELLO, signed by the
 	// endpoint's identity.
 	ENR *enr.Record
-	// HelloTimeout is HELLO_TIMEOUT, counted from when the stack receives
-	// a connection. Zero means 5 seconds.
+	// HelloTimeout is HELLO_TIMEOUT, counted from when the connection's
+	// handshake starts. Zero means 5 seconds.
 	HelloTimeout time.Duration
 	// HeaderTimeout is CLASSIFY_TIMEOUT for reading one stream header.
 	// Zero means 5 seconds.
@@ -203,10 +203,6 @@ type handshakenConn struct {
 	ctl   *controlSession
 	hello control.PeerHello
 }
-
-// release sends GOAWAY and releases the connection. Transport resets any streams
-// still queued for admission with Closing.
-func (v *handshakenConn) release(code wire.Code) { v.ctl.close(code, true) }
 
 // supervise hands a connection that just passed TLS to its peer's supervisor,
 // starting one when needed. From here the supervisor owns the connection: it
@@ -445,8 +441,8 @@ func (s *Stack) Connect(ctx context.Context, target *enr.Record) error {
 				continue
 			}
 			result := make(chan error, 1)
-			if err := s.supervise(dialCtx, conn, result); err != nil {
-				failures = append(failures, err)
+			if s.supervise(dialCtx, conn, result) != nil {
+				// The stack closed; the switch below reports ErrStackClosed.
 				break
 			}
 			if err := <-result; err != nil {

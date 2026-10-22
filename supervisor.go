@@ -189,7 +189,7 @@ func (sup *peerSupervisor) tryExit() bool {
 	return true
 }
 
-// attach runs the admission checks and returns the Connect result. The record
+// attach runs the admission checks and returns their outcome. The record
 // and protocol checks run before taking the table mutex, so a connection that shares
 // no protocol never displaces a working connection; they call no consumer code.
 func (sup *peerSupervisor) attach(v *handshakenConn) error {
@@ -292,7 +292,7 @@ func (sup *peerSupervisor) attach(v *handshakenConn) error {
 // by Close, so GOAWAY_TIMEOUT never blocks run. The connection never reached
 // s.connections, so it has no traffic to account.
 func (sup *peerSupervisor) reject(v *handshakenConn, code wire.Code) {
-	sup.stack.wg.Go(func() { v.release(code) })
+	sup.stack.wg.Go(func() { v.ctl.close(code, true) })
 }
 
 // readHeaders starts header reads from each transport queue up to that

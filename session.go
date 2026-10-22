@@ -40,8 +40,7 @@ type controlSession struct {
 // the connection, and writes its header and HELLO before returning, so a connection's
 // controlSession exists only once its HELLO is written and close may always
 // send GOAWAY. The open and the write both end when ctx ends; the caller
-// gives ctx the HELLO deadline (HELLO_TIMEOUT from the stack receiving the
-// connection). A HELLO is at most MAX_CONTROL_FRAME, so the write blocks only on a
+// gives ctx the HELLO deadline (HELLO_TIMEOUT from the handshake's start). A HELLO is at most MAX_CONTROL_FRAME, so the write blocks only on a
 // peer that grants less stream or connection credit than that.
 //
 // On failure it releases the connection without GOAWAY, since the peer never read

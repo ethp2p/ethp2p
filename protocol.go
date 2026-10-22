@@ -83,7 +83,7 @@ func (f *Registration) Next() (Event, bool) {
 			d.streams = nil
 		}
 		event.Kind = StreamIn
-		event.Stream = wrapReceiveStream(stream)
+		event.Stream = wrapRecvStream(stream)
 	default:
 		event.Kind, event.Code = PeerDown, d.code
 		return event, true
@@ -232,7 +232,7 @@ func (p *Peer) OpenStream(ctx context.Context) (Stream, error) {
 		cancelReceived(stream, wire.Unspecified)
 		return nil, err
 	}
-	return wrapBidirectionalStream(stream), nil
+	return wrapBidiStream(stream), nil
 }
 
 // Close ends this handle: queued streams are reset, its context ends, and a

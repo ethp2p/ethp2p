@@ -153,13 +153,13 @@ func wrapSendStream(stream *quic.SendStream) SendStream {
 	return &sendStream{stream: stream}
 }
 
-func wrapBidirectionalStream(stream *quic.Stream) Stream {
+func wrapBidiStream(stream *quic.Stream) Stream {
 	return &bidiStream{Stream: stream}
 }
 
-func wrapReceiveStream(stream receivedStream) ReceiveStream {
+func wrapRecvStream(stream receivedStream) ReceiveStream {
 	if bidirectional, ok := stream.(*quic.Stream); ok {
-		return wrapBidirectionalStream(bidirectional)
+		return wrapBidiStream(bidirectional)
 	}
 	return &recvStream{stream: stream}
 }

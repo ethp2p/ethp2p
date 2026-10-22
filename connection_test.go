@@ -323,7 +323,7 @@ func TestSimultaneousConnectConverges(t *testing.T) {
 	})
 }
 
-func TestDisconnectBeforeAttach(t *testing.T) {
+func TestDisconnectBeforeAdmission(t *testing.T) {
 	a, b := transporttest.NewEndpoint(t), transporttest.NewEndpoint(t)
 	left, right := newTestStack(t, a), newTestStack(t, b)
 	registerTestProtocol(t, left, 1)
