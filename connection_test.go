@@ -402,7 +402,9 @@ func TestDisconnectCancelsPendingInbound(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _ = openControl(ctx, conn, hello)
+	if out, err := conn.OpenUniStream(ctx); err == nil {
+		_, _ = out.Write(hello)
+	}
 	assertRawGoAway(t, in, wire.Closing)
 	if infos := left.Connections(); len(infos) != 0 {
 		t.Fatalf("disconnected peer admitted: %+v", infos)

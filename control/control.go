@@ -1,8 +1,8 @@
-// Package control implements the ethp2p control protocol's wire format:
-// the HELLO and GOAWAY frames that open every connection, on the connection's first
-// stream. It is bytes-in/values-out format code; the session lifecycle
-// that reads and writes these frames lives with the supervisor in the
-// root package.
+// Package control implements the ethp2p control protocol: the HELLO and
+// GOAWAY frames that open every connection, on the connection's first stream,
+// and the per-connection session that exchanges them. The frame codec is
+// bytes-in/values-out; Control and Session read and write it on a
+// transport.Conn and decide how a connection's life ends.
 package control
 
 import (

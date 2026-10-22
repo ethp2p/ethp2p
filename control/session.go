@@ -1,4 +1,4 @@
-package ethp2p
+package control
 
 import (
 	"context"
@@ -8,27 +8,57 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/ethp2p/ethp2p/control"
 	"github.com/ethp2p/ethp2p/transport"
 	"github.com/ethp2p/ethp2p/wire"
 	"github.com/quic-go/quic-go"
 )
 
-// TODO: all of this needs to live in control/
-// TODO: control also goes through stack.Register.
-
 // goAwayTimeout is GOAWAY_TIMEOUT. It bounds GOAWAY and FIN, so a peer
 // that stops reading cannot stall a connection's release.
 var goAwayTimeout = time.Second
 
-// controlSession runs the control protocol on one connection and exists only once
+// Control runs the control protocol for one stack: it owns our HELLO, fixed
+// by New, and opens a Session on each connection.
+type Control struct {
+	hello        []byte        // our control stream's header and HELLO
+	helloTimeout time.Duration // HELLO_TIMEOUT
+}
+
+// New fixes the HELLO every connection sends: the sorted protocols the stack
+// serves and its optional ENR record. helloTimeout is HELLO_TIMEOUT.
+func New(protocols []wire.Protocol, record []byte, helloTimeout time.Duration) (*Control, error) {
+	hello, err := HelloBytes(protocols, record)
+	if err != nil {
+		return nil, err
+	}
+	return &Control{hello: hello, helloTimeout: helloTimeout}, nil
+}
+
+// Handshake writes our HELLO on conn (openSession), then waits for the peer's,
+// both within HELLO_TIMEOUT of now. On failure the connection is released and
+// the cause returned.
+func (c *Control) Handshake(ctx context.Context, conn *transport.Conn) (*Session, PeerHello, error) {
+	ctx, cancel := context.WithDeadline(ctx, time.Now().Add(c.helloTimeout))
+	defer cancel()
+	s, err := openSession(ctx, conn, c.hello)
+	if err != nil {
+		return nil, PeerHello{}, err
+	}
+	h, err := s.awaitHello(ctx)
+	if err != nil {
+		return nil, PeerHello{}, err
+	}
+	return s, h, nil
+}
+
+// Session runs the control protocol on one connection and exists only once
 // our HELLO is written. The stack opens our control stream before any other
-// stream on the connection, and every release of the connection goes through close,
-// so an outgoing GOAWAY always follows HELLO and precedes the release.
-type controlSession struct {
+// stream on the connection, and every release of the connection goes through
+// Close, so an outgoing GOAWAY always follows HELLO and precedes the release.
+type Session struct {
 	conn *transport.Conn
 	out  *quic.SendStream
-	// closing is set before close cancels the peer's control stream, so a
+	// closing is set before Close cancels the peer's control stream, so a
 	// reader can tell that cancellation from a reset by the peer.
 	closing   atomic.Bool
 	mu        sync.Mutex
@@ -36,9 +66,9 @@ type controlSession struct {
 	closeOnce sync.Once
 }
 
-// openControl opens our control stream, the first stream the stack opens on
+// openSession opens our control stream, the first stream the stack opens on
 // the connection, and writes its header and HELLO before returning, so a connection's
-// controlSession exists only once its HELLO is written and close may always
+// Session exists only once its HELLO is written and Close may always
 // send GOAWAY. The open and the write both end when ctx ends; the caller
 // gives ctx the HELLO deadline (HELLO_TIMEOUT from the handshake's start). A HELLO is at most MAX_CONTROL_FRAME, so the write blocks only on a
 // peer that grants less stream or connection credit than that.
@@ -49,7 +79,7 @@ type controlSession struct {
 // the deadline, Unspecified otherwise. Nothing is reset when the connection
 // ended, and a peer's STOP_SENDING has already reset the stream with the
 // peer's code, which quic-go keeps.
-func openControl(ctx context.Context, conn *transport.Conn, helloPayload []byte) (*controlSession, error) {
+func openSession(ctx context.Context, conn *transport.Conn, helloPayload []byte) (*Session, error) {
 	out, err := conn.OpenUniStream(ctx)
 	if err != nil {
 		conn.CloseWithCode(helloWriteCode(ctx, err))
@@ -69,7 +99,7 @@ func openControl(ctx context.Context, conn *transport.Conn, helloPayload []byte)
 		return nil, err
 	}
 	_ = out.SetWriteDeadline(time.Time{})
-	return &controlSession{conn: conn, out: out}, nil
+	return &Session{conn: conn, out: out}, nil
 }
 
 // helloWriteCode is the code a failed HELLO open or write ends with:
@@ -83,11 +113,11 @@ func helloWriteCode(ctx context.Context, err error) wire.Code {
 
 // awaitHello waits until ctx ends for the peer's first unidirectional
 // stream, its control stream, and reads its header and HELLO. The caller
-// gives ctx the same HELLO deadline as openControl. Bidirectional streams
+// gives ctx the same HELLO deadline as openSession. Bidirectional streams
 // stay in transport's queue until the supervisor reads them after admission.
 // On failure it releases the connection and returns the cause; transport resets
 // streams still queued with Closing.
-func (s *controlSession) awaitHello(ctx context.Context) (control.PeerHello, error) {
+func (s *Session) awaitHello(ctx context.Context) (PeerHello, error) {
 	deadline, _ := ctx.Deadline()
 	var in *quic.ReceiveStream
 	for in == nil {
@@ -97,14 +127,14 @@ func (s *controlSession) awaitHello(ctx context.Context) (control.PeerHello, err
 			case <-s.conn.UniStreams():
 				continue
 			case <-s.conn.Done():
-				return control.PeerHello{}, &transport.ConnClosedError{Code: s.conn.CloseCode()}
+				return PeerHello{}, &transport.ConnClosedError{Code: s.conn.CloseCode()}
 			case <-ctx.Done():
 				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-					s.close(wire.ControlViolation, true)
-					return control.PeerHello{}, &transport.ConnClosedError{Code: wire.ControlViolation}
+					s.Close(wire.ControlViolation, true)
+					return PeerHello{}, &transport.ConnClosedError{Code: wire.ControlViolation}
 				}
-				s.close(wire.Closing, true)
-				return control.PeerHello{}, ctx.Err()
+				s.Close(wire.Closing, true)
+				return PeerHello{}, ctx.Err()
 			}
 		}
 		in = stream
@@ -113,7 +143,7 @@ func (s *controlSession) awaitHello(ctx context.Context) (control.PeerHello, err
 	if s.closing.Load() {
 		s.mu.Unlock()
 		in.CancelRead(streamCode(wire.Closing))
-		return control.PeerHello{}, &transport.ConnClosedError{Code: wire.Closing}
+		return PeerHello{}, &transport.ConnClosedError{Code: wire.Closing}
 	}
 	s.peer = in
 	s.mu.Unlock()
@@ -126,28 +156,28 @@ func (s *controlSession) awaitHello(ctx context.Context) (control.PeerHello, err
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return
 		}
-		s.close(wire.Closing, true)
+		s.Close(wire.Closing, true)
 	})
 	defer stop()
 	_ = in.SetReadDeadline(deadline)
-	h, err := control.ReadHello(in)
+	h, err := ReadHello(in)
 	if err != nil {
 		if ctx.Err() != nil && !errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return control.PeerHello{}, ctx.Err()
+			return PeerHello{}, ctx.Err()
 		}
-		return control.PeerHello{}, s.readFailure(err)
+		return PeerHello{}, s.readFailure(err)
 	}
 	_ = in.SetReadDeadline(time.Time{})
 	return h, nil
 }
 
-// readGoAway reads one frame from the peer's control stream after its HELLO,
+// AwaitGoAway reads one frame from the peer's control stream after its HELLO,
 // which must be GOAWAY. It reports the connection's closing code and whether we
 // still owe the peer a GOAWAY. If the stream ends or fails first,
 // classifyReadError decides. It reports ok false when the stack closed the
 // connection itself or the underlying QUIC connection ended, since then nothing is left to do.
-func (s *controlSession) readGoAway() (code wire.Code, goAway, ok bool) {
-	parsed, err := control.ReadGoAway(s.peer)
+func (s *Session) AwaitGoAway() (code wire.Code, goAway, ok bool) {
+	parsed, err := ReadGoAway(s.peer)
 	if err != nil {
 		return s.classifyReadError(err, false)
 	}
@@ -157,7 +187,7 @@ func (s *controlSession) readGoAway() (code wire.Code, goAway, ok bool) {
 // classifyReadError maps a failed control read to the connection's closing code and
 // whether we send GOAWAY. ok is false when the stack is already closing the
 // connection or the underlying QUIC connection ended.
-func (s *controlSession) classifyReadError(err error, first bool) (code wire.Code, goAway, ok bool) {
+func (s *Session) classifyReadError(err error, first bool) (code wire.Code, goAway, ok bool) {
 	if s.closing.Load() || transport.ConnectionClosed(err) {
 		return wire.Unspecified, false, false
 	}
@@ -178,25 +208,25 @@ func (s *controlSession) classifyReadError(err error, first bool) (code wire.Cod
 // readFailure closes the connection for a failed HELLO read and returns the cause.
 // An end of the underlying QUIC connection is left to the connection, which
 // reports it through CloseCode.
-func (s *controlSession) readFailure(err error) error {
+func (s *Session) readFailure(err error) error {
 	code, goAway, ok := s.classifyReadError(err, true)
 	if !ok {
 		return err
 	}
-	s.close(code, goAway)
+	s.Close(code, goAway)
 	return &transport.ConnClosedError{Code: code, Remote: !goAway}
 }
 
-// close is the connection's only release: it ends our control stream within
+// Close is the connection's only release: it ends our control stream within
 // GOAWAY_TIMEOUT, writing GOAWAY first when goAway is set, cancels reading
 // the peer's unless the peer closed it, and releases the connection with code. code
 // must be a stack code.
-func (s *controlSession) close(code wire.Code, goAway bool) {
+func (s *Session) Close(code wire.Code, goAway bool) {
 	s.closeOnce.Do(func() {
 		s.closing.Store(true)
 		_ = s.out.SetWriteDeadline(time.Now().Add(goAwayTimeout))
 		if goAway {
-			if raw := control.GoAwayBytes(code); raw != nil {
+			if raw := GoAwayBytes(code); raw != nil {
 				_, _ = s.out.Write(raw)
 			}
 		}
@@ -213,3 +243,5 @@ func (s *controlSession) close(code wire.Code, goAway bool) {
 		s.conn.CloseWithCode(code)
 	})
 }
+
+func streamCode(code wire.Code) quic.StreamErrorCode { return quic.StreamErrorCode(code.Wire()) }

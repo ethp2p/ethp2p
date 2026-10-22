@@ -41,7 +41,7 @@ type peerSupervisor struct {
 	pending map[*transport.Conn]*pendingHandshake
 
 	conn    *transport.Conn
-	ctl     *controlSession
+	ctl     *control.Session
 	routes  map[wire.Protocol]*peerDelivery
 	handles []*peerDelivery
 	// connCtx ends when the connection is dropped, which cancels header reads in
@@ -143,7 +143,8 @@ func (sup *peerSupervisor) startHandshake(ctx context.Context, conn *transport.C
 	s := sup.stack
 	s.wg.Go(func() {
 		defer cancel()
-		v, err := s.handshake(hctx, conn)
+		ctl, hello, err := s.control.Handshake(hctx, conn)
+		v := &handshakenConn{conn: conn, ctl: ctl, hello: hello}
 		sup.post(func() { sup.handshaken(conn, v, err, result) })
 	})
 }
@@ -194,7 +195,7 @@ func (sup *peerSupervisor) tryExit() bool {
 // no protocol never displaces a working connection; they call no consumer code.
 func (sup *peerSupervisor) attach(v *handshakenConn) error {
 	id := sup.id
-	conn := v.ctl.conn
+	conn := v.conn
 	var rec *enr.Record
 	if len(v.hello.Record) != 0 {
 		var err error
@@ -274,7 +275,7 @@ func (sup *peerSupervisor) attach(v *handshakenConn) error {
 	s.mu.Unlock()
 	ctl := v.ctl
 	s.wg.Go(func() {
-		code, goAway, ok := ctl.readGoAway()
+		code, goAway, ok := ctl.AwaitGoAway()
 		if ok {
 			// A dropped post means the supervisor exited, and with it the connection.
 			sup.post(func() {
@@ -292,7 +293,7 @@ func (sup *peerSupervisor) attach(v *handshakenConn) error {
 // by Close, so GOAWAY_TIMEOUT never blocks run. The connection never reached
 // s.connections, so it has no traffic to account.
 func (sup *peerSupervisor) reject(v *handshakenConn, code wire.Code) {
-	sup.stack.wg.Go(func() { v.ctl.close(code, true) })
+	sup.stack.wg.Go(func() { v.ctl.Close(code, true) })
 }
 
 // readHeaders starts header reads from each transport queue up to that
@@ -414,7 +415,7 @@ func (sup *peerSupervisor) dropConn(code wire.Code, goAway bool, done chan<- str
 	s.mu.Lock()
 	sup.info = nil
 	s.mu.Unlock()
-	s.closeConn(ctl, code, goAway, done)
+	s.closeConn(conn, ctl, code, goAway, done)
 }
 
 // handleClosed ends the connection once no protocol holds it anymore.

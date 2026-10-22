@@ -40,8 +40,8 @@ type Stack struct {
 
 	transport *transport.Ethp2pTransport
 
-	// helloBytes is our control stream's header and HELLO, fixed by Start.
-	helloBytes []byte
+	// control owns our HELLO and each connection's control session; set by Start.
+	control *control.Control
 	// acceptDone closes when the accept loop returns; set by Start.
 	acceptDone chan struct{}
 
@@ -150,12 +150,12 @@ func (s *Stack) Start() error {
 		record = s.config.ENR.Encode()
 	}
 
-	// TODO: we dont store hello bytes here, we should instantiate and register the Control protocol, at which point the HELLO bytes are generated and cached there (not here).
-	helloBytes, err := control.HelloBytes(s.localProtocols(), record)
+	// TODO: control also goes through stack.Register.
+	ctl, err := control.New(s.localProtocols(), record, s.config.HelloTimeout)
 	if err != nil {
 		return err
 	}
-	s.helloBytes = helloBytes
+	s.control = ctl
 	s.state = stateStarted
 	s.acceptDone = make(chan struct{})
 	s.wg.Go(func() {
@@ -174,33 +174,16 @@ func (s *Stack) acceptLoop() {
 			return
 		}
 		// TODO: the peerBinding should disappear.
-		// TODO: Control takes over the handshake: the supervisor emits the connection's PeerUp to Control and awaits its handshaken event.
 		// A refusal means Close began; supervise already closed the connection.
 		_ = s.supervise(s.ctx, conn, nil)
 	}
 }
 
-// handshake writes our HELLO (openControl), then waits for the peer's, both
-// within HELLO_TIMEOUT of now. On failure the connection is released and the cause
-// returned.
-func (s *Stack) handshake(ctx context.Context, conn *transport.Conn) (*handshakenConn, error) {
-	ctx, cancel := context.WithDeadline(ctx, time.Now().Add(s.config.HelloTimeout))
-	defer cancel()
-	ctl, err := openControl(ctx, conn, s.helloBytes)
-	if err != nil {
-		return nil, err
-	}
-	h, err := ctl.awaitHello(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return &handshakenConn{ctl: ctl, hello: h}, nil
-}
-
 // handshakenConn is a connection whose HELLOs are exchanged and which has not
 // yet been admitted or rejected.
 type handshakenConn struct {
-	ctl   *controlSession
+	conn  *transport.Conn
+	ctl   *control.Session
 	hello control.PeerHello
 }
 
@@ -242,10 +225,9 @@ func (s *Stack) supervise(ctx context.Context, conn *transport.Conn, result chan
 // GOAWAY_TIMEOUT bounds the GOAWAY write, so the supervisor never waits for
 // it. goAway is false when the peer closed the connection or the underlying QUIC connection ended.
 // done, if given, closes once the connection's traffic is accounted.
-func (s *Stack) closeConn(ctl *controlSession, code wire.Code, goAway bool, done chan<- struct{}) {
-	conn := ctl.conn
+func (s *Stack) closeConn(conn *transport.Conn, ctl *control.Session, code wire.Code, goAway bool, done chan<- struct{}) {
 	s.wg.Go(func() {
-		ctl.close(code, goAway)
+		ctl.Close(code, goAway)
 		s.mu.Lock()
 		if _, ok := s.connections[conn]; ok {
 			sent, received := conn.ConnectionStats()
