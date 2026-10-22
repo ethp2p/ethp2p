@@ -147,14 +147,14 @@ func requireViolation(t *testing.T, err error) {
 // Frame types from the broadcast spec, written out here so the tests check
 // the wire numbers rather than the package's constants.
 const (
-	testHandshakeType   wire.FrameType = 0
-	testSubscribeType   wire.FrameType = 1
-	testUnsubscribeType wire.FrameType = 2
-	testOpenType        wire.FrameType = 3
-	testPreambleType    wire.FrameType = 4
-	testUpdateType      wire.FrameType = 5
-	testHeaderType      wire.FrameType = 6
-	testDataType        wire.FrameType = 7
+	testHandshakeType   frameType = 0
+	testSubscribeType   frameType = 1
+	testUnsubscribeType frameType = 2
+	testOpenType        frameType = 3
+	testPreambleType    frameType = 4
+	testUpdateType      frameType = 5
+	testHeaderType      frameType = 6
+	testDataType        frameType = 7
 )
 
 func TestOpeningViolationsEndBinding(t *testing.T) {
@@ -163,11 +163,11 @@ func TestOpeningViolationsEndBinding(t *testing.T) {
 		first bool // handshake before the bad stream
 		frame func(*testing.T) []byte
 	}{
-		{name: "unknown frame type", frame: func(*testing.T) []byte { return wire.AppendFrame(nil, 9, nil) }},
+		{name: "unknown frame type", frame: func(*testing.T) []byte { return appendRawFrame(nil, 9, nil) }},
 		{name: "non-opening frame type", frame: func(t *testing.T) []byte {
 			return testFrame(t, testSubscribeType, &bcastpb.Bcast_Subscribe{Channel: "c"})
 		}},
-		{name: "malformed OPEN", frame: func(*testing.T) []byte { return wire.AppendFrame(nil, testOpenType, []byte{0x0f}) }},
+		{name: "malformed OPEN", frame: func(*testing.T) []byte { return appendRawFrame(nil, testOpenType, []byte{0x0f}) }},
 		{name: "second HANDSHAKE", first: true, frame: func(t *testing.T) []byte {
 			return testFrame(t, testHandshakeType, &bcastpb.Bcast_Handshake{})
 		}},
@@ -221,7 +221,7 @@ func TestOpeningsBeforeHandshakeAreProcessedAfterIt(t *testing.T) {
 		testFrame(t, testPreambleType, &bcastpb.Sess_Preamble{Data: []byte("preamble")}))
 	chunk := r.open(t,
 		testFrame(t, testHeaderType, &bcastpb.Chunk_Header{Channel: "c", ObjectId: "m", ChunkId: chunkID, DataLength: 4}),
-		wire.AppendFrame(nil, testDataType, []byte("data")))
+		appendRawFrame(nil, testDataType, []byte("data")))
 	if err := chunk.Close(); err != nil {
 		t.Fatal(err)
 	}

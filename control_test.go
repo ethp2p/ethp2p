@@ -2,7 +2,9 @@ package ethp2p
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"testing"
@@ -18,8 +20,8 @@ import (
 // Control frame types and the MAX_CONTROL_FRAME payload limit, mirrored
 // from package control so the raw peer below can speak the protocol by hand.
 const (
-	helloFrame  wire.FrameType = 0
-	goAwayFrame wire.FrameType = 1
+	helloFrame  uint64 = 0
+	goAwayFrame uint64 = 1
 )
 
 const maxControlFrame = 16 << 10
@@ -107,7 +109,53 @@ func newHelloedRawControlPeer(t *testing.T) rawControlPeer {
 	return p
 }
 
-func (p rawControlPeer) write(t *testing.T, typ wire.FrameType, message proto.Message) {
+// appendFrame and readFrame speak control frames independently of package
+// control, so the raw peer checks the stack's encoding: a uvarint type, a
+// uvarint payload length, then the payload.
+func appendFrame(dst []byte, typ uint64, payload []byte) []byte {
+	dst = binary.AppendUvarint(dst, typ)
+	dst = binary.AppendUvarint(dst, uint64(len(payload)))
+	return append(dst, payload...)
+}
+
+// readFrame reads one frame without consuming bytes after it: io.EOF before
+// the first byte, io.ErrUnexpectedEOF inside a frame, an error above maxLen.
+func readFrame(r io.Reader, maxLen int) (uint64, []byte, error) {
+	typ, err := binary.ReadUvarint(oneByteReader{r})
+	if err != nil {
+		return 0, nil, err
+	}
+	length, err := binary.ReadUvarint(oneByteReader{r})
+	if err != nil {
+		return 0, nil, unexpectedEOF(err)
+	}
+	if length > uint64(maxLen) {
+		return 0, nil, fmt.Errorf("frame of %d bytes exceeds %d", length, maxLen)
+	}
+	payload := make([]byte, length)
+	if _, err := io.ReadFull(r, payload); err != nil {
+		return 0, nil, unexpectedEOF(err)
+	}
+	return typ, payload, nil
+}
+
+func unexpectedEOF(err error) error {
+	if err == io.EOF {
+		return io.ErrUnexpectedEOF
+	}
+	return err
+}
+
+// oneByteReader lets ReadUvarint read a stream without buffering past it.
+type oneByteReader struct{ io.Reader }
+
+func (r oneByteReader) ReadByte() (byte, error) {
+	var b [1]byte
+	_, err := io.ReadFull(r.Reader, b[:])
+	return b[0], err
+}
+
+func (p rawControlPeer) write(t *testing.T, typ uint64, message proto.Message) {
 	t.Helper()
 	if _, err := p.out.Write(controlWire(t, typ, message)); err != nil {
 		t.Fatal(err)
@@ -151,13 +199,13 @@ func goAwayMsg(code wire.Code) *control.GoAway {
 	return &control.GoAway{Code: code.Wire() >> 1}
 }
 
-func controlWire(t *testing.T, typ wire.FrameType, message proto.Message) []byte {
+func controlWire(t *testing.T, typ uint64, message proto.Message) []byte {
 	t.Helper()
 	raw, err := proto.Marshal(message)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return wire.AppendFrame(nil, typ, raw)
+	return appendFrame(nil, typ, raw)
 }
 
 func assertRawGoAway(t *testing.T, in *quic.ReceiveStream, code wire.Code) {
@@ -167,7 +215,7 @@ func assertRawGoAway(t *testing.T, in *quic.ReceiveStream, code wire.Code) {
 	if err != nil || message.Code != code.Wire()>>1 {
 		t.Fatalf("GOAWAY = %v, %v; want %s", message, err, code)
 	}
-	if _, _, err := wire.ReadFrame(in, maxControlFrame); !errors.Is(err, io.EOF) {
+	if _, _, err := readFrame(in, maxControlFrame); !errors.Is(err, io.EOF) {
 		t.Fatalf("after GOAWAY = %v, want FIN", err)
 	}
 }
@@ -207,11 +255,11 @@ func TestControlViolations(t *testing.T) {
 		{name: "control protocol", wire: controlWire(t, helloFrame, helloMsg(0))},
 		{name: "reserved protocol", wire: controlWire(t, helloFrame, helloMsg(19))},
 		{name: "too many", wire: controlWire(t, helloFrame, helloMsg(tooMany...))},
-		{name: "oversize", wire: wire.AppendFrame(nil, helloFrame, bytes.Repeat([]byte{0}, maxControlFrame+1))},
-		{name: "malformed protobuf", wire: wire.AppendFrame(nil, helloFrame, []byte{0xff})},
-		{name: "unknown field", wire: wire.AppendFrame(nil, helloFrame, []byte{0x1a, 0})},
+		{name: "oversize", wire: appendFrame(nil, helloFrame, bytes.Repeat([]byte{0}, maxControlFrame+1))},
+		{name: "malformed protobuf", wire: appendFrame(nil, helloFrame, []byte{0xff})},
+		{name: "unknown field", wire: appendFrame(nil, helloFrame, []byte{0x1a, 0})},
 		{name: "GOAWAY first", wire: controlWire(t, goAwayFrame, goAwayMsg(wire.Refused))},
-		{name: "unknown type before HELLO", wire: wire.AppendFrame(nil, 2, nil)},
+		{name: "unknown type before HELLO", wire: appendFrame(nil, 2, nil)},
 		{name: "non-minimal type", wire: []byte{0x80, 0x00, 0x00}},
 		{
 			name:    "second HELLO",
@@ -259,10 +307,10 @@ func TestControlViolations(t *testing.T) {
 				}
 			},
 		},
-		{name: "unknown GOAWAY field", helloed: true, wire: wire.AppendFrame(nil, goAwayFrame, []byte{0x1a, 0})},
-		{name: "unknown type after HELLO", helloed: true, wire: wire.AppendFrame(nil, 2, nil)},
-		{name: "malformed GOAWAY", helloed: true, wire: wire.AppendFrame(nil, goAwayFrame, []byte{0xff})},
-		{name: "oversize GOAWAY", helloed: true, wire: wire.AppendFrame(nil, goAwayFrame, make([]byte, maxControlFrame+1))},
+		{name: "unknown GOAWAY field", helloed: true, wire: appendFrame(nil, goAwayFrame, []byte{0x1a, 0})},
+		{name: "unknown type after HELLO", helloed: true, wire: appendFrame(nil, 2, nil)},
+		{name: "malformed GOAWAY", helloed: true, wire: appendFrame(nil, goAwayFrame, []byte{0xff})},
+		{name: "oversize GOAWAY", helloed: true, wire: appendFrame(nil, goAwayFrame, make([]byte, maxControlFrame+1))},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -320,7 +368,7 @@ func TestControlTimeoutAndPeerClosure(t *testing.T) {
 			if test.remote {
 				// A peer's closure gets FIN only, no GOAWAY.
 				_ = p.stackControl.SetReadDeadline(time.Now().Add(time.Second))
-				if _, _, err := wire.ReadFrame(p.stackControl, maxControlFrame); !errors.Is(err, io.EOF) {
+				if _, _, err := readFrame(p.stackControl, maxControlFrame); !errors.Is(err, io.EOF) {
 					t.Fatalf("peer closure reply = %v, want FIN", err)
 				}
 			} else {
@@ -427,8 +475,8 @@ func TestDisconnectSendsGoAway(t *testing.T) {
 	p.awaitDown(t, wire.Closing)
 }
 
-func readTestFrame[M proto.Message](in *quic.ReceiveStream, want wire.FrameType, message M) (M, error) {
-	typ, raw, err := wire.ReadFrame(in, maxControlFrame)
+func readTestFrame[M proto.Message](in *quic.ReceiveStream, want uint64, message M) (M, error) {
+	typ, raw, err := readFrame(in, maxControlFrame)
 	if err != nil {
 		return message, err
 	}

@@ -45,8 +45,8 @@ func ValidateProtocols(protocols []wire.Protocol) error {
 const maxControlFrame = 16 << 10
 
 const (
-	helloFrame  wire.FrameType = 0
-	goAwayFrame wire.FrameType = 1
+	helloFrame  frameType = 0
+	goAwayFrame frameType = 1
 )
 
 var (
@@ -73,9 +73,9 @@ func HelloBytes(protocols []wire.Protocol, record []byte) ([]byte, error) {
 		return nil, err
 	}
 	if len(raw) > maxControlFrame {
-		return nil, wire.ErrFrameTooLarge
+		return nil, errFrameTooLarge
 	}
-	return wire.AppendFrame(wire.AppendHeader(nil, ControlProtocol), helloFrame, raw), nil
+	return appendFrame(wire.AppendHeader(nil, ControlProtocol), helloFrame, raw), nil
 }
 
 // ReadHello reads a control stream's header and HELLO frame from in and
@@ -111,7 +111,7 @@ func GoAwayBytes(code wire.Code) []byte {
 	if err != nil {
 		return nil
 	}
-	return wire.AppendFrame(nil, goAwayFrame, raw)
+	return appendFrame(nil, goAwayFrame, raw)
 }
 
 // ReadGoAway reads one frame from in, which must be GOAWAY, and returns its
@@ -130,8 +130,8 @@ func ReadGoAway(in io.Reader) (wire.Code, error) {
 
 // readControlFrame reads one frame of type want into message. ReadFrame never
 // reads past it.
-func readControlFrame(in io.Reader, want wire.FrameType, message proto.Message) error {
-	typ, raw, err := wire.ReadFrame(in, maxControlFrame)
+func readControlFrame(in io.Reader, want frameType, message proto.Message) error {
+	typ, raw, err := readFrame(in, maxControlFrame)
 	if err != nil {
 		return err
 	}

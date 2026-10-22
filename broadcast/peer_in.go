@@ -41,7 +41,7 @@ func (p *PeerConn) runOpener() {
 func (p *PeerConn) open(s ethp2p.ReceiveStream) {
 	_ = s.SetReadDeadline(time.Now().Add(openingTimeout))
 	stop := ctxutil.OnCancel(p.ctx, func() { s.CancelRead(streamFailureCode(p.ctx.Err())) })
-	typ, data, err := wire.ReadFrameLimit(s, openingLimit)
+	typ, data, err := readRawFrameLimit(s, openingLimit)
 	stop()
 	// Clear the deadline so it doesn't leak into the stream's later reads,
 	// which set their own.

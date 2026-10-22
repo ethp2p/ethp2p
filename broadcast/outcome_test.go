@@ -29,7 +29,7 @@ func TestStreamEndPolicyUsesWireCodes(t *testing.T) {
 			name: "malformed opening message",
 			want: 2,
 			run: func(t *testing.T) []uint64 {
-				payload := wire.AppendFrame(nil, headerFrame, []byte{0x0f})
+				payload := appendRawFrame(nil, headerFrame, []byte{0x0f})
 				stream := &recordingReceiveStream{Reader: bytes.NewReader(payload)}
 				newPeerConn(&Engine{ctx: t.Context()}, t.Context(), "peer", nil).open(stream)
 				return stream.CancelReadCodes()

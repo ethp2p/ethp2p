@@ -22,18 +22,10 @@ const maxFieldLen = 5
 
 var (
 	errInvalidHeader = errors.New("invalid stream header")
-	// ErrFrameTooLarge indicates that the frame payload exceeds the caller's limit.
-	ErrFrameTooLarge = errors.New("frame exceeds maximum length")
-	// ErrFrameEncoding indicates a frame type or length that is not a minimal
-	// uvarint, or that overflows 64 bits.
-	ErrFrameEncoding = errors.New("frame type or length is not a minimal uvarint")
 )
 
 // Protocol numbers a protocol; it is the whole stream header value.
 type Protocol uint32
-
-// FrameType numbers a frame type within its protocol.
-type FrameType uint64
 
 // Code is a stream outcome, stack or protocol. It is comparable; its
 // zero value is [Unspecified].
@@ -120,90 +112,6 @@ func (c Code) String() string {
 	// Codes are built only from the named values or by ParseCode, which maps
 	// unknown stack values to Unspecified, so every stack Code has a name.
 	return stackCodeNames[c.value]
-}
-
-// AppendFrame appends one frame of type typ containing payload to dst.
-func AppendFrame(dst []byte, typ FrameType, payload []byte) []byte {
-	return append(AppendFrameHead(dst, typ, len(payload)), payload...)
-}
-
-// AppendFrameHead appends the type and length of a frame whose payload of
-// length bytes the caller writes next, so a large payload need not be copied.
-func AppendFrameHead(dst []byte, typ FrameType, length int) []byte {
-	dst = binary.AppendUvarint(dst, uint64(typ))
-	return binary.AppendUvarint(dst, uint64(length))
-}
-
-// ReadFrame reads one frame without consuming bytes after it. maxLen bounds the
-// payload allocation and must not be negative. An EOF before the first byte is
-// returned as io.EOF; a truncated type, length or payload returns
-// io.ErrUnexpectedEOF; a type or length that is not a minimal uvarint returns
-// ErrFrameEncoding. The caller decides which types its protocol accepts.
-func ReadFrame(r io.Reader, maxLen int) (FrameType, []byte, error) {
-	return ReadFrameLimit(r, func(FrameType) int { return maxLen })
-}
-
-// ReadFrameLimit is ReadFrame with the payload limit chosen by frame type,
-// which is read before the length, so one read can admit a large frame of
-// one type and bound every other type tightly.
-func ReadFrameLimit(r io.Reader, maxLen func(FrameType) int) (FrameType, []byte, error) {
-	typ, err := readMinimalUvarint(r)
-	if err != nil {
-		return 0, nil, err
-	}
-	length, err := readMinimalUvarint(r)
-	if err != nil {
-		if err == io.EOF {
-			err = io.ErrUnexpectedEOF
-		}
-		return 0, nil, err
-	}
-	if length > uint64(maxLen(FrameType(typ))) {
-		return 0, nil, ErrFrameTooLarge
-	}
-	payload := make([]byte, length)
-	if _, err := io.ReadFull(r, payload); err != nil {
-		if err == io.EOF {
-			err = io.ErrUnexpectedEOF
-		}
-		return 0, nil, err
-	}
-	return FrameType(typ), payload, nil
-}
-
-// readMinimalUvarint reads one uvarint a byte at a time, so it never consumes
-// past it, and rejects overlong encodings such as 80 00 for 0, which
-// ReadUvarint accepts.
-func readMinimalUvarint(r io.Reader) (uint64, error) {
-	br := &byteReader{Reader: r}
-	value, err := binary.ReadUvarint(br)
-	if err != nil {
-		if br.err == nil {
-			// The reader never failed, so ReadUvarint rejected the encoding.
-			return 0, fmt.Errorf("%w: %w", ErrFrameEncoding, err)
-		}
-		return 0, err
-	}
-	if br.n != len(binary.AppendUvarint(nil, value)) {
-		return 0, ErrFrameEncoding
-	}
-	return value, nil
-}
-
-type byteReader struct {
-	io.Reader
-	n   int
-	err error // the last error from Reader
-}
-
-func (r *byteReader) ReadByte() (byte, error) {
-	var b [1]byte
-	_, err := io.ReadFull(r.Reader, b[:])
-	if err == nil {
-		r.n++
-	}
-	r.err = err
-	return b[0], err
 }
 
 // AppendHeader appends the stream header for protocol to dst.

@@ -18,14 +18,14 @@ const Protocol wire.Protocol = 1
 // stream (then SUBSCRIBE and UNSUBSCRIBE), OPEN a session stream (then
 // PREAMBLE, then UPDATE), and HEADER a chunk stream (then one DATA).
 const (
-	handshakeFrame   wire.FrameType = 0
-	subscribeFrame   wire.FrameType = 1
-	unsubscribeFrame wire.FrameType = 2
-	openFrame        wire.FrameType = 3
-	preambleFrame    wire.FrameType = 4
-	updateFrame      wire.FrameType = 5
-	headerFrame      wire.FrameType = 6
-	dataFrame        wire.FrameType = 7
+	handshakeFrame   frameType = 0
+	subscribeFrame   frameType = 1
+	unsubscribeFrame frameType = 2
+	openFrame        frameType = 3
+	preambleFrame    frameType = 4
+	updateFrame      frameType = 5
+	headerFrame      frameType = 6
+	dataFrame        frameType = 7
 )
 
 var (

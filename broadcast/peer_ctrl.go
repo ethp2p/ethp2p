@@ -37,7 +37,7 @@ func (p *PeerConn) runCtrlReader() {
 	stop := ctxutil.OnCancel(p.ctx, func() { p.ctrlIn.CancelRead(streamFailureCode(p.ctx.Err())) })
 	defer stop()
 	for {
-		typ, data, err := wire.ReadFrame(p.ctrlIn, maxBroadcastFrame)
+		typ, data, err := readRawFrame(p.ctrlIn, maxBroadcastFrame)
 		if err != nil {
 			stop()
 			// FIN between frames ends the binding without a violation.
@@ -240,7 +240,7 @@ func (p *PeerConn) handleSessionOpen(e peerOpenSession, sessions map[sessionKey]
 
 // writeCtrl writes a frame of type typ to the outbound control stream. On
 // failure, cancels the peer context so all goroutines shut down.
-func (p *PeerConn) writeCtrl(typ wire.FrameType, msg proto.Message) {
+func (p *PeerConn) writeCtrl(typ frameType, msg proto.Message) {
 	stop := ctxutil.OnCancel(p.ctx, func() { p.ctrlOut.CancelWrite(streamFailureCode(p.ctx.Err())) })
 	defer stop()
 	if err := writeFrame(p.ctrlOut, typ, msg); err != nil {
@@ -328,8 +328,8 @@ func (p *PeerConn) doSendChunk(e peerSendChunk) (int, error) {
 	}
 	// HEADER and the DATA frame's type and length go in one write; the
 	// payload follows uncopied.
-	head := wire.AppendFrame(nil, headerFrame, header)
-	head = wire.AppendFrameHead(head, dataFrame, len(e.payload))
+	head := appendRawFrame(nil, headerFrame, header)
+	head = appendRawFrameHead(head, dataFrame, len(e.payload))
 	if _, err := s.Write(head); err != nil {
 		// Writes never cancel a side, so end it here before abandoning the stream.
 		s.CancelWrite(streamFailureCode(err))

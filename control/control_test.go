@@ -66,7 +66,7 @@ func TestReadHelloRejectsNonControlStream(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw := wire.AppendFrame(wire.AppendHeader(nil, 9), helloFrame, msg)
+	raw := appendFrame(wire.AppendHeader(nil, 9), helloFrame, msg)
 	if _, err := ReadHello(bytes.NewReader(raw)); !errors.Is(err, errNotControlStream) {
 		t.Fatalf("ReadHello error = %v, want %v", err, errNotControlStream)
 	}
@@ -89,7 +89,7 @@ func TestReadGoAwayRejectsHelloFrame(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw := wire.AppendFrame(nil, helloFrame, msg)
+	raw := appendFrame(nil, helloFrame, msg)
 	if _, err := ReadGoAway(bytes.NewReader(raw)); !errors.Is(err, errUnexpectedControlFrame) {
 		t.Fatalf("ReadGoAway error = %v, want %v", err, errUnexpectedControlFrame)
 	}

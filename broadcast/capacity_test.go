@@ -99,7 +99,7 @@ func TestChannelRoutesChunkWhileSessionOpenStalled(t *testing.T) {
 	}()
 	capacityTake(t, opener.entered)
 	f := newOutcomeFixture(t)
-	raw, stream := f.incoming(t, bytes.NewReader(wire.AppendFrame(nil, dataFrame, []byte("data"))))
+	raw, stream := f.incoming(t, bytes.NewReader(appendRawFrame(nil, dataFrame, []byte("data"))))
 	// The reader waits for FIN after DATA, since DATA must be the last frame.
 	_ = raw.out.Close()
 	// Observe the routing result through the read-completion event before
@@ -196,7 +196,7 @@ func TestUnreadStreamsHaveNoCountCap(t *testing.T) {
 		if err := writeFrame(&payload, headerFrame, &bcastpb.Chunk_Header{Channel: "channel", ObjectId: "m", DataLength: 1}); err != nil {
 			t.Fatal(err)
 		}
-		payload.Write(wire.AppendFrame(nil, dataFrame, []byte{byte(i)}))
+		payload.Write(appendRawFrame(nil, dataFrame, []byte{byte(i)}))
 		_, stream := f.incoming(t, &payload)
 		p.enqueueStream(stream)
 	}
@@ -206,7 +206,7 @@ func TestUnreadStreamsHaveNoCountCap(t *testing.T) {
 	seen := make(map[byte]bool, count)
 	for range count {
 		e := capacityTake(t, inbox).(channelChunkStream)
-		typ, data, err := wire.ReadFrame(e.stream, 1)
+		typ, data, err := readRawFrame(e.stream, 1)
 		if err != nil || typ != dataFrame || len(data) != 1 || seen[data[0]] {
 			t.Fatalf("payload = %d %x, %v", typ, data, err)
 		}
@@ -231,7 +231,7 @@ func TestChunkStreamsCancelledOnPeerUnbind(t *testing.T) {
 	f := newOutcomeFixture(t)
 	var probes []*wireReceiveProbe
 	for _, id := range []MessageID{"parked", "queued"} {
-		payload := bytes.NewReader(wire.AppendFrame(nil, dataFrame, []byte{7}))
+		payload := bytes.NewReader(appendRawFrame(nil, dataFrame, []byte{7}))
 		raw, in := f.incoming(t, payload)
 		probes = append(probes, raw)
 		tr.handleChunk(channelChunkStream{peerID: "peer", frame: &bcastpb.Chunk_Header{ObjectId: string(id), DataLength: 1}, stream: in})
@@ -257,7 +257,7 @@ func TestSessionReadQueueDeliversBurst(t *testing.T) {
 	s.readSem <- struct{}{}
 	const count = 80
 	for i := range count {
-		raw, in := f.incoming(t, bytes.NewReader(wire.AppendFrame(nil, dataFrame, []byte{byte(i)})))
+		raw, in := f.incoming(t, bytes.NewReader(appendRawFrame(nil, dataFrame, []byte{byte(i)})))
 		// The reader waits for FIN after DATA, since DATA must be the last frame.
 		_ = raw.out.Close()
 		s.handleChunkStream("peer", []byte{byte(i)}, 1, in)

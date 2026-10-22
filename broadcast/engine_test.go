@@ -60,7 +60,7 @@ func newFakeChunk(peer identity.PeerID, msgID MessageID, payload []byte) channel
 			ChunkId:    append([]byte(nil), payload...),
 			DataLength: uint32(len(payload)),
 		},
-		stream: &fakeReceiveStream{bytes.NewReader(wire.AppendFrame(nil, dataFrame, payload))},
+		stream: &fakeReceiveStream{bytes.NewReader(appendRawFrame(nil, dataFrame, payload))},
 	}
 }
 

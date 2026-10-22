@@ -9,7 +9,6 @@ import (
 
 	bcastpb "github.com/ethp2p/ethp2p/broadcast/pb"
 	"github.com/ethp2p/ethp2p/identity"
-	"github.com/ethp2p/ethp2p/wire"
 )
 
 // Stopping a channel cancels every chunk stream a peer routed to it, including
@@ -42,7 +41,7 @@ func TestStoppedChannelReleasesInbox(t *testing.T) {
 	for range 32 {
 		var payload bytes.Buffer
 		_ = writeFrame(&payload, headerFrame, &bcastpb.Chunk_Header{Channel: "channel", ObjectId: "m", DataLength: 1})
-		payload.Write(wire.AppendFrame(nil, dataFrame, []byte{7}))
+		payload.Write(appendRawFrame(nil, dataFrame, []byte{7}))
 		raw, in := f.incoming(t, &payload)
 		probes = append(probes, raw)
 		producers.Go(func() { <-start; p.open(in) })
