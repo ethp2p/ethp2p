@@ -1,173 +1,18 @@
 package broadcast
 
 import (
-	"bytes"
 	"context"
-	"errors"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	ethp2p "github.com/ethp2p/ethp2p"
-	bcastpb "github.com/ethp2p/ethp2p/broadcast/pb"
-	"github.com/ethp2p/ethp2p/frame"
 	"github.com/ethp2p/ethp2p/identity"
+	"github.com/ethp2p/ethp2p/transport/transporttest"
 	"github.com/ethp2p/ethp2p/wire"
 )
 
-// fakeReceiveStream wraps a bytes.Reader to satisfy ethp2p.ReceiveStream
-// in tests. CancelRead and SetReadDeadline are no-ops.
-type fakeReceiveStream struct {
-	*bytes.Reader
-}
-
-func (f *fakeReceiveStream) CancelRead(wire.Code)            {}
-func (f *fakeReceiveStream) SetReadDeadline(time.Time) error { return nil }
-
 var _ ethp2p.ReceiveStream = (*fakeReceiveStream)(nil)
-
-type sessionDisposedEvent struct {
-	channelID ChannelID
-	messageID MessageID
-	reason    string
-}
-
-type sessionDisposedObserver struct {
-	NoOpObserver
-	disposed chan sessionDisposedEvent
-}
-
-func (o *sessionDisposedObserver) OnSessionDisposed(channelID ChannelID, messageID MessageID, reason string) {
-	o.disposed <- sessionDisposedEvent{channelID: channelID, messageID: messageID, reason: reason}
-}
-
-type recordingObserver struct {
-	NoOpObserver
-	attached chan error
-}
-
-func (o *recordingObserver) OnChannelAttached(_ ChannelID, err error) {
-	o.attached <- err
-}
-
-// newFakeChunk builds a channelChunkStream with a fakeReceiveStream backed by
-// the given payload. Convenience helper for tests that need to send
-// inbound chunks through the channel inbox.
-func newFakeChunk(peer identity.PeerID, msgID MessageID, payload []byte) channelChunkStream {
-	return channelChunkStream{
-		peerID: peer,
-		frame: &bcastpb.Chunk_Header{
-			ObjectId:   string(msgID),
-			ChunkId:    append([]byte(nil), payload...),
-			DataLength: uint32(len(payload)),
-		},
-		stream: &fakeReceiveStream{bytes.NewReader(frame.Append(nil, dataFrame, payload))},
-	}
-}
-
-// newMockScheme returns a Scheme factory that creates mockStrategy
-// instances for both origin and relay sessions. The relay coder
-// decodes on first receive by default.
-func newMockScheme() Scheme[*testChunk, *testRouting, *testPreamble] {
-	return newMockSchemeWithFactories(nil, nil)
-}
-
-func newMockSchemeWithFactories(
-	originHook func(MessageID, []byte) (Strategy[*testChunk, *testRouting], *testPreamble, error),
-	relayHook func(MessageID, *testPreamble) (Strategy[*testChunk, *testRouting], error),
-) Scheme[*testChunk, *testRouting, *testPreamble] {
-	return Scheme[*testChunk, *testRouting, *testPreamble]{
-		NewOrigin: func(msgID MessageID, payload []byte) (Strategy[*testChunk, *testRouting], *testPreamble, error) {
-			if originHook != nil {
-				return originHook(msgID, payload)
-			}
-			ms := newMockStrategy()
-			p := testPreamble("mock-preamble")
-			return ms, &p, nil
-		},
-		NewRelay: func(msgID MessageID, preamble *testPreamble) (Strategy[*testChunk, *testRouting], error) {
-			if relayHook != nil {
-				return relayHook(msgID, preamble)
-			}
-			return newMockStrategy(), nil
-		},
-		NewCI: func() *testChunk { return &testChunk{} },
-		NewR:  func() *testRouting { r := testRouting{}; return &r },
-		NewP:  func() *testPreamble { p := testPreamble{}; return &p },
-	}
-}
-
-// decodeOnTakeStrategy is a relay strategy mock that publishes a decode
-// task on the first TakeChunk call, simulating single-chunk decode.
-type decodeOnTakeStrategy struct {
-	mockStrategy
-	decoded bool
-}
-
-func newDecodeOnTakeStrategy() *decodeOnTakeStrategy {
-	return &decodeOnTakeStrategy{
-		mockStrategy: mockStrategy{
-			takeVerdict: VerdictAccepted,
-		},
-	}
-}
-
-func (ds *decodeOnTakeStrategy) TakeChunk(peer identity.PeerID, chunk *testChunk, data []byte, dedup *DedupCancel) (Verdict, bool, error) {
-	if ds.decoded {
-		return VerdictRedundant, false, nil
-	}
-	v, _, err := ds.mockStrategy.TakeChunk(peer, chunk, data, dedup)
-	ds.decoded = true
-	ds.mockStrategy.decodeResult = append([]byte(nil), data...)
-	return v, true, err
-}
-
-func TestChannelReceive(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		engine := NewEngine(EngineConfig{})
-		engine.Start()
-		defer engine.Close()
-
-		scheme := newMockSchemeWithFactories(nil, func(_ MessageID, _ *testPreamble) (Strategy[*testChunk, *testRouting], error) {
-			return newDecodeOnTakeStrategy(), nil
-		})
-		channel := AttachChannel[*testChunk, *testRouting, *testPreamble](engine, "test-channel", scheme)
-		defer channel.Stop()
-
-		ch := make(chan FullMessage, 128)
-		if err := channel.Subscribe(ch); err != nil {
-			t.Fatalf("Subscribe failed: %v", err)
-		}
-		if err := channel.Subscribe(make(chan FullMessage, 1)); !errors.Is(err, ErrAlreadySubscribed) {
-			t.Fatalf("second Subscribe = %v, want ErrAlreadySubscribed", err)
-		}
-
-		channel.inbox <- channelSessionOpen{peerID: "peer1", msg: &bcastpb.Sess_Open{ObjectId: "msg1"}, preamble: []byte("mock-header")}
-		synctest.Wait()
-		channel.inbox <- newFakeChunk("peer1", "msg1", []byte("hello"))
-		synctest.Wait()
-
-		select {
-		case msg := <-ch:
-			if msg.ChannelID != "test-channel" {
-				t.Errorf("got channelID %q, want %q", msg.ChannelID, "test-channel")
-			}
-			if msg.MessageID != "msg1" {
-				t.Errorf("got msgID %q, want %q", msg.MessageID, "msg1")
-			}
-			if string(msg.Data) != "hello" {
-				t.Errorf("got data %q, want %q", string(msg.Data), "hello")
-			}
-		default:
-			t.Fatal("no message on subscription channel")
-		}
-
-		channel.Stop()
-		if _, open := <-ch; open {
-			t.Fatal("subscription stayed open after Stop")
-		}
-	})
-}
 
 func TestDuplicateChannelReportsError(t *testing.T) {
 	observer := &recordingObserver{attached: make(chan error, 2)}
@@ -192,84 +37,6 @@ func TestDuplicateChannelReportsError(t *testing.T) {
 	if got[0] != nil || got[1] != ErrChannelExists {
 		t.Fatalf("channel attachment errors = %v, want [nil, %v]", got, ErrChannelExists)
 	}
-}
-
-func TestChannelExpireDue(t *testing.T) {
-	tests := []struct {
-		name   string
-		setup  func(*Channel[*testChunk, *testRouting, *testPreamble]) *recordingReceiveStream
-		verify func(*testing.T, *Channel[*testChunk, *testRouting, *testPreamble], *recordingReceiveStream)
-	}{
-		{
-			name: "backdated session is disposed",
-			setup: func(channel *Channel[*testChunk, *testRouting, *testPreamble]) *recordingReceiveStream {
-				sess := channel.newSession("msg1", []byte("mock-header"), false, newMockStrategy())
-				sess.createdAt = time.Now().Add(-(activeSessionTTL + time.Second))
-				channel.sessions["msg1"] = sess
-				return nil
-			},
-			verify: func(t *testing.T, channel *Channel[*testChunk, *testRouting, *testPreamble], _ *recordingReceiveStream) {
-				if _, ok := channel.sessions["msg1"]; ok {
-					t.Fatal("stale session should have been disposed")
-				}
-			},
-		},
-		{
-			name: "backdated parked group is dropped and streams cancelled",
-			setup: func(channel *Channel[*testChunk, *testRouting, *testPreamble]) *recordingReceiveStream {
-				stream := &recordingReceiveStream{}
-				channel.parked["msg2"] = &parkedGroup{at: time.Now().Add(-(activeSessionTTL + time.Second)), streams: []channelChunkStream{{peerID: "peer1", stream: stream}}}
-				return stream
-			},
-			verify: func(t *testing.T, channel *Channel[*testChunk, *testRouting, *testPreamble], stream *recordingReceiveStream) {
-				if _, ok := channel.parked["msg2"]; ok {
-					t.Fatal("parked chunk group should have been removed")
-				}
-				requireCode(t, stream.CancelReadCodes(), wire.Refused.Wire())
-			},
-		},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			channel := newTestChannel(make(chan channelEvent, 1))
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			channel.ctx = ctx
-			channel.sessions = make(map[MessageID]*session[*testChunk, *testRouting])
-			channel.parked = make(map[MessageID]*parkedGroup)
-			stream := test.setup(channel)
-			channel.expireDue()
-			test.verify(t, channel, stream)
-		})
-	}
-}
-
-func TestChannel_SessionExpiryTimerDisposesSession(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		observer := &sessionDisposedObserver{disposed: make(chan sessionDisposedEvent, 1)}
-		engine := NewEngine(EngineConfig{Observer: observer})
-		engine.Start()
-		defer engine.Close()
-
-		channel := AttachChannel[*testChunk, *testRouting, *testPreamble](engine, "test-channel", newMockScheme())
-		defer channel.Stop()
-
-		channel.inbox <- channelSessionOpen{peerID: "peer1", msg: &bcastpb.Sess_Open{ObjectId: "msg1"}, preamble: []byte("mock-header")}
-		synctest.Wait()
-
-		time.Sleep(activeSessionTTL + time.Second)
-		synctest.Wait()
-
-		select {
-		case event := <-observer.disposed:
-			if event.channelID != "test-channel" || event.messageID != "msg1" || event.reason != "ttl_expired" {
-				t.Fatalf("session disposed = %+v, want test-channel/msg1/ttl_expired", event)
-			}
-		default:
-			t.Fatal("session expiry timer did not dispose the session")
-		}
-	})
 }
 
 func TestPeerHandshakeAnnouncesChannelChangesSinceHello(t *testing.T) {
@@ -308,4 +75,282 @@ func TestPeerHandshakeAnnouncesChannelChangesSinceHello(t *testing.T) {
 	if !ok || sub.channelID != "late" {
 		t.Fatalf("second event = %#v, want subscribe late", got[1])
 	}
+}
+
+func TestLifecycleDuplicateHandshakeAndBound(t *testing.T) {
+	p := testPeer("peer")
+	defer p.Close()
+	inbox := make(chan channelEvent, 4)
+	tr := newTestChannel(inbox)
+	tr.members = make(map[identity.PeerID]*PeerConn)
+	s := tr.newSession("message", nil, false, newMockStrategy())
+	tr.sessions = map[MessageID]*session[*testChunk, *testRouting]{s.messageID: s}
+	defer s.Close()
+	e := &Engine{ctx: context.Background(), config: EngineConfig{Observer: NoOpObserver{}}, peers: make(map[identity.PeerID]*PeerConn), channels: map[ChannelID]*channelHandle{tr.id: {inbox: inbox, ctx: tr.ctx}}}
+	p.announced = []ChannelID{tr.id} // as bindPeer records the Hello's channels
+	e.handlePeerHandshake(p, []ChannelID{tr.id, tr.id, tr.id})
+	if len(inbox) != 1 {
+		t.Fatalf("duplicate handshake enrolled %d times", len(inbox))
+	}
+	tr.handle(<-inbox)
+	for range 100 {
+		tr.handlePeerBound(channelPeerChange{peerID: p.id, peerRef: p})
+		s.handlePeerAttached(p)
+	}
+	_, retained := ctrlStateCounts(p.ctrlState)
+	if retained != 1 {
+		t.Fatalf("duplicate attachment retained %d session states, want 1", retained)
+	}
+	if _, ok := nextCtrlEvent(t, p).(peerOpenSession); !ok {
+		t.Fatal("missing single open")
+	}
+	if _, ok := p.ctrlState.next(); ok {
+		t.Fatal("duplicate attachment emitted another open")
+	}
+}
+
+// With the control writer stalled (no control loop drains outbound state),
+// local channel churn keeps one state entry per channel while preserving the
+// final subscription view and any required retire/re-enrol pair.
+func TestLifecycleAnnouncementBound(t *testing.T) {
+	p := testPeer("peer")
+	defer p.Close()
+	ids := []ChannelID{"a", "b", "c"}
+	e := &Engine{ctx: context.Background(), config: EngineConfig{Observer: NoOpObserver{}}, peers: make(map[identity.PeerID]*PeerConn), channels: make(map[ChannelID]*channelHandle)}
+	create := func(id ChannelID) {
+		e.addChannel(id, &channelHandle{inbox: make(chan channelEvent), ctx: context.Background(), done: make(chan struct{})}, nil)
+	}
+	remove := e.removeChannel
+	// Our Hello listed a and b; b is dropped and c attached before the handshake.
+	p.announced = []ChannelID{"a", "b"}
+	create("a")
+	create("c")
+	e.handlePeerHandshake(p, nil)
+	remote := map[ChannelID]bool{"a": true, "b": true}
+	apply := func(event peerCtrlEvent) {
+		switch event := event.(type) {
+		case peerSubscribe:
+			remote[event.channelID] = true
+		case peerUnsubscribe:
+			delete(remote, event.channelID)
+		default:
+			t.Fatalf("unexpected control event %T", event)
+		}
+	}
+	for i := range 3000 {
+		id := ids[i%len(ids)]
+		if _, ok := e.channels[id]; ok {
+			remove(id)
+		} else {
+			create(id)
+		}
+		channels, _ := ctrlStateCounts(p.ctrlState)
+		if channels > len(ids) {
+			t.Fatalf("step %d: %d channel states for %d IDs", i, channels, len(ids))
+		}
+	}
+	for event, ok := p.ctrlState.next(); ok; event, ok = p.ctrlState.next() {
+		apply(event)
+	}
+	for _, id := range ids {
+		if _, local := e.channels[id]; local != remote[id] {
+			t.Fatalf("channel %s: local=%v remote=%v after drain", id, local, remote[id])
+		}
+	}
+	// The remote has now seen a subscribe for every live channel. Replacing one
+	// must reach it as unsubscribe then subscribe, not as nothing.
+	remove("a")
+	create("a")
+	first := nextCtrlEvent(t, p)
+	second := nextCtrlEvent(t, p)
+	if first != (peerUnsubscribe{channelID: "a"}) || second != (peerSubscribe{channelID: "a"}) {
+		t.Fatalf("replacement emitted %v, %v", first, second)
+	}
+}
+
+func TestLifecycleTopologyBound(t *testing.T) {
+	for _, churn := range []bool{false, true} {
+		t.Run(map[bool]string{false: "duplicate_subscribe", true: "unsubscribe_resubscribe"}[churn], func(t *testing.T) {
+			p := testPeer("peer")
+			defer p.Close()
+			inbox := make(chan channelEvent, 4)
+			tr := newTestChannel(inbox)
+			tr.members = make(map[identity.PeerID]*PeerConn)
+			tr.sessions = make(map[MessageID]*session[*testChunk, *testRouting])
+			s := tr.newSession("one", nil, false, newMockStrategy())
+			tr.sessions["one"] = s
+			// Keep a second peer attached so unsubscribe doesn't dispose the session.
+			other := testPeer("other")
+			defer other.Close()
+			s.handlePeerAttached(other)
+			e := &Engine{ctx: context.Background(), config: EngineConfig{Observer: NoOpObserver{}}, peers: map[identity.PeerID]*PeerConn{p.id: p}, channels: map[ChannelID]*channelHandle{tr.id: {inbox: inbox, ctx: tr.ctx}}}
+			p.subs = map[ChannelID]struct{}{}
+			for range 500 {
+				e.peerSubscribed(p, tr.id)
+				if len(inbox) > 0 {
+					tr.handle(<-inbox)
+				}
+				if churn {
+					e.peerUnsubscribed(p, tr.id)
+					if len(inbox) > 0 {
+						tr.handle(<-inbox)
+					}
+				}
+				live := 0
+				if s.peers[p.id] != nil {
+					live = 1
+				}
+				_, retained := ctrlStateCounts(p.ctrlState)
+				if retained > live+1 {
+					t.Fatal("outbound session state bound exceeded")
+				}
+			}
+			_, retained := ctrlStateCounts(p.ctrlState)
+			t.Logf("live sessions=%d attached peers=%d outbound session states=%d", len(tr.sessions), len(s.peers), retained)
+			if retained > 1 {
+				t.Errorf("one live session retained %d outbound states", retained)
+			}
+			s.Close()
+			for event, ok := p.ctrlState.next(); ok; event, ok = p.ctrlState.next() {
+				if _, ok := event.(peerCloseSession); ok {
+					t.Fatal("unopened session emitted a close event")
+				}
+			}
+			_, after := ctrlStateCounts(p.ctrlState)
+			if after != 0 {
+				t.Errorf("session disposal retained %d outbound states", after)
+			}
+		})
+	}
+}
+
+// A topology event for a channel whose actor has stopped must not wait on its
+// full inbox: the engine's loop would stall for every other channel.
+func TestTopologyEventsSkipStoppedChannel(t *testing.T) {
+	for _, which := range []string{"subscribe", "unsubscribe", "peer_down"} {
+		t.Run(which, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				p := testPeer("peer")
+				defer p.Close()
+				inbox := make(chan channelEvent, 1)
+				inbox <- channelReadDone{}
+				stopped := make(chan struct{})
+				close(stopped)
+				id := ChannelID("channel")
+				e := &Engine{ctx: ctx, config: EngineConfig{Observer: NoOpObserver{}}, peers: map[identity.PeerID]*PeerConn{p.id: p}, channels: map[ChannelID]*channelHandle{id: {inbox: inbox, done: stopped}}}
+				p.subs = map[ChannelID]struct{}{id: {}}
+				if which == "subscribe" {
+					delete(p.subs, id)
+				}
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					switch which {
+					case "subscribe":
+						e.peerSubscribed(p, id)
+					case "unsubscribe":
+						e.peerUnsubscribed(p, id)
+					case "peer_down":
+						e.removePeer(p)
+					}
+				}()
+				// Wait returns once every goroutine in the bubble is blocked, so a
+				// handler stuck on the full inbox leaves done open.
+				synctest.Wait()
+				select {
+				case <-done:
+				default:
+					t.Error("engine stalled on stopped channel inbox")
+					cancel()
+					<-done
+				}
+			})
+		})
+	}
+}
+
+func TestRegisteredDeliveryClosesBindingAndRefusesUnboundStream(t *testing.T) {
+	// The test owns the event loop so it can inspect bindings without a
+	// production inspection event or racing run(). Delivery still comes from
+	// a real Stack and QUIC endpoints.
+	ctx, cancel := context.WithCancel(t.Context())
+	observer := &goneObserver{gone: make(chan identity.PeerID, 4)}
+	e := &Engine{
+		ctx: ctx, cancel: cancel, config: EngineConfig{Observer: observer},
+		eventCh: make(chan func(), 128), deliveryWake: make(chan struct{}, 1),
+		bindings: make(map[peerHandle]*PeerConn),
+		peers:    make(map[identity.PeerID]*PeerConn),
+	}
+	// The test owns the event loop: claim Start so Register does not start it.
+	e.started = true
+	t.Cleanup(func() { cancel(); e.shutdown(); e.wg.Wait() })
+	endpoint := transporttest.NewEndpoint(t)
+	stack, err := ethp2p.NewStack(endpoint.Eth, ethp2p.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = stack.Close() })
+	if err := e.Register(stack); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Register(stack); err == nil {
+		t.Fatal("second Register succeeded")
+	}
+	if err := stack.Start(); err != nil {
+		t.Fatal(err)
+	}
+	client := transporttest.NewEndpoint(t)
+	if _, err := transporttest.DialHello(t.Context(), client, endpoint, transporttest.Hello{Protocols: []wire.Protocol{Protocol}}); err != nil {
+		t.Fatal(err)
+	}
+	sub := e.proto
+	up := nextOutcomeEvent(t, sub, e.deliveryWake)
+	if up.Kind != ethp2p.PeerUp {
+		t.Fatalf("first event = %v", up.Kind)
+	}
+	e.handleDelivery(up)
+	binding := e.bindings[up.Peer]
+	if binding == nil {
+		t.Fatal("PeerUp did not bind peer")
+	}
+	if err := stack.Disconnect(client.Endpoint.PeerID()); err != nil {
+		t.Fatal(err)
+	}
+	down := nextOutcomeEvent(t, sub, e.deliveryWake)
+	if down.Kind != ethp2p.PeerDown || down.Code != wire.Closing {
+		t.Fatalf("down = %+v", down)
+	}
+	e.handleDelivery(down)
+	if e.bindings[up.Peer] != nil {
+		t.Fatal("PeerDown left binding installed")
+	}
+	// The stack cancels the peer's context itself, so only the observer shows
+	// that the engine ended the binding.
+	select {
+	case id := <-observer.gone:
+		if id != up.Peer.ID() {
+			t.Fatalf("OnPeerGone(%v), want %v", id, up.Peer.ID())
+		}
+	default:
+		t.Fatal("PeerDown did not end the binding")
+	}
+
+	f := newOutcomeFixture(t)
+	raw, stream := f.incoming(t, nil)
+	e.handleDelivery(ethp2p.Event{Kind: ethp2p.StreamIn, Peer: f.peer, Stream: stream})
+	requireCode(t, raw.CancelReadCodes(), 2)
+	if e.bindings[f.peer] != nil {
+		t.Fatal("stream created a binding without PeerUp")
+	}
+}
+
+func TestEngineCloseReleasesConnections(t *testing.T) {
+	r := newRawBroadcastPeer(t, nil)
+	r.handshake(t)
+	if err := r.engine.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r.awaitRelease(t)
 }

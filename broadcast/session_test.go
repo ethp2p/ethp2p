@@ -5,205 +5,14 @@ import (
 	"context"
 	"testing"
 	"testing/synctest"
+	"time"
 
-	ethp2p "github.com/ethp2p/ethp2p"
 	"github.com/ethp2p/ethp2p/frame"
 	"github.com/ethp2p/ethp2p/identity"
+	"github.com/ethp2p/ethp2p/wire"
 )
 
-// testChunk is the canonical chunk type for all core tests.
-type testChunk struct {
-	ID   int
-	Data []byte
-}
-
-func (c testChunk) Marshal() ([]byte, error) {
-	return c.Data, nil
-}
-
-func (c *testChunk) Unmarshal(data []byte) error {
-	c.Data = data
-	return nil
-}
-
-func (c *testChunk) Handle() ChunkHandle {
-	if c == nil {
-		return 0
-	}
-	return ChunkHandle(c.ID)
-}
-
-// testRouting is the canonical routing type for all core tests.
-type testRouting []byte
-
-func (r testRouting) Marshal() ([]byte, error)     { return []byte(r), nil }
-func (r *testRouting) Unmarshal(data []byte) error { *r = testRouting(data); return nil }
-
-// testPreamble is the canonical preamble type for all core tests.
-type testPreamble []byte
-
-func (p testPreamble) Marshal() ([]byte, error)     { return []byte(p), nil }
-func (p *testPreamble) Unmarshal(data []byte) error { *p = testPreamble(data); return nil }
-
-type mockTakeCall struct {
-	peer    identity.PeerID
-	chunk   *testChunk
-	verdict Verdict
-}
-
-type mockDetachCall struct {
-	peer      identity.PeerID
-	completed bool
-}
-
-type mockRoutingCall struct {
-	peer   identity.PeerID
-	update *testRouting
-}
-
-type mockSentCall struct {
-	peer identity.PeerID
-	ok   bool
-}
-
-type mockAttachCall struct {
-	peer identity.PeerID
-}
-
-type mockStrategy struct {
-	attachCalls  []mockAttachCall
-	detachCalls  []mockDetachCall
-	takeCalls    []mockTakeCall
-	routingCalls []mockRoutingCall
-	sentCalls    []mockSentCall
-	pollCalled   int
-	closed       bool
-
-	takeVerdict   Verdict
-	verifyVerdict Verdict // defaults to VerdictAccepted (zero value maps to it)
-	takeErr       error
-	pollResults   []ChunkDispatch[*testChunk]
-	pollIdx       int
-	verifiedCh    chan VerifyResult[*testChunk]
-	haveChunk     bool
-	dedupKeyFn    func(*testChunk) []byte
-	decodeResult  []byte
-	decodeErr     error
-}
-
-func newMockStrategy() *mockStrategy {
-	return &mockStrategy{
-		takeVerdict: VerdictAccepted,
-	}
-}
-
-func (ms *mockStrategy) HaveChunk(_ *testChunk) bool { return ms.haveChunk }
-func (ms *mockStrategy) VerifyChunk(_ identity.PeerID, _ *testChunk, _ []byte) Verdict {
-	return ms.verifyVerdict
-}
-func (ms *mockStrategy) Verified() <-chan VerifyResult[*testChunk] {
-	return ms.verifiedCh
-}
-func (ms *mockStrategy) DedupKey(chunkID *testChunk) []byte {
-	if ms.dedupKeyFn != nil {
-		return ms.dedupKeyFn(chunkID)
-	}
-	return nil
-}
-func (ms *mockStrategy) AttachPeer(peer identity.PeerID) {
-	ms.attachCalls = append(ms.attachCalls, mockAttachCall{peer: peer})
-}
-
-func (ms *mockStrategy) DetachPeer(peer identity.PeerID, completed bool) {
-	ms.detachCalls = append(ms.detachCalls, mockDetachCall{peer: peer, completed: completed})
-}
-
-func (ms *mockStrategy) TakeChunk(peer identity.PeerID, chunk *testChunk, data []byte, dedup *DedupCancel) (Verdict, bool, error) {
-	ms.takeCalls = append(ms.takeCalls, mockTakeCall{
-		peer:    peer,
-		chunk:   &testChunk{ID: chunk.ID, Data: append([]byte(nil), data...)},
-		verdict: ms.takeVerdict,
-	})
-	if ms.takeVerdict == VerdictAccepted {
-		dedup.Cancel()
-	}
-	return ms.takeVerdict, ms.decodeResult != nil, ms.takeErr
-}
-
-func (ms *mockStrategy) Decode() ([]byte, error) {
-	return ms.decodeResult, ms.decodeErr
-}
-
-func (ms *mockStrategy) RoutingUpdate(peer identity.PeerID, update *testRouting) ([]ChunkHandle, error) {
-	ms.routingCalls = append(ms.routingCalls, mockRoutingCall{peer: peer, update: update})
-	return nil, nil
-}
-
-func (ms *mockStrategy) PollChunks() []ChunkDispatch[*testChunk] {
-	ms.pollCalled++
-	if ms.pollIdx >= len(ms.pollResults) {
-		return nil
-	}
-	chunks := ms.pollResults[ms.pollIdx:]
-	ms.pollIdx = len(ms.pollResults)
-	return chunks
-}
-
-func (ms *mockStrategy) PollRouting(force bool) (*testRouting, bool) {
-	return nil, false
-}
-
-func (ms *mockStrategy) ChunkSent(peer identity.PeerID, _ ChunkHandle, err error) {
-	ms.sentCalls = append(ms.sentCalls, mockSentCall{peer: peer, ok: err == nil})
-}
-
-func (ms *mockStrategy) Progress() (have, need int) { return 0, 0 }
-
-func (ms *mockStrategy) Close() error {
-	ms.closed = true
-	return nil
-}
-
 var _ Strategy[*testChunk, *testRouting] = (*mockStrategy)(nil)
-
-func testPeer(peerID identity.PeerID) *PeerConn {
-	ctx, cancel := context.WithCancelCause(context.Background())
-	_ = cancel
-	bcastOut, _ := newTestBcastStreams(ctx)
-	return &PeerConn{
-		id:            peerID,
-		handle:        newHighCapTransport(context.Background()),
-		ctrlOut:       bcastOut,
-		ctrlState:     newCtrlOutState(),
-		unread:        newFIFO[ethp2p.ReceiveStream](),
-		wakeCh:        make(chan struct{}, 1),
-		ctx:           ctx,
-		cancel:        cancel,
-		handshakeDone: make(chan struct{}),
-	}
-}
-
-func newTestChannel(inbox chan channelEvent) *Channel[*testChunk, *testRouting, *testPreamble] {
-	return &Channel[*testChunk, *testRouting, *testPreamble]{
-		engine: &Engine{config: EngineConfig{Observer: NoOpObserver{}}},
-		id:     "test-channel",
-		scheme: Scheme[*testChunk, *testRouting, *testPreamble]{
-			NewCI: func() *testChunk { return &testChunk{} },
-			NewR:  func() *testRouting { r := testRouting{}; return &r },
-		},
-		inbox: inbox,
-		ctx:   context.Background(),
-	}
-}
-
-func newTestSession(strat *mockStrategy, inbox chan channelEvent) *session[*testChunk, *testRouting] {
-	return newTestSessionWithRole(strat, inbox, false)
-}
-
-func newTestSessionWithRole(strat *mockStrategy, inbox chan channelEvent, isOrigin bool) *session[*testChunk, *testRouting] {
-	tr := newTestChannel(inbox)
-	return tr.newSession("msg1", []byte("preamble"), isOrigin, strat)
-}
 
 func TestSession_ChunkIntake(t *testing.T) {
 	for _, test := range []struct {
@@ -449,4 +258,99 @@ func TestSession_HandleChunkData_DedupCancellation(t *testing.T) {
 
 		s.Close()
 	})
+}
+
+func TestSessionReadQueueDeliversBurst(t *testing.T) {
+	f := newOutcomeFixture(t)
+	inbox := make(chan channelEvent, 256)
+	s := newTestSession(newMockStrategy(), inbox)
+	defer s.Close()
+	s.readSem = make(chan struct{}, 1)
+	s.readSem <- struct{}{}
+	const count = 80
+	for i := range count {
+		raw, in := f.incoming(t, bytes.NewReader(frame.Append(nil, dataFrame, []byte{byte(i)})))
+		// The reader waits for FIN after DATA, since DATA must be the last frame.
+		_ = raw.out.Close()
+		s.handleChunkStream("peer", []byte{byte(i)}, 1, in)
+	}
+	if len(s.readQueue) != count || len(inbox) != 0 {
+		t.Fatal("a read started while the payload slot was held")
+	}
+	<-s.readSem
+	s.drainReads()
+	for received := 0; received < count; {
+		switch event := capacityTake(t, inbox).(type) {
+		case channelChunkData:
+			if len(event.payload) != 1 || event.payload[0] != byte(received) {
+				t.Fatalf("payload %d = %x", received, event.payload)
+			}
+			received++
+		case channelReadDone:
+			s.drainReads()
+		default:
+			t.Fatalf("unexpected event %T", event)
+		}
+	}
+}
+
+// TestChunkDataFrame feeds the bytes after a HEADER announcing 3 bytes. A
+// stream the sender finished with FIN shows no reset code on the wire: once a
+// read has returned EOF, quic-go sends no STOP_SENDING. Those cases check only
+// that nothing is delivered.
+func TestChunkDataFrame(t *testing.T) {
+	data := frame.Append(nil, testDataType, []byte("abc"))
+	for _, test := range []struct {
+		name    string
+		frames  [][]byte
+		fin     bool
+		deliver bool
+	}{
+		{name: "one DATA of data_length", frames: [][]byte{data}, fin: true, deliver: true},
+		{name: "no DATA", fin: true},
+		{name: "truncated DATA", frames: [][]byte{data[:3]}, fin: true},
+		{name: "wrong type", frames: [][]byte{frame.Append(nil, testHeaderType, []byte("abc"))}},
+		{name: "shorter than data_length", frames: [][]byte{frame.Append(nil, testDataType, []byte("ab"))}},
+		{name: "longer than data_length", frames: [][]byte{frame.Append(nil, testDataType, []byte("abcd"))}},
+		{name: "second DATA", frames: [][]byte{data, data}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			raw, in := newOutcomeFixture(t).incoming(t, bytes.NewReader(bytes.Join(test.frames, nil)))
+			if test.fin {
+				if err := raw.out.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			inbox := make(chan channelEvent, 4)
+			sess := newTestSession(newMockStrategy(), inbox)
+			defer sess.Close()
+			sess.handleChunkStream("p1", []byte("chunk-id"), 3, in)
+			var delivered []byte
+			for done := false; !done; {
+				select {
+				case ev := <-inbox:
+					switch ev := ev.(type) {
+					case channelChunkData:
+						delivered = ev.payload
+					case channelReadDone:
+						done = true
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("chunk read did not finish")
+				}
+			}
+			if test.deliver {
+				if string(delivered) != "abc" {
+					t.Fatalf("payload = %q, want abc", delivered)
+				}
+				return
+			}
+			if delivered != nil {
+				t.Fatalf("delivered %q from an invalid DATA frame", delivered)
+			}
+			if !test.fin {
+				requireCode(t, raw.CancelReadCodes(), wire.Refused.Wire())
+			}
+		})
+	}
 }
