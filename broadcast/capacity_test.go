@@ -30,8 +30,11 @@ func capacityTake[T any](t *testing.T, ch <-chan T) T {
 func TestLifecycleElisionAndCloseStreamRetention(t *testing.T) {
 	p := testPeer("peer")
 	defer p.cancel(nil)
+	// Closing a session whose open was never sent, or that was never opened
+	// at all, sends nothing.
 	p.ctrlState.openSession(peerOpenSession{messageID: "discard"})
 	p.ctrlState.closeSession(sessionKey{messageID: "discard"})
+	p.ctrlState.closeSession(sessionKey{messageID: "unknown"})
 	p.ctrlState.openSession(peerOpenSession{messageID: "keep"})
 	p.ctrlState.closeSessionStream(sessionKey{messageID: "keep"})
 	first, ok := p.ctrlState.next()

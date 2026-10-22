@@ -10,13 +10,23 @@ import (
 	"github.com/ethp2p/ethp2p/wire"
 )
 
+// goneObserver records OnPeerGone. The tests that use it call the engine's
+// handlers from their own goroutine, which is the only one that reports.
+type goneObserver struct {
+	NoOpObserver
+	gone chan identity.PeerID
+}
+
+func (o *goneObserver) OnPeerGone(id identity.PeerID, _ error) { o.gone <- id }
+
 func TestRegisteredDeliveryClosesBindingAndRefusesUnboundStream(t *testing.T) {
 	// The test owns the event loop so it can inspect bindings without a
 	// production inspection event or racing run(). Delivery still comes from
 	// a real Stack and QUIC endpoints.
 	ctx, cancel := context.WithCancel(t.Context())
+	observer := &goneObserver{gone: make(chan identity.PeerID, 4)}
 	e := &Engine{
-		ctx: ctx, cancel: cancel, config: EngineConfig{Observer: NoOpObserver{}},
+		ctx: ctx, cancel: cancel, config: EngineConfig{Observer: observer},
 		eventCh: make(chan func(), 128), deliveryWake: make(chan struct{}, 1),
 		bindings: make(map[peerHandle]*PeerConn),
 		peers:    make(map[identity.PeerID]*PeerConn),
@@ -61,8 +71,18 @@ func TestRegisteredDeliveryClosesBindingAndRefusesUnboundStream(t *testing.T) {
 		t.Fatalf("down = %+v", down)
 	}
 	e.handleDelivery(down)
-	if e.bindings[up.Peer] != nil || binding.ctx.Err() == nil {
-		t.Fatal("PeerDown left binding live")
+	if e.bindings[up.Peer] != nil {
+		t.Fatal("PeerDown left binding installed")
+	}
+	// The stack cancels the peer's context itself, so only the observer shows
+	// that the engine ended the binding.
+	select {
+	case id := <-observer.gone:
+		if id != up.Peer.ID() {
+			t.Fatalf("OnPeerGone(%v), want %v", id, up.Peer.ID())
+		}
+	default:
+		t.Fatal("PeerDown did not end the binding")
 	}
 
 	f := newOutcomeFixture(t)

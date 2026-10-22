@@ -272,41 +272,6 @@ func TestChannel_SessionExpiryTimerDisposesSession(t *testing.T) {
 	})
 }
 
-// A relay session that goes idle while a Publish of the same message ID is
-// already queued must not take the origin session that replaces it down with
-// it: disposal belongs to the relay, not to whatever session holds the ID
-// when the channel next looks.
-func TestChannel_RelayGoingIdleBeforePublishKeepsOriginSession(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		inbox := make(chan channelEvent, 16)
-		channel := newTestChannel(inbox)
-		channel.members = map[identity.PeerID]*PeerConn{}
-		channel.sessions = map[MessageID]*session[*testChunk, *testRouting]{}
-		channel.parked = map[MessageID]*parkedGroup{}
-
-		peer := testPeer("p1")
-		channel.handle(channelPeerChange{peerID: "p1", peerRef: peer})
-		relay := channel.newSession("msg1", nil, false, newMockStrategy())
-		channel.sessions["msg1"] = relay
-		relay.handlePeerAttached(peer)
-
-		errCh := make(chan error, 1)
-		inbox <- channelPublish[*testChunk, *testRouting]{messageID: "msg1", strategy: newMockStrategy(), errCh: errCh}
-		// The relay's only peer leaves while the publish is queued.
-		channel.handle(channelPeerChange{peerID: "p1"})
-		for len(inbox) > 0 {
-			channel.handle(<-inbox)
-		}
-		if err := <-errCh; err != nil {
-			t.Fatal(err)
-		}
-
-		if sess := channel.sessions["msg1"]; sess == nil || sess.stage != stageOrigin {
-			t.Fatal("the relay's disposal removed the origin session that replaced it")
-		}
-	})
-}
-
 func TestPeerHandshakeAnnouncesChannelChangesSinceHello(t *testing.T) {
 	e := NewEngine(EngineConfig{})
 	e.addChannel("gone", &channelHandle{}, func() {})

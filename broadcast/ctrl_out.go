@@ -162,10 +162,8 @@ func (s *ctrlOutState) next() (peerCtrlEvent, bool) {
 		if out == nil {
 			break
 		}
-		if out.pendingOpen != nil && !out.open {
-			delete(s.sessions, key)
-			continue
-		}
+		// The peer never saw this session's open, whether it is still pending
+		// or was never queued, so there is nothing to close.
 		if !out.open {
 			delete(s.sessions, key)
 			continue

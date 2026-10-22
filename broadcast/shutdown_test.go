@@ -5,7 +5,7 @@ import (
 	"context"
 	"sync"
 	"testing"
-	"time"
+	"testing/synctest"
 
 	bcastpb "github.com/ethp2p/ethp2p/broadcast/pb"
 	"github.com/ethp2p/ethp2p/frame"
@@ -14,8 +14,8 @@ import (
 
 // Stopping a channel cancels every chunk stream a peer routed to it, including
 // one whose send to the inbox lands after the channel's final drain (the late
-// send in routeChunk), without closing the peer. The race can reach that
-// branch but does not force it.
+// send in routeChunk), without closing the peer. The schedule is not forced,
+// but removing that late check failed this test in 30 of 30 runs.
 func TestStoppedChannelReleasesInbox(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -59,42 +59,49 @@ func TestStoppedChannelReleasesInbox(t *testing.T) {
 	}
 }
 
+// A topology event for a channel whose actor has stopped must not wait on its
+// full inbox: the engine's loop would stall for every other channel.
 func TestTopologyEventsSkipStoppedChannel(t *testing.T) {
 	for _, which := range []string{"subscribe", "unsubscribe", "peer_down"} {
 		t.Run(which, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			p := testPeer("peer")
-			defer p.Close()
-			inbox := make(chan channelEvent, 1)
-			inbox <- channelReadDone{}
-			stopped := make(chan struct{})
-			close(stopped)
-			id := ChannelID("channel")
-			e := &Engine{ctx: ctx, config: EngineConfig{Observer: NoOpObserver{}}, peers: map[identity.PeerID]*PeerConn{p.id: p}, channels: map[ChannelID]*channelHandle{id: {inbox: inbox, done: stopped}}}
-			p.subs = map[ChannelID]struct{}{id: {}}
-			if which == "subscribe" {
-				delete(p.subs, id)
-			}
-			done := make(chan struct{})
-			go func() {
-				defer close(done)
-				switch which {
-				case "subscribe":
-					e.peerSubscribed(p, id)
-				case "unsubscribe":
-					e.peerUnsubscribed(p, id)
-				case "peer_down":
-					e.removePeer(p)
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				p := testPeer("peer")
+				defer p.Close()
+				inbox := make(chan channelEvent, 1)
+				inbox <- channelReadDone{}
+				stopped := make(chan struct{})
+				close(stopped)
+				id := ChannelID("channel")
+				e := &Engine{ctx: ctx, config: EngineConfig{Observer: NoOpObserver{}}, peers: map[identity.PeerID]*PeerConn{p.id: p}, channels: map[ChannelID]*channelHandle{id: {inbox: inbox, done: stopped}}}
+				p.subs = map[ChannelID]struct{}{id: {}}
+				if which == "subscribe" {
+					delete(p.subs, id)
 				}
-			}()
-			select {
-			case <-done:
-			case <-time.After(50 * time.Millisecond):
-				t.Error("engine stalled on stopped channel inbox")
-				cancel()
-				<-done
-			}
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					switch which {
+					case "subscribe":
+						e.peerSubscribed(p, id)
+					case "unsubscribe":
+						e.peerUnsubscribed(p, id)
+					case "peer_down":
+						e.removePeer(p)
+					}
+				}()
+				// Wait returns once every goroutine in the bubble is blocked, so a
+				// handler stuck on the full inbox leaves done open.
+				synctest.Wait()
+				select {
+				case <-done:
+				default:
+					t.Error("engine stalled on stopped channel inbox")
+					cancel()
+					<-done
+				}
+			})
 		})
 	}
 }
