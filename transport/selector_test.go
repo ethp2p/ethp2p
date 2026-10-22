@@ -142,3 +142,35 @@ func TestUnidirectionalStreamsInIDOrder(t *testing.T) {
 		}
 	}
 }
+
+// At most maxStreamsPendingClassify bidirectional streams are classified at
+// once; later ones wait in QUIC's accept queue. With four silent streams
+// holding every slot, a fifth that already has its first byte cannot overtake
+// the first when that one finally gets its byte.
+func TestPendingClassifyBound(t *testing.T) {
+	ctx := testContext(t)
+	pair := newViewPair(t, 32)
+	// Writing to a stream opens every lower-numbered one (RFC 9000, section 2.1),
+	// so the server sees all of them although only the last carries data yet.
+	streams := make([]*quic.Stream, maxStreamsPendingClassify+1)
+	for i := range streams {
+		var err error
+		if streams[i], err = pair.clientEth.conn.OpenStreamSync(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	last := len(streams) - 1
+	for _, i := range []int{last, 0} {
+		if _, err := streams[i].Write([]byte{0x14, byte(i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitQueued(t, pair.serverEth.ethp2pBidi, 2)
+	for _, want := range []byte{0, byte(last)} {
+		in := nextStream(t, pair.serverEth)
+		var head [2]byte
+		if _, err := io.ReadFull(in, head[:]); err != nil || head[1] != want {
+			t.Fatalf("delivered stream %d, want %d (%v)", head[1], want, err)
+		}
+	}
+}

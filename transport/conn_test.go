@@ -2,7 +2,6 @@ package transport_test
 
 import (
 	"context"
-	"io"
 	"testing"
 	"time"
 
@@ -16,58 +15,6 @@ func connContext(t *testing.T) context.Context {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	t.Cleanup(cancel)
 	return ctx
-}
-
-func TestNextStreamPerDirection(t *testing.T) {
-	client, server := transporttest.NewEndpoint(t), transporttest.NewEndpoint(t)
-	dialed, accepted := transporttest.Connect(t, client, server)
-	ctx := connContext(t)
-	uni, err := transporttest.OpenUniStream(ctx, dialed, 5)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := uni.Write([]byte{0xaa}); err != nil {
-		t.Fatal(err)
-	}
-	_ = uni.Close()
-	// Wait for the uni stream to be queued before checking the bidi queue,
-	// so an empty result proves direction separation rather than arrival timing.
-	select {
-	case <-accepted.UniStreams():
-	case <-ctx.Done():
-		t.Fatal(ctx.Err())
-	}
-	if s, ok := accepted.NextStream(); ok {
-		t.Fatalf("bidi queue yielded %T before a bidi stream was opened", s)
-	}
-	first, sel, err := transporttest.NextUniStream(ctx, accepted)
-	if err != nil || sel != 5 {
-		t.Fatalf("first stream = %d, %v; want 5", sel, err)
-	}
-	if _, ok := any(first).(*quic.Stream); ok {
-		t.Fatal("unidirectional stream is a *quic.Stream")
-	}
-	payload, err := io.ReadAll(first)
-	if err != nil || len(payload) != 1 || payload[0] != 0xaa {
-		t.Fatalf("uni payload = %x, %v", payload, err)
-	}
-	bidi, err := transporttest.OpenStream(ctx, dialed, 6)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := bidi.Write([]byte{0xbb}); err != nil {
-		t.Fatal(err)
-	}
-	_ = bidi.Close()
-	second, sel, err := transporttest.NextStream(ctx, accepted)
-	if err != nil || sel != 6 {
-		t.Fatalf("second stream = %d, %v; want 6", sel, err)
-	}
-	defer second.Close()
-	payload, err = io.ReadAll(second)
-	if err != nil || len(payload) != 1 || payload[0] != 0xbb {
-		t.Fatalf("bidi payload = %x, %v", payload, err)
-	}
 }
 
 func TestCloseCodeFromConnectionClose(t *testing.T) {

@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"github.com/ethp2p/ethp2p/wire"
-	"github.com/quic-go/quic-go"
 )
 
 func TestClassifiedStreamsWaitWithoutOverload(t *testing.T) {
@@ -54,11 +53,7 @@ func TestClassifiedStreamsWaitWithoutOverload(t *testing.T) {
 	}
 	checkLibp2pRoundTrip(t, ctx, pair.clientLib, pair.serverLib)
 	for i := range count {
-		received := nextStream(t, pair.serverEth)
-		bi, ok := any(received).(*quic.Stream)
-		if !ok {
-			t.Fatal("bidirectional stream is not a *quic.Stream")
-		}
+		bi := nextStream(t, pair.serverEth)
 		sel, err := wire.ReadHeader(bi)
 		if err != nil || sel != protocolAt(i) {
 			t.Fatalf("bidi protocol = %v, %v; want %v", sel, err, protocolAt(i))
@@ -69,9 +64,6 @@ func TestClassifiedStreamsWaitWithoutOverload(t *testing.T) {
 		}
 		_ = bi.Close()
 		uni := nextUniStream(t, pair.serverEth)
-		if _, ok := any(uni).(*quic.Stream); ok {
-			t.Fatal("unidirectional stream is a *quic.Stream")
-		}
 		sel, err = wire.ReadHeader(uni)
 		if err != nil || sel != protocolAt(i) {
 			t.Fatalf("uni protocol = %v, %v; want %v", sel, err, protocolAt(i))

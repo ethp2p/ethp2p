@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"net"
 	"testing"
 	"time"
 
@@ -176,6 +175,72 @@ func TestEthp2pViewCloseStopsPendingOperations(t *testing.T) {
 	checkLibp2pRoundTrip(t, ctx, pair.clientLib, pair.serverLib)
 }
 
+// An open waiting for stream credit ends with its own view's closure, for both
+// the ethp2p and the libp2p view, and leaves the other view untouched.
+func TestViewCloseStopsPendingOpenStream(t *testing.T) {
+	config := Interop()
+	config.maxIncomingStreams = 1
+	t.Run("ethp2p", func(t *testing.T) {
+		ctx := testContext(t)
+		pair := newViewPairWithConfig(t, config)
+		// The first stream takes the server's only bidirectional credit.
+		if _, err := pair.clientEth.OpenStream(ctx); err != nil {
+			t.Fatal(err)
+		}
+		blocked := make(chan error, 1)
+		go func() { _, err := pair.clientEth.OpenStream(ctx); blocked <- err }()
+		pair.clientEth.Close()
+		waitEthViewError(t, blocked, wire.Closing, false)
+	})
+	t.Run("libp2p", func(t *testing.T) {
+		ctx := testContext(t)
+		pair := newViewPairWithConfig(t, config)
+		if _, err := pair.clientLib.OpenStreamSync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		blocked := make(chan error, 1)
+		go func() { _, err := pair.clientLib.OpenStreamSync(ctx); blocked <- err }()
+		if err := pair.clientLib.CloseWithError(appNoError, "test close"); err != nil {
+			t.Fatal(err)
+		}
+		waitViewError(t, blocked)
+		if pair.clientEth.conn.Context().Err() != nil {
+			t.Fatal("physical connection closed with the ethp2p view still live")
+		}
+	})
+}
+
+// A view that ends because the peer closed the whole connection hands out no
+// more streams, though nothing released its queues.
+func TestNextStreamAfterPeerClosesConnection(t *testing.T) {
+	ctx := testContext(t)
+	pair := newViewPair(t, 32)
+	_ = openStream(t, ctx, pair.clientEth, 1)
+	uni, err := pair.clientEth.OpenUniStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := uni.Write([]byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	waitQueued(t, pair.serverEth.ethp2pBidi, 1)
+	waitQueued(t, pair.serverEth.ethp2pUni, 1)
+	if err := pair.clientEth.conn.CloseWithError(99, "raw close"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-pair.serverEth.Done():
+	case <-ctx.Done():
+		t.Fatal("peer's connection close did not end the view")
+	}
+	if s, ok := pair.serverEth.NextStream(); ok {
+		t.Fatalf("NextStream returned %T from a closed view", s)
+	}
+	if s, ok := pair.serverEth.NextUniStream(); ok {
+		t.Fatalf("NextUniStream returned %T from a closed view", s)
+	}
+}
+
 func TestClosedEthp2pViewResetsQueuedAndNewStreams(t *testing.T) {
 	ctx := testContext(t)
 	pair := newViewPair(t, 32)
@@ -278,6 +343,9 @@ func TestBothViewsClosePhysicalConnection(t *testing.T) {
 	}
 }
 
+// With no libp2p listener draining libQ, the 17th connection finds it full and
+// loses only its libp2p view: both ethp2p views stay live, and releasing them
+// closes the physical connection, which proves the libp2p view was released.
 func TestFullLibp2pQueueKeepsDialedEthp2pView(t *testing.T) {
 	ctx := testContext(t)
 	_, _, client, _ := newEndpoint(t)
@@ -300,8 +368,20 @@ func TestFullLibp2pQueueKeepsDialedEthp2pView(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Check queue rejection before deliberately closing the peer's view;
-	// its GoAway or connection close can immediately release our view too.
+	// The libp2p release is a mark only; nothing is sent, so neither ethp2p
+	// view may be closed by it.
+	for _, c := range []*Conn{conn, serverConn} {
+		select {
+		case <-c.Done():
+			t.Fatalf("ethp2p view closed by the libp2p queue overflow: %v", c.CloseCode())
+		default:
+		}
+	}
+	out := openStream(t, ctx, conn, 1)
+	defer out.CancelWrite(0)
+	if _, protocol := nextSelected(t, serverConn); protocol != 1 {
+		t.Fatalf("protocol = %d, want 1", protocol)
+	}
 	serverConn.Close()
 	conn.Close()
 	select {
@@ -311,44 +391,37 @@ func TestFullLibp2pQueueKeepsDialedEthp2pView(t *testing.T) {
 	}
 }
 
-// TestEndpointCloseWaitsForInflightDial: a dial blocked in the handshake
-// holds the endpoint open: Close returns only after the dial has been
-// released, the dial reports an error rather than returning a live view,
-// and a dial started after Close is refused with ErrClosed.
-func TestEndpointCloseWaitsForInflightDial(t *testing.T) {
+// Close alone ends a dial blocked in the handshake: the dial reports ErrClosed
+// instead of returning a live view, Close returns, and a dial started after
+// Close is refused.
+func TestEndpointCloseEndsInflightDial(t *testing.T) {
 	endpoint, _, ethp2p, _ := newEndpoint(t)
-	// A bound but silent UDP socket: QUIC Initials are delivered and never
-	// answered, so the handshake stalls until the caller's context ends.
-	silent, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = silent.Close() }()
+	// A bound socket that never answers: QUIC Initials are delivered and
+	// ignored, so the handshake stays blocked until the endpoint shuts down.
+	silent := testPacketConn(t)
 
-	ctx, cancel := context.WithCancel(testContext(t))
 	type dialResult struct {
 		conn *Conn
 		err  error
 	}
 	dialDone := make(chan dialResult, 1)
 	go func() {
-		conn, err := ethp2p.Dial(ctx, silent.LocalAddr(), "")
+		conn, err := ethp2p.Dial(testContext(t), silent.LocalAddr(), "")
 		dialDone <- dialResult{conn, err}
 	}()
-	// Give the dial time to pass its entry checks and block in the handshake.
-	time.Sleep(100 * time.Millisecond)
-
-	closeDone := make(chan error, 1)
-	go func() { closeDone <- endpoint.Close() }()
-	cancel()
-	result := <-dialDone
-	if result.err == nil || result.conn != nil {
-		t.Fatalf("in-flight dial = (%v, %v), want no view and an error", result.conn, result.err)
+	// The first Initial reaching the socket means the dial has passed its entry
+	// checks and is waiting on the handshake.
+	_ = silent.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, _, err := silent.ReadFrom(make([]byte, 2048)); err != nil {
+		t.Fatalf("dial sent no Initial: %v", err)
 	}
-	select {
-	case <-closeDone:
-	case <-time.After(5 * time.Second):
-		t.Fatal("Endpoint.Close did not return after the dial was released")
+
+	if err := endpoint.Close(); err != nil {
+		t.Fatal(err)
+	}
+	result := <-dialDone
+	if result.conn != nil || !errors.Is(result.err, ErrClosed) {
+		t.Fatalf("in-flight dial = (%v, %v), want no view and %v", result.conn, result.err, ErrClosed)
 	}
 	if _, err := ethp2p.Dial(testContext(t), silent.LocalAddr(), ""); !errors.Is(err, ErrClosed) {
 		t.Fatalf("dial after Close = %v, want ErrClosed", err)
