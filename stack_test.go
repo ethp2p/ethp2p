@@ -93,16 +93,7 @@ func (p *testPair) connect(t *testing.T, client, server *Stack) {
 		if err := client.Start(); err != nil {
 			t.Fatal(err)
 		}
-		conn, err := p.client.Eth.Dial(ctx, p.server.Endpoint.Addr(), p.server.Endpoint.PeerID())
-		if err != nil {
-			t.Fatal(err)
-		}
-		// A dialed connection reaches the stack through supervise, as in Connect.
-		result := make(chan error, 1)
-		if err := client.supervise(ctx, conn, result); err != nil {
-			t.Fatal(err)
-		}
-		if err := <-result; err != nil {
+		if err := client.Connect(ctx, p.server.Record(t, 1)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -249,7 +240,12 @@ func TestPeerStreamsAndProtocolIntersection(t *testing.T) {
 	if cp.ID() != pair.server.Endpoint.PeerID() || sp.ID() != pair.client.Endpoint.PeerID() {
 		t.Fatal("wrong identity")
 	}
-	if cp.Record() != nil {
+	// The dialing side holds the record it dialed; the accepting side has
+	// neither a HELLO record nor a dial record.
+	if r := cp.Record(); r == nil || r.PeerID() != pair.server.Endpoint.PeerID() {
+		t.Fatalf("dialed peer record = %v", r)
+	}
+	if sp.Record() != nil {
 		t.Fatal("unexpected peer record")
 	}
 	if _, ok := cGamma.Next(); ok {

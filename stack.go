@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"errors"
-	"net"
 	"slices"
 	"sync"
 	"time"
@@ -27,15 +26,15 @@ const defaultTimeout = 5 * time.Second
 
 // Stack owns ethp2p connections, registration, the control protocol and delivery
 // queues. Construct it with NewStack; its zero value is not usable. It runs
-// one accept loop, one control handshake per new connection, and one supervisor
-// goroutine per peer.
+// one accept loop and one supervisor goroutine per peer; the supervisor runs
+// that peer's dial and a control handshake per new connection.
 type Stack struct {
 	config Config
 
 	ctx    context.Context // ends in Close; stops the accept loop and handshakes
 	cancel context.CancelFunc
-	// wg holds the accept loop, handshakes, supervisors, control writers and
-	// readers, header reads and closeConn goroutines; joined by Close.
+	// wg holds the accept loop, dials, handshakes, supervisors, control writers
+	// and readers, header reads and closeConn goroutines; joined by Close.
 	wg sync.WaitGroup
 
 	transport *transport.Ethp2pTransport
@@ -54,7 +53,6 @@ type Stack struct {
 	registrations []*Registration // appended by Register; immutable once serving
 	peers         map[identity.PeerID]*peerSupervisor
 	connections   map[*transport.Conn]struct{} // committed connections not yet released
-	dials         map[identity.PeerID]*dialAttempt
 
 	nextID         ConnID
 	sent, received uint64
@@ -123,7 +121,6 @@ func NewStack(t *transport.Ethp2pTransport, cfg Config) (*Stack, error) {
 		cancel:      cancel,
 		peers:       make(map[identity.PeerID]*peerSupervisor),
 		connections: make(map[*transport.Conn]struct{}),
-		dials:       make(map[identity.PeerID]*dialAttempt),
 	}
 	return ret, nil
 }
@@ -150,7 +147,6 @@ func (s *Stack) Start() error {
 		record = s.config.ENR.Encode()
 	}
 
-	// TODO: control also goes through stack.Register.
 	ctl, err := control.New(s.localProtocols(), record, s.config.HelloTimeout)
 	if err != nil {
 		return err
@@ -173,29 +169,30 @@ func (s *Stack) acceptLoop() {
 		if err != nil {
 			return
 		}
-		// TODO: the peerBinding should disappear.
-		// A refusal means Close began; supervise already closed the connection.
-		_ = s.supervise(s.ctx, conn, nil)
+		s.supervise(conn)
 	}
 }
 
-// supervise hands a connection that just passed TLS to its peer's supervisor,
-// starting one when needed. From here the supervisor owns the connection: it
-// runs the handshake under ctx (the stack's context for accepted connections,
-// the dial's for dialed ones), then admission.
-//
-// A nil return means the supervisor took the connection and, if result is
-// non-nil, will send the admission outcome on it exactly once; result needs
-// capacity one. An error means the stack is closed: the connection was closed
-// here and nothing is sent.
-func (s *Stack) supervise(ctx context.Context, conn *transport.Conn, result chan<- error) error {
+// supervise hands an accepted connection to its peer's supervisor, which runs
+// the handshake under the stack's context, then admission. From here the
+// supervisor owns the connection. If the stack is closed the connection is
+// closed here instead.
+func (s *Stack) supervise(conn *transport.Conn) {
 	s.mu.Lock()
 	if s.state == stateClosed {
 		s.mu.Unlock()
 		conn.CloseWithCode(wire.Closing)
-		return ErrStackClosed
+		return
 	}
-	id := conn.RemotePeerID()
+	sup := s.supervisorFor(conn.RemotePeerID())
+	sup.inbox = append(sup.inbox, func() { sup.startHandshake(s.ctx, conn, nil) })
+	s.mu.Unlock()
+	sup.signal()
+}
+
+// supervisorFor returns id's supervisor, starting one when needed. It runs
+// under mu.
+func (s *Stack) supervisorFor(id identity.PeerID) *peerSupervisor {
 	sup := s.peers[id]
 	if sup == nil {
 		sup = &peerSupervisor{
@@ -207,10 +204,7 @@ func (s *Stack) supervise(ctx context.Context, conn *transport.Conn, result chan
 		s.peers[id] = sup
 		s.wg.Go(sup.run)
 	}
-	sup.inbox = append(sup.inbox, func() { sup.startHandshake(ctx, conn, result) })
-	s.mu.Unlock()
-	sup.signal()
-	return nil
+	return sup
 }
 
 // closeConn releases a connection with code in a goroutine joined by Close:
@@ -253,14 +247,14 @@ func (s *Stack) localProtocols() []wire.Protocol {
 // gets a fresh record and is unaffected. An unknown peer is a no-op.
 func (s *Stack) Disconnect(id identity.PeerID) error {
 	s.mu.Lock()
-	if d := s.dials[id]; d != nil && d.state == dialInFlight {
-		d.state = dialDisconnected
-		d.cancel()
-	}
 	sup := s.peers[id]
 	if sup == nil {
 		s.mu.Unlock()
 		return nil
+	}
+	if d := sup.dial; d != nil && d.state == dialInFlight {
+		d.state = dialDisconnected
+		d.cancel()
 	}
 	done := make(chan struct{})
 	sup.inbox = append(sup.inbox, func() {
@@ -286,13 +280,13 @@ func (s *Stack) Close() error {
 		return nil
 	}
 	s.state = stateClosed
-	for _, d := range s.dials {
-		d.cancel()
-	}
 	s.cancel()
 	acceptDone := s.acceptDone
 	var sups []*peerSupervisor
 	for _, sup := range s.peers {
+		if d := sup.dial; d != nil {
+			d.cancel()
+		}
 		sup.inbox = append(sup.inbox, func() { sup.dropConn(wire.Closing, true, nil) })
 		sups = append(sups, sup)
 	}
@@ -340,8 +334,9 @@ func (s *Stack) Traffic() (sent, received uint64) {
 }
 
 // Connect authenticates and admits a peer using the record's endpoints.
-// Concurrent callers share a dial driven in one caller's goroutine. If that
-// caller cancels, a live waiter may take over. No dial goroutine is detached.
+// Concurrent callers share one dial, run by the peer's supervisor for the
+// first caller and ended by that caller's context. If that caller cancels, a
+// live waiter may take over with a fresh dial. No dial goroutine is detached.
 // TODO: rename to Dial
 func (s *Stack) Connect(ctx context.Context, target *enr.Record) error {
 	id := target.PeerID()
@@ -372,7 +367,10 @@ func (s *Stack) Connect(ctx context.Context, target *enr.Record) error {
 			s.mu.Unlock()
 			return err
 		}
-		if d := s.dials[id]; d != nil {
+		// The supervisor stays until the dial ends, so Disconnect and the
+		// dial's events always find it.
+		sup := s.supervisorFor(id)
+		if d := sup.dial; d != nil {
 			s.mu.Unlock()
 			select {
 			case <-ctx.Done():
@@ -396,62 +394,14 @@ func (s *Stack) Connect(ctx context.Context, target *enr.Record) error {
 			return d.err
 		}
 		dialCtx, cancel := context.WithCancel(ctx)
-		d := &dialAttempt{rec: target, done: make(chan struct{}), cancel: cancel}
-		s.dials[id] = d
+		d := &dialAttempt{rec: target, endpoints: endpoints, ctx: dialCtx, cancel: cancel, done: make(chan struct{})}
+		sup.dial = d
+		sup.inbox = append(sup.inbox, func() { sup.dialNext(d) })
 		s.mu.Unlock()
-		var failures []error
-		for _, endpoint := range endpoints {
-			if dialCtx.Err() != nil {
-				failures = append(failures, dialCtx.Err())
-				break
-			}
-			conn, err := s.transport.Dial(dialCtx, net.UDPAddrFromAddrPort(endpoint), id)
-			if err != nil {
-				failures = append(failures, err)
-				if errors.Is(err, transport.ErrDialLegacyPeer) {
-					// Every endpoint reaches the same libp2p-only peer, so stop
-					// and leave retry policy to the caller; no peer entry exists.
-					break
-				}
-				continue
-			}
-			result := make(chan error, 1)
-			if s.supervise(dialCtx, conn, result) != nil {
-				// The stack closed; the switch below reports ErrStackClosed.
-				break
-			}
-			if err := <-result; err != nil {
-				failures = append(failures, err)
-				continue
-			}
-			break
-		}
-		cancel()
-		s.mu.Lock()
-		switch {
-		case s.state == stateClosed:
-			d.err = ErrStackClosed
-		case s.peers[id] != nil && s.peers[id].info != nil:
-			// The attempt's own connection, or one that beat it under the duplicate
-			// rule, is active: either way the peer is connected.
-			s.peers[id].updateRecord(target)
-		case d.state == dialDisconnected:
-			d.err = ErrDisconnected
-		default:
-			d.err = errors.Join(failures...)
-			if d.err == nil {
-				d.err = errors.New("admitted connection closed before Connect completed")
-			}
-			if ctx.Err() != nil {
-				d.state = dialDriverGone
-			}
-		}
-		if d.state == dialInFlight {
-			d.state = dialDone
-		}
-		delete(s.dials, id)
-		close(d.done)
-		s.mu.Unlock()
+		sup.signal()
+		// dialCtx derives from ctx, so a cancelled caller ends the dial and
+		// done closes without a second case here.
+		<-d.done
 		return d.err
 	}
 }

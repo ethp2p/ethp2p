@@ -256,6 +256,56 @@ func TestConnectCoalesces(t *testing.T) {
 	}
 }
 
+// blackholeRecord returns a record for e's identity whose address never
+// answers, so a dial to it stays in flight until it is cancelled.
+func blackholeRecord(t *testing.T, e *transporttest.Endpoint) *enr.Record {
+	t.Helper()
+	blackhole, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = blackhole.Close() })
+	addr, err := netip.ParseAddrPort(blackhole.LocalAddr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := enr.Sign(e.Key, 1, enr.EntryIP(addr.Addr().Unmap()), enr.EntryQUIC(addr.Port()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rec
+}
+
+// Disconnect while the dial is still connecting, before any handshake, ends
+// Connect with ErrDisconnected at once rather than when the dial times out.
+func TestDisconnectAbandonsDialInFlight(t *testing.T) {
+	a, b := transporttest.NewEndpoint(t), transporttest.NewEndpoint(t)
+	left := newTestStack(t, a)
+	registerTestProtocol(t, left, 1)
+	startTestStack(t, left)
+	id := b.Endpoint.PeerID()
+	hole := blackholeRecord(t, b)
+	errs := make(chan error, 1)
+	go func() { errs <- left.Connect(t.Context(), hole) }()
+	waitFor(t, func() bool {
+		left.mu.Lock()
+		defer left.mu.Unlock()
+		sup := left.peers[id]
+		return sup != nil && sup.dial != nil
+	})
+	if err := left.Disconnect(id); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-errs:
+		if !errors.Is(err, ErrDisconnected) {
+			t.Fatalf("Connect = %v, want ErrDisconnected", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Connect still dialing after Disconnect")
+	}
+}
+
 func TestConnectWaiterTakesOver(t *testing.T) {
 	a, b := transporttest.NewEndpoint(t), transporttest.NewEndpoint(t)
 	left, right := newTestStack(t, a), newTestStack(t, b)
@@ -265,27 +315,15 @@ func TestConnectWaiterTakesOver(t *testing.T) {
 	startTestStack(t, right)
 	// A record for the same peer whose address never answers, so the driver's
 	// dial stays in flight until it is cancelled.
-	blackhole, err := net.ListenPacket("udp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer blackhole.Close()
-	holeAddr, err := netip.ParseAddrPort(blackhole.LocalAddr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	holeIP := holeAddr.Addr().Unmap()
-	holeRec, err := enr.Sign(b.Key, 1, enr.EntryIP(holeIP), enr.EntryQUIC(holeAddr.Port()))
-	if err != nil {
-		t.Fatal(err)
-	}
+	holeRec := blackholeRecord(t, b)
 	driverCtx, cancel := context.WithCancel(t.Context())
 	driver := make(chan error, 1)
 	go func() { driver <- left.Connect(driverCtx, holeRec) }()
 	waitFor(t, func() bool {
 		left.mu.Lock()
 		defer left.mu.Unlock()
-		return left.dials[b.Endpoint.PeerID()] != nil
+		sup := left.peers[b.Endpoint.PeerID()]
+		return sup != nil && sup.dial != nil
 	})
 	ctx, stop := context.WithTimeout(t.Context(), testTimeout)
 	defer stop()
@@ -323,6 +361,43 @@ func TestSimultaneousConnectConverges(t *testing.T) {
 	})
 }
 
+// Disconnect during a dial whose handshake is still waiting on the peer ends
+// Connect with ErrDisconnected and leaves no connection behind.
+func TestDisconnectAbandonsDial(t *testing.T) {
+	a, b := transporttest.NewEndpoint(t), transporttest.NewEndpoint(t)
+	left := newTestStack(t, a)
+	registerTestProtocol(t, left, 1)
+	startTestStack(t, left)
+	// b runs no stack, so left's handshake waits for a HELLO that never comes.
+	errs := make(chan error, 1)
+	go func() { errs <- left.Connect(t.Context(), b.Record(t, 1)) }()
+	ctx, cancel := context.WithTimeout(t.Context(), testTimeout)
+	defer cancel()
+	conn, err := b.Eth.Accept(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// left's HELLO arrives once its handshake is under way.
+	var in *quic.ReceiveStream
+	waitFor(t, func() bool {
+		var ok bool
+		in, ok = conn.NextUniStream()
+		return ok
+	})
+	if _, err := control.ReadHello(in); err != nil {
+		t.Fatal(err)
+	}
+	if err := left.Disconnect(b.Endpoint.PeerID()); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-errs; !errors.Is(err, ErrDisconnected) {
+		t.Fatalf("Connect = %v, want ErrDisconnected", err)
+	}
+	if infos := left.Connections(); len(infos) != 0 {
+		t.Fatalf("abandoned dial admitted: %+v", infos)
+	}
+}
+
 func TestDisconnectBeforeAdmission(t *testing.T) {
 	a, b := transporttest.NewEndpoint(t), transporttest.NewEndpoint(t)
 	left, right := newTestStack(t, a), newTestStack(t, b)
@@ -337,32 +412,29 @@ func TestDisconnectBeforeAdmission(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := b.Endpoint.PeerID()
-	// Plant the dial record a Connect would hold while dialing, so Disconnect
-	// marks it and the late admission is rejected.
+	// Plant the dial a Connect would hold while dialing, so Disconnect marks it
+	// and the late admission is rejected.
 	left.mu.Lock()
-	left.dials[id] = &dialAttempt{done: make(chan struct{}), cancel: func() {}}
+	sup := left.supervisorFor(id)
+	sup.dial = &dialAttempt{done: make(chan struct{}), cancel: func() {}}
 	left.mu.Unlock()
 	if err := left.Disconnect(id); err != nil {
 		t.Fatal(err)
 	}
-	result := make(chan error, 1)
-	if err := left.supervise(ctx, conn, result); err != nil {
-		t.Fatal(err)
-	}
-	if err := <-result; !errors.Is(err, ErrDisconnected) {
-		t.Fatalf("attach = %v", err)
-	}
-	if infos := left.Connections(); len(infos) != 0 {
-		t.Fatalf("stale attach committed: %+v", infos)
-	}
+	left.supervise(conn)
 	select {
 	case <-conn.Done():
 	case <-time.After(testTimeout):
 		t.Fatal("rejected connection remained open")
 	}
+	if infos := left.Connections(); len(infos) != 0 {
+		t.Fatalf("stale admission committed: %+v", infos)
+	}
+	// Release the planted dial so the supervisor can exit before Close.
 	left.mu.Lock()
-	delete(left.dials, id)
+	sup.dial = nil
 	left.mu.Unlock()
+	sup.signal()
 	if err := left.Disconnect("unknown"); err != nil {
 		t.Fatal(err)
 	}

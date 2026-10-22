@@ -53,8 +53,9 @@
 // remembers nothing about the peer, so retry policy is the caller's.
 // Otherwise Connect returns the joined dial and rejection errors, or
 // [ErrDisconnected] if [Stack.Disconnect] abandoned the attempt. Concurrent
-// Connect calls for one peer share one dial driven by the first caller; if
-// that caller's context ends, a waiter with a live context starts a new one.
+// Connect calls for one peer share one dial, run by the peer's supervisor and
+// ended by the first caller's context; if that caller's context ends, a waiter
+// with a live context starts a new one.
 //
 // Each connection writes our HELLO before reading the peer's. Both operations share
 // HELLO_TIMEOUT, and caller cancellation ends either one. A HELLO write that

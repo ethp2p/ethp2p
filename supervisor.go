@@ -35,6 +35,9 @@ type peerSupervisor struct {
 	// Disconnect or Stack.Close. stack.mu.
 	inbox []func()
 	info  *ConnInfo // stack.mu; nil unless a connection is admitted
+	// dial is the dial in flight to this peer, if any. stack.mu. While it is
+	// set the supervisor stays, since the dial's events are posted to it.
+	dial *dialAttempt
 
 	// pending holds the connections whose handshake run started and has not
 	// yet heard back from. run only.
@@ -57,6 +60,8 @@ type peerSupervisor struct {
 // supervisor from the moment the connection was handed over.
 type pendingHandshake struct {
 	cancel context.CancelFunc
+	// dial is the dial that made this connection, nil for an accepted one.
+	dial *dialAttempt
 	// aborted is set by cancelPending: a connection that finishes its
 	// handshake anyway must not be admitted.
 	aborted bool
@@ -137,32 +142,38 @@ func (sup *peerSupervisor) drainInbox() {
 // the outcome returning through the inbox so that run alone decides admission.
 // A pending handshake keeps run alive (tryExit), so that post is never
 // dropped and a connection that finished its handshake is never left unowned.
-func (sup *peerSupervisor) startHandshake(ctx context.Context, conn *transport.Conn, result chan<- error) {
+func (sup *peerSupervisor) startHandshake(ctx context.Context, conn *transport.Conn, d *dialAttempt) {
 	hctx, cancel := context.WithCancel(ctx)
-	sup.pending[conn] = &pendingHandshake{cancel: cancel}
+	sup.pending[conn] = &pendingHandshake{cancel: cancel, dial: d}
 	s := sup.stack
 	s.wg.Go(func() {
 		defer cancel()
 		ctl, hello, err := s.control.Handshake(hctx, conn)
-		sup.post(func() { sup.handshaken(conn, ctl, hello, err, result) })
+		sup.post(func() { sup.handshaken(conn, ctl, hello, err) })
 	})
 }
 
 // handshaken receives a handshake's outcome. A failed handshake has already
-// released its connection. result, if non-nil, gets the admission outcome.
-func (sup *peerSupervisor) handshaken(conn *transport.Conn, ctl *control.Session, hello control.PeerHello, err error, result chan<- error) {
-	aborted := sup.pending[conn].aborted
+// released its connection. For a dialed connection the admission outcome
+// moves the dial on: to its next endpoint on failure, to its end on success.
+func (sup *peerSupervisor) handshaken(conn *transport.Conn, ctl *control.Session, hello control.PeerHello, err error) {
+	p := sup.pending[conn]
 	delete(sup.pending, conn)
 	if err == nil {
-		if aborted {
+		if p.aborted {
 			sup.reject(ctl, wire.Closing)
 			err = ErrDisconnected
 		} else {
 			err = sup.attach(ctl, hello)
 		}
 	}
-	if result != nil {
-		result <- err
+	if d := p.dial; d != nil {
+		if err != nil {
+			d.failures = append(d.failures, err)
+			sup.dialNext(d)
+		} else {
+			sup.finishDial(d)
+		}
 	}
 }
 
@@ -182,7 +193,7 @@ func (sup *peerSupervisor) tryExit() bool {
 	s := sup.stack
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if len(sup.inbox) != 0 || len(sup.pending) != 0 {
+	if len(sup.inbox) != 0 || len(sup.pending) != 0 || sup.dial != nil {
 		return false
 	}
 	delete(s.peers, sup.id)
@@ -222,7 +233,7 @@ func (sup *peerSupervisor) attach(ctl *control.Session, hello control.PeerHello)
 		sup.reject(ctl, wire.Closing)
 		return ErrStackClosed
 	}
-	d := s.dials[id]
+	d := sup.dial
 	if conn.Outbound() && d != nil && d.state == dialDisconnected {
 		s.mu.Unlock()
 		sup.reject(ctl, wire.Closing)
