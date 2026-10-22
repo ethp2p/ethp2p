@@ -14,6 +14,7 @@ import (
 
 	ethp2p "github.com/ethp2p/ethp2p"
 	bcastpb "github.com/ethp2p/ethp2p/broadcast/pb"
+	"github.com/ethp2p/ethp2p/frame"
 	"github.com/ethp2p/ethp2p/transport"
 	"github.com/ethp2p/ethp2p/transport/transporttest"
 	"github.com/ethp2p/ethp2p/wire"
@@ -29,7 +30,7 @@ func TestStreamEndPolicyUsesWireCodes(t *testing.T) {
 			name: "malformed opening message",
 			want: 2,
 			run: func(t *testing.T) []uint64 {
-				payload := appendRawFrame(nil, headerFrame, []byte{0x0f})
+				payload := frame.Append(nil, headerFrame, []byte{0x0f})
 				stream := &recordingReceiveStream{Reader: bytes.NewReader(payload)}
 				newPeerConn(&Engine{ctx: t.Context()}, t.Context(), "peer", nil).open(stream)
 				return stream.CancelReadCodes()

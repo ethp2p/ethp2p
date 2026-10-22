@@ -11,6 +11,7 @@ import (
 
 	ethp2p "github.com/ethp2p/ethp2p"
 	bcastpb "github.com/ethp2p/ethp2p/broadcast/pb"
+	"github.com/ethp2p/ethp2p/frame"
 	"github.com/ethp2p/ethp2p/identity"
 	"github.com/ethp2p/ethp2p/transport/transporttest"
 	"github.com/ethp2p/ethp2p/wire"
@@ -147,14 +148,14 @@ func requireViolation(t *testing.T, err error) {
 // Frame types from the broadcast spec, written out here so the tests check
 // the wire numbers rather than the package's constants.
 const (
-	testHandshakeType   frameType = 0
-	testSubscribeType   frameType = 1
-	testUnsubscribeType frameType = 2
-	testOpenType        frameType = 3
-	testPreambleType    frameType = 4
-	testUpdateType      frameType = 5
-	testHeaderType      frameType = 6
-	testDataType        frameType = 7
+	testHandshakeType   frame.Type = 0
+	testSubscribeType   frame.Type = 1
+	testUnsubscribeType frame.Type = 2
+	testOpenType        frame.Type = 3
+	testPreambleType    frame.Type = 4
+	testUpdateType      frame.Type = 5
+	testHeaderType      frame.Type = 6
+	testDataType        frame.Type = 7
 )
 
 func TestOpeningViolationsEndBinding(t *testing.T) {
@@ -163,11 +164,11 @@ func TestOpeningViolationsEndBinding(t *testing.T) {
 		first bool // handshake before the bad stream
 		frame func(*testing.T) []byte
 	}{
-		{name: "unknown frame type", frame: func(*testing.T) []byte { return appendRawFrame(nil, 9, nil) }},
+		{name: "unknown frame type", frame: func(*testing.T) []byte { return frame.Append(nil, 9, nil) }},
 		{name: "non-opening frame type", frame: func(t *testing.T) []byte {
 			return testFrame(t, testSubscribeType, &bcastpb.Bcast_Subscribe{Channel: "c"})
 		}},
-		{name: "malformed OPEN", frame: func(*testing.T) []byte { return appendRawFrame(nil, testOpenType, []byte{0x0f}) }},
+		{name: "malformed OPEN", frame: func(*testing.T) []byte { return frame.Append(nil, testOpenType, []byte{0x0f}) }},
 		{name: "second HANDSHAKE", first: true, frame: func(t *testing.T) []byte {
 			return testFrame(t, testHandshakeType, &bcastpb.Bcast_Handshake{})
 		}},
@@ -221,7 +222,7 @@ func TestOpeningsBeforeHandshakeAreProcessedAfterIt(t *testing.T) {
 		testFrame(t, testPreambleType, &bcastpb.Sess_Preamble{Data: []byte("preamble")}))
 	chunk := r.open(t,
 		testFrame(t, testHeaderType, &bcastpb.Chunk_Header{Channel: "c", ObjectId: "m", ChunkId: chunkID, DataLength: 4}),
-		appendRawFrame(nil, testDataType, []byte("data")))
+		frame.Append(nil, testDataType, []byte("data")))
 	if err := chunk.Close(); err != nil {
 		t.Fatal(err)
 	}

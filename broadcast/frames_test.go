@@ -9,17 +9,18 @@ import (
 
 	ethp2p "github.com/ethp2p/ethp2p"
 	bcastpb "github.com/ethp2p/ethp2p/broadcast/pb"
+	"github.com/ethp2p/ethp2p/frame"
 	"github.com/ethp2p/ethp2p/wire"
 	"google.golang.org/protobuf/proto"
 )
 
-func testFrame(t *testing.T, typ frameType, msg proto.Message) []byte {
+func testFrame(t *testing.T, typ frame.Type, msg proto.Message) []byte {
 	t.Helper()
 	raw, err := proto.Marshal(msg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return appendRawFrame(nil, typ, raw)
+	return frame.Append(nil, typ, raw)
 }
 
 // Frames out of place after a stream's opening message refuse the stream. On
@@ -49,7 +50,7 @@ func TestFramesAfterOpeningMessage(t *testing.T) {
 		},
 		{
 			name:   "control/unknown",
-			frame:  appendRawFrame(nil, 9, nil),
+			frame:  frame.Append(nil, 9, nil),
 			invoke: ctrlReader,
 		},
 		{
@@ -59,7 +60,7 @@ func TestFramesAfterOpeningMessage(t *testing.T) {
 		},
 		{
 			name:   "session/unknown",
-			frame:  appendRawFrame(nil, 9, nil),
+			frame:  frame.Append(nil, 9, nil),
 			invoke: session,
 		},
 	}
@@ -78,7 +79,7 @@ func TestFramesAfterOpeningMessage(t *testing.T) {
 // read has returned EOF, quic-go sends no STOP_SENDING. Those cases check only
 // that nothing is delivered.
 func TestChunkDataFrame(t *testing.T) {
-	data := appendRawFrame(nil, testDataType, []byte("abc"))
+	data := frame.Append(nil, testDataType, []byte("abc"))
 	for _, test := range []struct {
 		name    string
 		frames  [][]byte
@@ -88,9 +89,9 @@ func TestChunkDataFrame(t *testing.T) {
 		{name: "one DATA of data_length", frames: [][]byte{data}, fin: true, deliver: true},
 		{name: "no DATA", fin: true},
 		{name: "truncated DATA", frames: [][]byte{data[:3]}, fin: true},
-		{name: "wrong type", frames: [][]byte{appendRawFrame(nil, testHeaderType, []byte("abc"))}},
-		{name: "shorter than data_length", frames: [][]byte{appendRawFrame(nil, testDataType, []byte("ab"))}},
-		{name: "longer than data_length", frames: [][]byte{appendRawFrame(nil, testDataType, []byte("abcd"))}},
+		{name: "wrong type", frames: [][]byte{frame.Append(nil, testHeaderType, []byte("abc"))}},
+		{name: "shorter than data_length", frames: [][]byte{frame.Append(nil, testDataType, []byte("ab"))}},
+		{name: "longer than data_length", frames: [][]byte{frame.Append(nil, testDataType, []byte("abcd"))}},
 		{name: "second DATA", frames: [][]byte{data, data}},
 	} {
 		t.Run(test.name, func(t *testing.T) {

@@ -11,6 +11,7 @@ import (
 	"io"
 	"math"
 
+	"github.com/ethp2p/ethp2p/frame"
 	"github.com/ethp2p/ethp2p/wire"
 	"google.golang.org/protobuf/proto"
 )
@@ -45,8 +46,8 @@ func ValidateProtocols(protocols []wire.Protocol) error {
 const maxControlFrame = 16 << 10
 
 const (
-	helloFrame  frameType = 0
-	goAwayFrame frameType = 1
+	helloFrame  frame.Type = 0
+	goAwayFrame frame.Type = 1
 )
 
 var (
@@ -73,9 +74,9 @@ func HelloBytes(protocols []wire.Protocol, record []byte) ([]byte, error) {
 		return nil, err
 	}
 	if len(raw) > maxControlFrame {
-		return nil, errFrameTooLarge
+		return nil, frame.ErrTooLarge
 	}
-	return appendFrame(wire.AppendHeader(nil, ControlProtocol), helloFrame, raw), nil
+	return frame.Append(wire.AppendHeader(nil, ControlProtocol), helloFrame, raw), nil
 }
 
 // ReadHello reads a control stream's header and HELLO frame from in and
@@ -111,7 +112,7 @@ func GoAwayBytes(code wire.Code) []byte {
 	if err != nil {
 		return nil
 	}
-	return appendFrame(nil, goAwayFrame, raw)
+	return frame.Append(nil, goAwayFrame, raw)
 }
 
 // ReadGoAway reads one frame from in, which must be GOAWAY, and returns its
@@ -128,10 +129,10 @@ func ReadGoAway(in io.Reader) (wire.Code, error) {
 	return wire.Unspecified, nil
 }
 
-// readControlFrame reads one frame of type want into message. ReadFrame never
+// readControlFrame reads one frame of type want into message. frame.Read never
 // reads past it.
-func readControlFrame(in io.Reader, want frameType, message proto.Message) error {
-	typ, raw, err := readFrame(in, maxControlFrame)
+func readControlFrame(in io.Reader, want frame.Type, message proto.Message) error {
+	typ, raw, err := frame.Read(in, maxControlFrame)
 	if err != nil {
 		return err
 	}

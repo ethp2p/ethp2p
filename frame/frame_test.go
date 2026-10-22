@@ -1,4 +1,4 @@
-package broadcast
+package frame
 
 import (
 	"bytes"
@@ -11,7 +11,7 @@ import (
 func TestFrameRoundTrips(t *testing.T) {
 	for _, test := range []struct {
 		name    string
-		typ     frameType
+		typ     Type
 		payload []byte
 		maxLen  int
 	}{
@@ -23,10 +23,10 @@ func TestFrameRoundTrips(t *testing.T) {
 		{name: "two-byte type", typ: 300, payload: []byte{7}, maxLen: 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			wire := appendRawFrame(nil, test.typ, test.payload)
-			typ, got, err := readRawFrame(bytes.NewReader(wire), test.maxLen)
+			wire := Append(nil, test.typ, test.payload)
+			typ, got, err := Read(bytes.NewReader(wire), test.maxLen)
 			if err != nil {
-				t.Fatalf("readRawFrame: %v", err)
+				t.Fatalf("Read: %v", err)
 			}
 			if typ != test.typ || !bytes.Equal(got, test.payload) {
 				t.Fatalf("frame = (%d, %d bytes), want (%d, %d bytes)", typ, len(got), test.typ, len(test.payload))
@@ -35,20 +35,20 @@ func TestFrameRoundTrips(t *testing.T) {
 	}
 }
 
-func TestAppendFrameLayout(t *testing.T) {
+func TestAppendLayout(t *testing.T) {
 	// Type 1, then the payload prefixed by its length.
-	if got, want := appendRawFrame(nil, 1, []byte{0xaa, 0xbb, 0xcc}), []byte{1, 3, 0xaa, 0xbb, 0xcc}; !bytes.Equal(got, want) {
-		t.Fatalf("appendRawFrame = %x, want %x", got, want)
+	if got, want := Append(nil, 1, []byte{0xaa, 0xbb, 0xcc}), []byte{1, 3, 0xaa, 0xbb, 0xcc}; !bytes.Equal(got, want) {
+		t.Fatalf("Append = %x, want %x", got, want)
 	}
 }
 
-func TestReadFrameDoesNotReadPastFrame(t *testing.T) {
+func TestReadDoesNotReadPastFrame(t *testing.T) {
 	const following = "next frame"
-	wire := appendRawFrame(nil, 4, []byte("one frame"))
+	wire := Append(nil, 4, []byte("one frame"))
 	wire = append(wire, following...)
 	reader := bytes.NewReader(wire)
-	if _, _, err := readRawFrame(reader, 32); err != nil {
-		t.Fatalf("readRawFrame: %v", err)
+	if _, _, err := Read(reader, 32); err != nil {
+		t.Fatalf("Read: %v", err)
 	}
 	got := make([]byte, len(following))
 	if _, err := io.ReadFull(reader, got); err != nil {
@@ -59,20 +59,20 @@ func TestReadFrameDoesNotReadPastFrame(t *testing.T) {
 	}
 }
 
-func TestReadFrameRejectsOversizeBeforeAllocation(t *testing.T) {
+func TestReadRejectsOversizeBeforeAllocation(t *testing.T) {
 	oversizeReader := countingReader{data: []byte{0, 2, 0xaa, 0xbb}}
 	oversizeAllocations := testing.AllocsPerRun(100, func() {
 		oversizeReader.offset = 0
-		_, _, err := readRawFrame(&oversizeReader, 1)
-		if err != errFrameTooLarge {
-			panic("readRawFrame did not return errFrameTooLarge")
+		_, _, err := Read(&oversizeReader, 1)
+		if err != ErrTooLarge {
+			panic("Read did not return ErrTooLarge")
 		}
 	})
 	validReader := countingReader{data: []byte{0, 1, 0xaa}}
 	validAllocations := testing.AllocsPerRun(100, func() {
 		validReader.offset = 0
-		if _, _, err := readRawFrame(&validReader, 1); err != nil {
-			panic("readRawFrame rejected a frame at maxLen")
+		if _, _, err := Read(&validReader, 1); err != nil {
+			panic("Read rejected a frame at maxLen")
 		}
 	})
 	if oversizeAllocations >= validAllocations {
@@ -83,7 +83,7 @@ func TestReadFrameRejectsOversizeBeforeAllocation(t *testing.T) {
 	}
 }
 
-func TestReadFrameRejectsTruncatedAndInvalidFrames(t *testing.T) {
+func TestReadRejectsTruncatedAndInvalidFrames(t *testing.T) {
 	for _, test := range []struct {
 		name string
 		wire []byte
@@ -95,19 +95,19 @@ func TestReadFrameRejectsTruncatedAndInvalidFrames(t *testing.T) {
 		{name: "truncated length", wire: []byte{1, 0x80}, want: io.ErrUnexpectedEOF},
 		{name: "empty truncated payload", wire: []byte{1, 2}, want: io.ErrUnexpectedEOF},
 		{name: "partial truncated payload", wire: []byte{1, 2, 0xaa}, want: io.ErrUnexpectedEOF},
-		{name: "non-minimal type", wire: []byte{0x81, 0x00, 0}, want: errFrameEncoding},
-		{name: "non-minimal zero length", wire: []byte{1, 0x80, 0x00}, want: errFrameEncoding},
-		{name: "non-minimal length", wire: []byte{1, 0x81, 0x00, 0xaa}, want: errFrameEncoding},
-		{name: "overflowing type", wire: bytes.Repeat([]byte{0x80}, binary.MaxVarintLen64), want: errFrameEncoding},
-		{name: "overflowing length", wire: append([]byte{1}, bytes.Repeat([]byte{0x80}, binary.MaxVarintLen64)...), want: errFrameEncoding},
+		{name: "non-minimal type", wire: []byte{0x81, 0x00, 0}, want: ErrEncoding},
+		{name: "non-minimal zero length", wire: []byte{1, 0x80, 0x00}, want: ErrEncoding},
+		{name: "non-minimal length", wire: []byte{1, 0x81, 0x00, 0xaa}, want: ErrEncoding},
+		{name: "overflowing type", wire: bytes.Repeat([]byte{0x80}, binary.MaxVarintLen64), want: ErrEncoding},
+		{name: "overflowing length", wire: append([]byte{1}, bytes.Repeat([]byte{0x80}, binary.MaxVarintLen64)...), want: ErrEncoding},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			_, _, err := readRawFrame(bytes.NewReader(test.wire), 32)
+			_, _, err := Read(bytes.NewReader(test.wire), 32)
 			if err == nil || test.want != nil && !errors.Is(err, test.want) {
-				t.Fatalf("readRawFrame error = %v, want %v", err, test.want)
+				t.Fatalf("Read error = %v, want %v", err, test.want)
 			}
 			if test.want == io.EOF && err != io.EOF {
-				t.Fatalf("readRawFrame error = %v, want io.EOF itself", err)
+				t.Fatalf("Read error = %v, want io.EOF itself", err)
 			}
 		})
 	}

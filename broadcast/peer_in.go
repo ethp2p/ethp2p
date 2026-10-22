@@ -8,6 +8,7 @@ import (
 
 	ethp2p "github.com/ethp2p/ethp2p"
 	bcastpb "github.com/ethp2p/ethp2p/broadcast/pb"
+	"github.com/ethp2p/ethp2p/frame"
 	"github.com/ethp2p/ethp2p/internal/ctxutil"
 	"github.com/ethp2p/ethp2p/wire"
 )
@@ -41,7 +42,7 @@ func (p *PeerConn) runOpener() {
 func (p *PeerConn) open(s ethp2p.ReceiveStream) {
 	_ = s.SetReadDeadline(time.Now().Add(openingTimeout))
 	stop := ctxutil.OnCancel(p.ctx, func() { s.CancelRead(streamFailureCode(p.ctx.Err())) })
-	typ, data, err := readRawFrameLimit(s, openingLimit)
+	typ, data, err := frame.ReadLimit(s, openingLimit)
 	stop()
 	// Clear the deadline so it doesn't leak into the stream's later reads,
 	// which set their own.

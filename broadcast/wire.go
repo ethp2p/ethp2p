@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 
+	"github.com/ethp2p/ethp2p/frame"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -16,7 +17,7 @@ const maxBroadcastFrame = 1 << 20
 // HANDSHAKE keeps maxBroadcastFrame: only that bounds its channel list.
 const maxOpeningFrame = 16 << 10
 
-func openingLimit(typ frameType) int {
+func openingLimit(typ frame.Type) int {
 	if typ == handshakeFrame {
 		return maxBroadcastFrame
 	}
@@ -29,11 +30,11 @@ func openingLimit(typ frameType) int {
 // closure and local cancellation are not the peer's fault.
 func isPeerFault(err error) bool {
 	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
-		errors.Is(err, errFrameTooLarge) || errors.Is(err, errFrameEncoding)
+		errors.Is(err, frame.ErrTooLarge) || errors.Is(err, frame.ErrEncoding)
 }
 
 // writeFrame writes msg as one frame of type typ to w in one Write call.
-func writeFrame(w io.Writer, typ frameType, msg proto.Message) error {
+func writeFrame(w io.Writer, typ frame.Type, msg proto.Message) error {
 	frame, err := appendFrame(nil, typ, msg)
 	if err != nil {
 		return err
@@ -44,19 +45,19 @@ func writeFrame(w io.Writer, typ frameType, msg proto.Message) error {
 }
 
 // appendFrame appends msg to dst as one frame of type typ.
-func appendFrame(dst []byte, typ frameType, msg proto.Message) ([]byte, error) {
+func appendFrame(dst []byte, typ frame.Type, msg proto.Message) ([]byte, error) {
 	data, err := proto.Marshal(msg)
 	if err != nil {
 		return nil, fmt.Errorf("marshal %T: %w", msg, err)
 	}
-	return appendRawFrame(dst, typ, data), nil
+	return frame.Append(dst, typ, data), nil
 }
 
 // readFrame reads one frame of type want into msg without consuming bytes after
 // the frame. A frame of another type is errUnexpectedFrame; FIN before the
 // frame is io.EOF.
-func readFrame(r io.Reader, want frameType, msg proto.Message) error {
-	typ, data, err := readRawFrame(r, maxBroadcastFrame)
+func readFrame(r io.Reader, want frame.Type, msg proto.Message) error {
+	typ, data, err := frame.Read(r, maxBroadcastFrame)
 	if err != nil {
 		return err
 	}
@@ -78,9 +79,9 @@ func unmarshalFrame(data []byte, msg proto.Message) error {
 // only frame after HEADER; otherwise the error is errUnexpectedFrame. dataLen
 // bounds the allocation, so the caller admits it first.
 func readChunkData(r io.Reader, dataLen uint32) ([]byte, error) {
-	typ, data, err := readRawFrame(r, int(dataLen))
+	typ, data, err := frame.Read(r, int(dataLen))
 	switch {
-	case errors.Is(err, io.EOF), errors.Is(err, errFrameTooLarge):
+	case errors.Is(err, io.EOF), errors.Is(err, frame.ErrTooLarge):
 		// FIN where DATA belongs, or a DATA longer than announced.
 		return nil, errUnexpectedFrame
 	case err != nil:

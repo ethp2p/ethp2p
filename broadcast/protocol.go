@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	ethp2p "github.com/ethp2p/ethp2p"
+	"github.com/ethp2p/ethp2p/frame"
 	"github.com/ethp2p/ethp2p/wire"
 )
 
@@ -18,14 +19,14 @@ const Protocol wire.Protocol = 1
 // stream (then SUBSCRIBE and UNSUBSCRIBE), OPEN a session stream (then
 // PREAMBLE, then UPDATE), and HEADER a chunk stream (then one DATA).
 const (
-	handshakeFrame   frameType = 0
-	subscribeFrame   frameType = 1
-	unsubscribeFrame frameType = 2
-	openFrame        frameType = 3
-	preambleFrame    frameType = 4
-	updateFrame      frameType = 5
-	headerFrame      frameType = 6
-	dataFrame        frameType = 7
+	handshakeFrame   frame.Type = 0
+	subscribeFrame   frame.Type = 1
+	unsubscribeFrame frame.Type = 2
+	openFrame        frame.Type = 3
+	preambleFrame    frame.Type = 4
+	updateFrame      frame.Type = 5
+	headerFrame      frame.Type = 6
+	dataFrame        frame.Type = 7
 )
 
 var (

@@ -9,6 +9,7 @@ import (
 
 	ethp2p "github.com/ethp2p/ethp2p"
 	bcastpb "github.com/ethp2p/ethp2p/broadcast/pb"
+	"github.com/ethp2p/ethp2p/frame"
 	"github.com/ethp2p/ethp2p/internal/ctxutil"
 	"github.com/ethp2p/ethp2p/wire"
 	"google.golang.org/protobuf/proto"
@@ -37,7 +38,7 @@ func (p *PeerConn) runCtrlReader() {
 	stop := ctxutil.OnCancel(p.ctx, func() { p.ctrlIn.CancelRead(streamFailureCode(p.ctx.Err())) })
 	defer stop()
 	for {
-		typ, data, err := readRawFrame(p.ctrlIn, maxBroadcastFrame)
+		typ, data, err := frame.Read(p.ctrlIn, maxBroadcastFrame)
 		if err != nil {
 			stop()
 			// FIN between frames ends the binding without a violation.
@@ -240,7 +241,7 @@ func (p *PeerConn) handleSessionOpen(e peerOpenSession, sessions map[sessionKey]
 
 // writeCtrl writes a frame of type typ to the outbound control stream. On
 // failure, cancels the peer context so all goroutines shut down.
-func (p *PeerConn) writeCtrl(typ frameType, msg proto.Message) {
+func (p *PeerConn) writeCtrl(typ frame.Type, msg proto.Message) {
 	stop := ctxutil.OnCancel(p.ctx, func() { p.ctrlOut.CancelWrite(streamFailureCode(p.ctx.Err())) })
 	defer stop()
 	if err := writeFrame(p.ctrlOut, typ, msg); err != nil {
@@ -328,8 +329,8 @@ func (p *PeerConn) doSendChunk(e peerSendChunk) (int, error) {
 	}
 	// HEADER and the DATA frame's type and length go in one write; the
 	// payload follows uncopied.
-	head := appendRawFrame(nil, headerFrame, header)
-	head = appendRawFrameHead(head, dataFrame, len(e.payload))
+	head := frame.Append(nil, headerFrame, header)
+	head = frame.AppendHead(head, dataFrame, len(e.payload))
 	if _, err := s.Write(head); err != nil {
 		// Writes never cancel a side, so end it here before abandoning the stream.
 		s.CancelWrite(streamFailureCode(err))

@@ -6,6 +6,7 @@ import (
 	"math"
 	"testing"
 
+	"github.com/ethp2p/ethp2p/frame"
 	"github.com/ethp2p/ethp2p/wire"
 	"google.golang.org/protobuf/proto"
 )
@@ -66,7 +67,7 @@ func TestReadHelloRejectsNonControlStream(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw := appendFrame(wire.AppendHeader(nil, 9), helloFrame, msg)
+	raw := frame.Append(wire.AppendHeader(nil, 9), helloFrame, msg)
 	if _, err := ReadHello(bytes.NewReader(raw)); !errors.Is(err, errNotControlStream) {
 		t.Fatalf("ReadHello error = %v, want %v", err, errNotControlStream)
 	}
@@ -89,7 +90,7 @@ func TestReadGoAwayRejectsHelloFrame(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw := appendFrame(nil, helloFrame, msg)
+	raw := frame.Append(nil, helloFrame, msg)
 	if _, err := ReadGoAway(bytes.NewReader(raw)); !errors.Is(err, errUnexpectedControlFrame) {
 		t.Fatalf("ReadGoAway error = %v, want %v", err, errUnexpectedControlFrame)
 	}

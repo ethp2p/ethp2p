@@ -7,6 +7,7 @@ import (
 	"testing/synctest"
 
 	ethp2p "github.com/ethp2p/ethp2p"
+	"github.com/ethp2p/ethp2p/frame"
 	"github.com/ethp2p/ethp2p/identity"
 )
 
@@ -402,7 +403,7 @@ func TestSession_HandleInboundStream_OriginRejects(t *testing.T) {
 		inbox := make(chan channelEvent, 16)
 		s := newTestSessionWithRole(strat, inbox, true)
 
-		stream := &fakeReceiveStream{bytes.NewReader(appendRawFrame(nil, dataFrame, []byte("data")))}
+		stream := &fakeReceiveStream{bytes.NewReader(frame.Append(nil, dataFrame, []byte("data")))}
 		s.handleChunkStream("p1", []byte("data"), 4, stream)
 		synctest.Wait()
 
@@ -426,7 +427,7 @@ func TestSession_HandleChunkData_DedupCancellation(t *testing.T) {
 		chunkID := []byte("data")
 
 		payload := []byte("data")
-		s.handleChunkStream("p1", chunkID, uint32(len(payload)), &fakeReceiveStream{bytes.NewReader(appendRawFrame(nil, dataFrame, payload))})
+		s.handleChunkStream("p1", chunkID, uint32(len(payload)), &fakeReceiveStream{bytes.NewReader(frame.Append(nil, dataFrame, payload))})
 		synctest.Wait()
 
 		if _, ok := s.dedupGroups[string(chunkID)]; !ok {
