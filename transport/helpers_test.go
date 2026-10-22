@@ -1,7 +1,10 @@
 package transport
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"io"
 	"net"
 	"testing"
 	"time"
@@ -11,6 +14,11 @@ import (
 	"github.com/libp2p/go-libp2p/p2p/transport/quicreuse"
 	"github.com/quic-go/quic-go"
 )
+
+type viewPair struct {
+	clientEth, serverEth *Conn
+	clientLib, serverLib quicreuse.QUICConn
+}
 
 func assertSharedALPN(t *testing.T, conn quicreuse.QUICConn) {
 	t.Helper()
@@ -213,5 +221,98 @@ func waitQueued[T any](t *testing.T, q *streamQueue[T], n int) {
 		default:
 			time.Sleep(time.Millisecond)
 		}
+	}
+}
+
+func newViewPair(t *testing.T, incomingUni int64) viewPair {
+	t.Helper()
+	return newViewPairWithConfig(t, ConfigWithIncomingUniStreams(incomingUni))
+}
+
+func newViewPairWithConfig(t *testing.T, config Config) viewPair {
+	t.Helper()
+	ctx := testContext(t)
+	_, clientLib, clientEth, _ := newEndpoint(t)
+	_, serverLib, serverEth, serverPC := newEndpointWith(t, config)
+	clientListener := listen(t, clientLib, clientEth)
+	serverListener := listen(t, serverLib, serverEth)
+	client, err := clientEth.Dial(ctx, serverPC.LocalAddr(), serverEth.endpoint.PeerID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, err := serverEth.Accept(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientView, err := clientListener.Accept(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverView, err := serverListener.Accept(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		client.Close()
+		server.Close()
+		_ = clientView.CloseWithError(appNoError, "test done")
+		_ = serverView.CloseWithError(appNoError, "test done")
+	})
+	return viewPair{client, server, clientView, serverView}
+}
+
+func waitViewError(t *testing.T, result <-chan error) {
+	t.Helper()
+	select {
+	case err := <-result:
+		if !errors.Is(err, ErrConnClosed) {
+			t.Fatalf("pending view operation = %v, want view closed", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("pending view operation did not stop within a second")
+	}
+}
+
+func waitEthViewError(t *testing.T, result <-chan error, code wire.Code, remote bool) {
+	t.Helper()
+	select {
+	case err := <-result:
+		assertEthViewCause(t, err, code, remote)
+	case <-time.After(time.Second):
+		t.Fatal("pending ethp2p operation did not stop within a second")
+	}
+}
+
+func assertEthViewCause(t *testing.T, err error, code wire.Code, remote bool) {
+	t.Helper()
+	closed, ok := errors.AsType[*ConnClosedError](err)
+	if !ok || closed.Code != code || closed.Remote != remote || !errors.Is(err, ErrConnClosed) {
+		t.Fatalf("view cause = %v, want {%s %t}", err, code, remote)
+	}
+}
+
+func checkLibp2pRoundTrip(t *testing.T, ctx context.Context, from, to quicreuse.QUICConn) {
+	t.Helper()
+	out, err := from.OpenStreamSync(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := append([]byte{0x13}, "/multistream/1.0.0\n/view-lifetime"...)
+	if _, err := out.Write(want); err != nil {
+		t.Fatal(err)
+	}
+	in, err := to.AcceptStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, len(want))
+	if _, err := io.ReadFull(in, got); err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("received %x, %v; want %x", got, err, want)
+	}
+	if _, err := in.Write(got); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(out, got); err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("reply %x, %v; want %x", got, err, want)
 	}
 }
