@@ -130,7 +130,7 @@ func TestAcceptSessionRejectsFullHandlerBudgetAsUnspecified(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		p := newPeerConn(&Engine{ctx: ctx}, ctx, "peer", nil)
-		st := newPeerLoopState(p.ctx)
+		st := newPeerLoopState()
 		st.handshook = true
 		st.activeSessions = streamQueueCap
 

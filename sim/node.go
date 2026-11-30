@@ -152,43 +152,52 @@ func newBroadcastNode(
 	if err != nil {
 		return nil, fmt.Errorf("create endpoint: %w", err)
 	}
-	stack, err := ethp2p.NewStack(endpoint.Ethp2p(), ethp2p.Config{PrivKey: key})
-	if err != nil {
+	ok := false
+	var (
+		stack   *ethp2p.Stack
+		engine  *broadcast.Engine
+		channel *broadcast.Channel[*rs.ChunkIdent, *rs.Bitmap]
+	)
+	defer func() {
+		if ok {
+			return
+		}
+		if stack != nil {
+			_ = stack.Close()
+		}
+		if channel != nil {
+			channel.Stop()
+		}
+		if engine != nil {
+			_ = engine.Close()
+		}
 		_ = endpoint.Close()
+	}()
+
+	stack, err = ethp2p.NewStack(endpoint.Ethp2p(), ethp2p.Config{PrivKey: key})
+	if err != nil {
 		return nil, err
 	}
 	bcastReg, err := stack.Register(broadcast.Protocol)
 	if err != nil {
-		_ = stack.Close()
-		_ = endpoint.Close()
 		return nil, err
 	}
 	if err := endpoint.Start(); err != nil {
-		_ = stack.Close()
-		_ = endpoint.Close()
 		return nil, err
 	}
 	if err := stack.Start(); err != nil {
-		_ = stack.Close()
-		_ = endpoint.Close()
 		return nil, err
 	}
-	engine := broadcast.NewEngine(broadcast.EngineConfig{Observer: obs})
-	channel, err := broadcast.AttachChannel(engine, "broadcast", rs.NewScheme(cfg))
+	engine = broadcast.NewEngine(broadcast.EngineConfig{Observer: obs})
+	channel, err = broadcast.AttachChannel(engine, "broadcast", rs.NewScheme(cfg))
 	if err != nil {
-		_ = stack.Close()
-		_ = engine.Close()
-		_ = endpoint.Close()
 		return nil, err
 	}
 	recvCh := make(chan broadcast.FullMessage, 64)
 	if err := channel.Subscribe(recvCh); err != nil {
-		_ = stack.Close()
-		channel.Stop()
-		_ = engine.Close()
-		_ = endpoint.Close()
 		return nil, fmt.Errorf("failed to subscribe: %w", err)
 	}
+	ok = true
 
 	ctx, cancel := context.WithCancel(context.Background())
 	n := &BroadcastNode{

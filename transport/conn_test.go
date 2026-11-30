@@ -326,8 +326,7 @@ func TestClosedEthp2pViewResetsQueuedAndNewStreams(t *testing.T) {
 	}
 	select {
 	case <-stream.Context().Done():
-		var reset *quic.StreamError
-		if !errors.As(context.Cause(stream.Context()), &reset) || !reset.Remote || uint64(reset.ErrorCode) != wire.Closing.Wire() {
+		if reset, ok := errors.AsType[*quic.StreamError](context.Cause(stream.Context())); !ok || !reset.Remote || uint64(reset.ErrorCode) != wire.Closing.Wire() {
 			t.Fatalf("peer stream cause = %v, want remote wire %d", context.Cause(stream.Context()), wire.Closing.Wire())
 		}
 	case <-time.After(time.Second):

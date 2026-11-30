@@ -200,7 +200,7 @@ func (s *Stack) Start() error {
 		record = rec.Encode()
 	}
 
-	ctl, err := control.New(s.localProtocols(), record, s.config.HelloTimeout)
+	ctl, err := control.New(protocolIDs(s.registrations), record, s.config.HelloTimeout)
 	if err != nil {
 		return err
 	}
@@ -254,11 +254,10 @@ func (s *Stack) ensureStarted() error {
 	}
 }
 
-// localProtocols runs under s.mu.
-func (s *Stack) localProtocols() []wire.Protocol {
-	protocols := make([]wire.Protocol, len(s.registrations))
-	for i, protocol := range s.registrations {
-		protocols[i] = protocol.id
+func protocolIDs(regs []*Registration) []wire.Protocol {
+	protocols := make([]wire.Protocol, len(regs))
+	for i, reg := range regs {
+		protocols[i] = reg.id
 	}
 	slices.Sort(protocols)
 	return protocols
@@ -302,15 +301,54 @@ func (s *Stack) registerHandshake(id identity.PeerID, cancel context.CancelFunc)
 	return hs, nil
 }
 
-func (s *Stack) unregisterHandshake(hs *handshake) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+// removeHandshakeLocked deletes hs from s.handshaking. Caller must hold s.mu.
+func (s *Stack) removeHandshakeLocked(hs *handshake) {
 	if set := s.handshaking[hs.id]; set != nil {
 		delete(set, hs)
 		if len(set) == 0 {
 			delete(s.handshaking, hs.id)
 		}
 	}
+}
+
+func (s *Stack) unregisterHandshake(hs *handshake) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.removeHandshakeLocked(hs)
+}
+
+func (s *Stack) handshakeAbortErr(hs *handshake) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state == stateClosed {
+		return ErrStackClosed
+	}
+	if hs.aborted {
+		return ErrDisconnected
+	}
+	return nil
+}
+
+func abortHandshakeSet(set map[*handshake]struct{}, out []*control.Session) []*control.Session {
+	for hs := range set {
+		hs.aborted = true
+		hs.cancel()
+		if hs.ctl != nil {
+			out = append(out, hs.ctl)
+			hs.ctl = nil
+		}
+	}
+	return out
+}
+
+func (s *Stack) acceptErr(ctx context.Context, err error) error {
+	if s.ctx.Err() != nil {
+		return ErrStackClosed
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
 }
 
 func (s *Stack) reject(ctl *control.Session, code wire.Code) {
@@ -366,12 +404,7 @@ func (p *PendingConn) Record() *enr.Record { return p.record }
 
 // Protocols returns the sorted protocol numbers shared with this peer.
 func (p *PendingConn) Protocols() []wire.Protocol {
-	out := make([]wire.Protocol, len(p.protocols))
-	for i, reg := range p.protocols {
-		out[i] = reg.id
-	}
-	slices.Sort(out)
-	return out
+	return protocolIDs(p.protocols)
 }
 
 // Admit applies the duplicate rule, promotes the connection into the stack,
@@ -392,12 +425,7 @@ func (p *PendingConn) Reject(code wire.Code) {
 	}
 	p.stack.mu.Lock()
 	aborted := p.hs.aborted
-	if set := p.stack.handshaking[p.hs.id]; set != nil {
-		delete(set, p.hs)
-		if len(set) == 0 {
-			delete(p.stack.handshaking, p.hs.id)
-		}
-	}
+	p.stack.removeHandshakeLocked(p.hs)
 	p.stack.mu.Unlock()
 	if !aborted {
 		p.stack.reject(p.ctl, code)
@@ -418,23 +446,14 @@ func (s *Stack) Accept(ctx context.Context) (*PendingConn, error) {
 	for {
 		conn, err := s.transport.Accept(bound)
 		if err != nil {
-			if s.ctx.Err() != nil {
-				return nil, ErrStackClosed
-			}
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			return nil, err
+			return nil, s.acceptErr(ctx, err)
 		}
 		pending, err := s.handshakeInbound(bound, conn)
 		if err == nil {
 			return pending, nil
 		}
-		if s.ctx.Err() != nil {
-			return nil, ErrStackClosed
-		}
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
+		if s.ctx.Err() != nil || ctx.Err() != nil {
+			return nil, s.acceptErr(ctx, err)
 		}
 	}
 }
@@ -463,23 +482,13 @@ func (s *Stack) handshakeInbound(ctx context.Context, conn *transport.Conn) (*Pe
 
 	s.mu.Lock()
 	if s.state == stateClosed {
-		if set := s.handshaking[hs.id]; set != nil {
-			delete(set, hs)
-			if len(set) == 0 {
-				delete(s.handshaking, hs.id)
-			}
-		}
+		s.removeHandshakeLocked(hs)
 		s.mu.Unlock()
 		ctl.Close(wire.Closing, true)
 		return nil, ErrStackClosed
 	}
 	if hs.aborted {
-		if set := s.handshaking[hs.id]; set != nil {
-			delete(set, hs)
-			if len(set) == 0 {
-				delete(s.handshaking, hs.id)
-			}
-		}
+		s.removeHandshakeLocked(hs)
 		s.mu.Unlock()
 		s.reject(ctl, wire.Closing)
 		return nil, ErrDisconnected
@@ -549,15 +558,8 @@ func (s *Stack) Dial(ctx context.Context, target *enr.Record) error {
 
 	var failures []error
 	for _, ep := range endpoints {
-		s.mu.Lock()
-		closed := s.state == stateClosed
-		aborted := hs.aborted
-		s.mu.Unlock()
-		if closed {
-			return ErrStackClosed
-		}
-		if aborted {
-			return ErrDisconnected
+		if err := s.handshakeAbortErr(hs); err != nil {
+			return err
 		}
 		if err := ctx.Err(); err != nil {
 			failures = append(failures, err)
@@ -566,15 +568,8 @@ func (s *Stack) Dial(ctx context.Context, target *enr.Record) error {
 
 		conn, err := s.transport.Dial(hctx, net.UDPAddrFromAddrPort(ep), id)
 		if err != nil {
-			s.mu.Lock()
-			closed = s.state == stateClosed
-			aborted = hs.aborted
-			s.mu.Unlock()
-			if closed {
-				return ErrStackClosed
-			}
-			if aborted {
-				return ErrDisconnected
+			if abortErr := s.handshakeAbortErr(hs); abortErr != nil {
+				return abortErr
 			}
 			failures = append(failures, err)
 			if errors.Is(err, transport.ErrDialLegacyPeer) || ctx.Err() != nil {
@@ -585,15 +580,8 @@ func (s *Stack) Dial(ctx context.Context, target *enr.Record) error {
 
 		ctl, hello, err := s.control.Handshake(hctx, conn)
 		if err != nil {
-			s.mu.Lock()
-			closed = s.state == stateClosed
-			aborted = hs.aborted
-			s.mu.Unlock()
-			if closed {
-				return ErrStackClosed
-			}
-			if aborted {
-				return ErrDisconnected
+			if abortErr := s.handshakeAbortErr(hs); abortErr != nil {
+				return abortErr
 			}
 			failures = append(failures, err)
 			if ctx.Err() != nil {
@@ -619,14 +607,8 @@ func (s *Stack) Dial(ctx context.Context, target *enr.Record) error {
 		failures = append(failures, err)
 	}
 
-	if s.ctx.Err() != nil {
-		return ErrStackClosed
-	}
-	s.mu.Lock()
-	aborted := hs.aborted
-	s.mu.Unlock()
-	if aborted {
-		return ErrDisconnected
+	if err := s.handshakeAbortErr(hs); err != nil {
+		return err
 	}
 	return errors.Join(failures...)
 }
@@ -640,14 +622,7 @@ func (s *Stack) Disconnect(id identity.PeerID) error {
 	s.mu.Lock()
 	var pendingCtls []*control.Session
 	if set := s.handshaking[id]; set != nil {
-		for hs := range set {
-			hs.aborted = true
-			hs.cancel()
-			if hs.ctl != nil {
-				pendingCtls = append(pendingCtls, hs.ctl)
-				hs.ctl = nil
-			}
-		}
+		pendingCtls = abortHandshakeSet(set, pendingCtls)
 	}
 	pc := s.peers[id]
 	if pc != nil && s.state != stateClosed {
@@ -655,21 +630,11 @@ func (s *Stack) Disconnect(id identity.PeerID) error {
 		s.closingConns[pc.conn] = struct{}{}
 		s.wg.Add(1)
 	}
-	if s.state != stateClosed && len(pendingCtls) > 0 {
-		s.wg.Add(len(pendingCtls))
-	}
 	closed := s.state == stateClosed
 	s.mu.Unlock()
 
 	for _, ctl := range pendingCtls {
-		if closed {
-			ctl.Close(wire.Closing, true)
-		} else {
-			go func() {
-				defer s.wg.Done()
-				ctl.Close(wire.Closing, true)
-			}()
-		}
+		s.reject(ctl, wire.Closing)
 	}
 
 	if pc == nil {
@@ -707,14 +672,7 @@ func (s *Stack) Close() error {
 
 	var pendingCtls []*control.Session
 	for _, set := range s.handshaking {
-		for hs := range set {
-			hs.aborted = true
-			hs.cancel()
-			if hs.ctl != nil {
-				pendingCtls = append(pendingCtls, hs.ctl)
-				hs.ctl = nil
-			}
-		}
+		pendingCtls = abortHandshakeSet(set, pendingCtls)
 	}
 
 	closingPeers := make([]*peerConn, 0, len(s.peers))
@@ -724,26 +682,21 @@ func (s *Stack) Close() error {
 		closingPeers = append(closingPeers, pc)
 	}
 	regs := slices.Clone(s.registrations)
-	s.wg.Add(len(closingPeers) + len(pendingCtls))
 	s.mu.Unlock()
 
 	for _, reg := range regs {
 		reg.peers.Close()
 	}
 	for _, ctl := range pendingCtls {
-		go func() {
-			defer s.wg.Done()
-			ctl.Close(wire.Closing, true)
-		}()
+		s.wg.Go(func() { ctl.Close(wire.Closing, true) })
 	}
 	for _, pc := range closingPeers {
-		go func() {
-			defer s.wg.Done()
+		s.wg.Go(func() {
 			unlock := s.lockPeer(pc.peerID)
 			pc.teardownHandles(wire.Closing, false, wire.Closing)
 			unlock()
 			s.finishCloseConn(pc, wire.Closing, true, nil)
-		}()
+		})
 	}
 
 	s.wg.Wait()

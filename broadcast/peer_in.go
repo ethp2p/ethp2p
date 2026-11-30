@@ -1,7 +1,6 @@
 package broadcast
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -49,11 +48,10 @@ func (p *PeerConn) open(s ethp2p.ReceiveStream) {
 }
 
 func (p *PeerConn) openWithRelease(s ethp2p.ReceiveStream, release func()) {
-	released := false
 	releaseOnce := func() {
-		if !released && release != nil {
-			released = true
+		if release != nil {
 			release()
+			release = nil
 		}
 	}
 	defer releaseOnce()
@@ -222,7 +220,7 @@ func (p *PeerConn) runInboundSession(s ethp2p.ReceiveStream, so *bcastpb.Sess_Op
 		}
 	}()
 
-	uCtx, uCleanup := joinPeerAndChannel(p.ctx, ch.ctx)
+	uCtx, uCleanup := joinContext(p.ctx, ch.ctx, errChannelClosed)
 	defer uCleanup()
 	cancelCode := func(cause error) wire.Code {
 		if errors.Is(cause, errChannelClosed) {
@@ -300,13 +298,4 @@ func (p *PeerConn) routeChunk(ch *channelHandle, s ethp2p.ReceiveStream, header 
 	case <-p.ctx.Done():
 		s.CancelRead(streamFailureCode(p.ctx.Err()))
 	}
-}
-
-func joinPeerAndChannel(peerCtx, chCtx context.Context) (context.Context, func()) {
-	ctx, cancel := context.WithCancelCause(peerCtx)
-	stop := context.AfterFunc(chCtx, func() { cancel(errChannelClosed) })
-	if chCtx.Err() != nil {
-		cancel(errChannelClosed)
-	}
-	return ctx, func() { stop(); cancel(nil) }
 }

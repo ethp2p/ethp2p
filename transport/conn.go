@@ -114,24 +114,21 @@ func (c *Conn) AcceptStream(ctx context.Context) (*quic.Stream, error) {
 	bound, cleanup := joinContext(ctx, c.ethp2pCtx)
 	defer cleanup()
 
+	var (
+		s   *quic.Stream
+		err error
+	)
 	if !c.libEnabled {
-		s, err := c.conn.AcceptStream(bound)
-		if err != nil {
-			return nil, c.errOrView(err)
-		}
-		if c.ethp2pCtx.Err() != nil {
-			resetBi(s, wire.Closing)
+		s, err = c.conn.AcceptStream(bound)
+	} else {
+		var ok bool
+		s, ok, err = c.ethp2pBidi.Pop(bound)
+		if err == nil && !ok {
 			return nil, context.Cause(c.ethp2pCtx)
 		}
-		return s, nil
 	}
-
-	s, ok, err := c.ethp2pBidi.Pop(bound)
 	if err != nil {
 		return nil, c.errOrView(err)
-	}
-	if !ok {
-		return nil, context.Cause(c.ethp2pCtx)
 	}
 	if c.ethp2pCtx.Err() != nil {
 		resetBi(s, wire.Closing)
@@ -216,9 +213,6 @@ func newConn(raw *quic.Conn, ep *Endpoint, remote identity.PeerID, libEnabled bo
 	if libEnabled {
 		sc.libp2pCtx, sc.cancelLibp2p = context.WithCancelCause(raw.Context())
 		sc.biSem = make(chan struct{}, maxStreamsPendingClassify)
-		for range maxStreamsPendingClassify {
-			sc.biSem <- struct{}{}
-		}
 		sc.libp2pStreams = queue.New[*quic.Stream]()
 		sc.ethp2pBidi = queue.New[*quic.Stream]()
 	} else {
@@ -324,20 +318,20 @@ func (c *Conn) drainBidi() {
 	ctx := c.conn.Context()
 	for {
 		select {
-		case <-c.biSem:
+		case c.biSem <- struct{}{}:
 		case <-ctx.Done():
 			return
 		}
 		accepted, err := c.conn.AcceptStream(ctx)
 		if err != nil {
-			c.biSem <- struct{}{}
+			<-c.biSem
 			if ctx.Err() == nil {
 				slog.Warn("failed to accept stream", "err", err)
 			}
 			return
 		}
 		c.ep.wg.Go(func() {
-			defer func() { c.biSem <- struct{}{} }()
+			defer func() { <-c.biSem }()
 			libp2p, err := classifyBi(accepted, c.ep.classifyTimeout)
 			if err != nil {
 				if ctx.Err() == nil {

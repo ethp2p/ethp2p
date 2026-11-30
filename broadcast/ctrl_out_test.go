@@ -95,7 +95,7 @@ func TestLifecycleElisionAndCloseStreamRetention(t *testing.T) {
 func TestLifecycleRetirementOrderAndBound(t *testing.T) {
 	p := testPeer("peer")
 	defer p.Close()
-	st := newPeerLoopState(p.ctx)
+	st := newPeerLoopState()
 	tr := newTestChannel(make(chan channelEvent, 8))
 	sessions := make([]*session[*testChunk, *testRouting], 100)
 	for i := range sessions {

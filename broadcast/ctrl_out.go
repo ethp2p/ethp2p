@@ -86,8 +86,7 @@ func (s *ctrlOutState) openSession(event peerOpenSession) {
 		out.routing = nil
 		out.close = false
 	}
-	pending := event
-	out.pendingOpen = &pending
+	out.pendingOpen = new(event)
 }
 
 func (s *ctrlOutState) closeSession(key sessionKey) {

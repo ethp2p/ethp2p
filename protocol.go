@@ -115,56 +115,54 @@ func (p *Peer) Record() *enr.Record { return p.pc.record.Load() }
 // (or local close code) as its cause.
 func (p *Peer) Context() context.Context { return p.ctx }
 
+func acceptPeerStream[Raw, Out any](
+	ctx context.Context,
+	p *Peer,
+	q *queue.Queue[Raw],
+	cancel func(Raw),
+	wrap func(Raw) Out,
+) (Out, error) {
+	var zero Out
+	if p.ctx.Err() != nil {
+		return zero, context.Cause(p.ctx)
+	}
+	bound, cleanup := joinContext(ctx, p.ctx)
+	defer cleanup()
+	s, ok, err := q.Pop(bound)
+	if err != nil {
+		if p.ctx.Err() != nil {
+			return zero, context.Cause(p.ctx)
+		}
+		return zero, err
+	}
+	if !ok {
+		return zero, context.Cause(p.ctx)
+	}
+	if p.ctx.Err() != nil {
+		cancel(s)
+		return zero, context.Cause(p.ctx)
+	}
+	return wrap(s), nil
+}
+
 // AcceptUniStream blocks until the next inbound unidirectional stream routed to
 // this protocol is available, the handle closes (returning its close cause,
 // e.g. [*transport.ConnClosedError]), or ctx ends.
 func (p *Peer) AcceptUniStream(ctx context.Context) (ReceiveStream, error) {
-	if p.ctx.Err() != nil {
-		return nil, context.Cause(p.ctx)
-	}
-	bound, cleanup := joinContext(ctx, p.ctx)
-	defer cleanup()
-	s, ok, err := p.uniQ.Pop(bound)
-	if err != nil {
-		if p.ctx.Err() != nil {
-			return nil, context.Cause(p.ctx)
-		}
-		return nil, err
-	}
-	if !ok {
-		return nil, context.Cause(p.ctx)
-	}
-	if p.ctx.Err() != nil {
+	return acceptPeerStream(ctx, p, p.uniQ, func(s *quic.ReceiveStream) {
 		s.CancelRead(streamCode(wire.Closing))
-		return nil, context.Cause(p.ctx)
-	}
-	return wrapRecvStream(s), nil
+	}, func(s *quic.ReceiveStream) ReceiveStream {
+		return wrapRecvStream(s)
+	})
 }
 
 // AcceptStream blocks until the next inbound bidirectional stream routed to
 // this protocol is available, the handle closes (returning its close cause,
 // e.g. [*transport.ConnClosedError]), or ctx ends.
 func (p *Peer) AcceptStream(ctx context.Context) (Stream, error) {
-	if p.ctx.Err() != nil {
-		return nil, context.Cause(p.ctx)
-	}
-	bound, cleanup := joinContext(ctx, p.ctx)
-	defer cleanup()
-	s, ok, err := p.bidiQ.Pop(bound)
-	if err != nil {
-		if p.ctx.Err() != nil {
-			return nil, context.Cause(p.ctx)
-		}
-		return nil, err
-	}
-	if !ok {
-		return nil, context.Cause(p.ctx)
-	}
-	if p.ctx.Err() != nil {
+	return acceptPeerStream(ctx, p, p.bidiQ, func(s *quic.Stream) {
 		cancelReceived(s, wire.Closing)
-		return nil, context.Cause(p.ctx)
-	}
-	return wrapBidiStream(s), nil
+	}, wrapBidiStream)
 }
 
 // OpenUniStream opens a unidirectional stream for the handle's protocol and
@@ -222,7 +220,9 @@ func (p *Peer) writeStreamHeader(bound context.Context, wc streamio.WriteCancell
 		return wire.WriteHeader(w, p.protocol.id)
 	})
 	if err != nil {
-		wc.CancelWrite(wire.TimeoutOr(err, wire.Unspecified))
+		if bound.Err() == nil {
+			wc.CancelWrite(wire.TimeoutOr(err, wire.Unspecified))
+		}
 		if p.ctx.Err() != nil {
 			return context.Cause(p.ctx)
 		}
@@ -267,7 +267,7 @@ func (p *Peer) teardown(code wire.Code, remote bool, resetCode wire.Code) bool {
 func (p *Peer) Close(code wire.Code) {
 	if p.teardown(code, false, wire.UnsupportedProtocol) {
 		if p.pc.active.Add(-1) == 0 {
-			p.pc.stack.evictAndTeardown(p.pc, wire.NoSharedProtocols, true, nil)
+			p.pc.stack.evictAndTeardown(p.pc, wire.NoSharedProtocols, true)
 		}
 	}
 }

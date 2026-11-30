@@ -80,7 +80,7 @@ func TestSession_DispatchTriggers(t *testing.T) {
 			if cmd := <-p.cmds; cmd == nil {
 				t.Fatal("missing open command")
 			}
-			chunk := (<-p.cmds).(cmdSendChunk).chunk
+			chunk := (<-p.cmds).(peerSendChunk)
 			strat.pollResults = append(strat.pollResults, ChunkDispatch[*testChunk]{Peer: "p1", ChunkID: &testChunk{Data: []byte("chunk-1")}, Data: []byte("chunk-1")})
 			s.handleSendComplete(chunk.peerID, chunk.handle, nil, len(chunk.payload))
 			if strat.pollIdx != 2 {
@@ -102,8 +102,8 @@ func TestSession_DispatchTriggers(t *testing.T) {
 			p := testPeer("p1")
 			s.handlePeerAttached(p)
 			synctest.Wait()
-			<-p.cmds // cmdOpenSession
-			<-p.cmds // cmdSendChunk
+			<-p.cmds // peerOpenSession
+			<-p.cmds // peerSendChunk
 			pollBefore := strat.pollCalled
 			s.handleRoutingUpdate("p1", []byte{0xff})
 			if len(strat.routingCalls) != 1 || strat.routingCalls[0].peer != "p1" {

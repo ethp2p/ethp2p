@@ -24,7 +24,6 @@ type parkedGroup struct {
 
 // channelChunkStream represents an inbound chunk stream. The frame carries
 // the wire metadata; the stream holds the unread payload.
-
 type channelChunkStream struct {
 	peerID identity.PeerID
 	frame  *bcastpb.Chunk_Header
@@ -41,12 +40,8 @@ type channelChunkReadDone[CI ChunkIdent] struct {
 	ok        bool
 }
 
-func (channelChunkReadDone[CI]) channelEvent() {}
-
 // channelExpiry is posted by a session's or parked group's deadline timer.
 type channelExpiry struct{}
-
-func (channelExpiry) channelEvent() {}
 
 type channelSessionOpen struct {
 	peerID   identity.PeerID
@@ -61,8 +56,8 @@ type channelPeerChange struct {
 	peerRef *PeerConn // non-nil = joined, nil = left
 }
 
-// channelPeerReconstructed is sent by PeerConn when a remote peer signals
-// session close (nil bitmap routing update).
+// channelPeerReconstructed is sent by PeerConn when a remote peer resets its
+// session stream with Reconstructed.
 type channelPeerReconstructed struct {
 	messageID MessageID
 	peerID    identity.PeerID
@@ -91,8 +86,6 @@ type channelSubscribe struct {
 	ch    chan FullMessage
 	errCh chan error
 }
-
-func (channelSubscribe) channelEvent() {}
 
 type channelChunkSent struct {
 	messageID MessageID
@@ -123,15 +116,18 @@ type channelDecoded struct {
 }
 
 func (channelChunkStream) channelEvent()       {}
+func (channelChunkReadDone[CI]) channelEvent() {}
+func (channelExpiry) channelEvent()            {}
 func (channelSessionOpen) channelEvent()       {}
 func (channelPeerChange) channelEvent()        {}
-func (channelChunkSent) channelEvent()         {}
-func (channelRoutingUpdate) channelEvent()     {}
 func (channelPeerReconstructed) channelEvent() {}
 func (channelPeerSessionEnded) channelEvent()  {}
+func (channelPublish[CI, R]) channelEvent()    {}
+func (channelSubscribe) channelEvent()         {}
+func (channelChunkSent) channelEvent()         {}
+func (channelRoutingUpdate) channelEvent()     {}
 func (channelVerifyResult[CI]) channelEvent()  {}
 func (channelDecoded) channelEvent()           {}
-func (channelPublish[CI, R]) channelEvent()    {}
 
 // peerCtrlEvent is a control event from Session to PeerConn's outbound loop.
 type peerCtrlEvent interface {
@@ -179,6 +175,12 @@ func (peerSubscribe) peerCtrlEvent()    {}
 func (peerUnsubscribe) peerCtrlEvent()  {}
 func (peerCloseSession) peerCtrlEvent() {}
 func (peerCloseStream) peerCtrlEvent()  {}
+
+func (peerOpenSession) peerCmd()  {}
+func (peerSendRouting) peerCmd()  {}
+func (peerCloseSession) peerCmd() {}
+func (peerCloseStream) peerCmd()  {}
+func (peerSendChunk) peerCmd()    {}
 
 // peerSendChunk is a chunk send request from Session to PeerConn.
 // Each event carries its return address (resultCh) so PeerConn does not

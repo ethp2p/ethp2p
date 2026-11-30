@@ -50,9 +50,8 @@ func BenchmarkOutboundLoopChunkThroughput(b *testing.B) {
 		}
 	}()
 
-	st := newPeerLoopState(ctx)
+	st := newPeerLoopState()
 	st.handshook = true
-	st.loopsStarted = true
 	st.ctrlOut = bcastOut
 	p.wg.Go(func() { p.runCtrlWriter(bcastOut, st.ctrlTx) })
 	p.wg.Go(func() { p.runChunkWriter(st.chunkTx) })
@@ -75,7 +74,7 @@ func BenchmarkOutboundLoopChunkThroughput(b *testing.B) {
 		}
 	}()
 
-	p.openSession(ctx.Done(), peerOpenSession{
+	p.sendCmd(ctx.Done(), peerOpenSession{
 		channelID: "bench-channel",
 		messageID: "bench-msg",
 	})
@@ -85,7 +84,7 @@ func BenchmarkOutboundLoopChunkThroughput(b *testing.B) {
 
 	sessionDone := make(chan struct{})
 	for i := range b.N {
-		p.sendChunk(ctx.Done(), peerSendChunk{
+		p.sendCmd(ctx.Done(), peerSendChunk{
 			ctx:         ctx,
 			peerID:      "bench-peer",
 			channelID:   "bench-channel",
@@ -211,16 +210,16 @@ func benchmarkSessionDispatchFanout(b *testing.B, numPeers int) {
 			for {
 				select {
 				case cmd := <-p.cmds:
-					sc, ok := cmd.(cmdSendChunk)
+					sc, ok := cmd.(peerSendChunk)
 					if !ok {
 						continue
 					}
 					select {
-					case sc.chunk.resultCh <- channelChunkSent{
-						messageID: sc.chunk.messageID,
-						peerID:    sc.chunk.peerID,
-						handle:    sc.chunk.handle,
-						size:      len(sc.chunk.payload),
+					case sc.resultCh <- channelChunkSent{
+						messageID: sc.messageID,
+						peerID:    sc.peerID,
+						handle:    sc.handle,
+						size:      len(sc.payload),
 					}:
 					case <-ctx.Done():
 						return

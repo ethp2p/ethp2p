@@ -136,7 +136,7 @@ func (s *session[CI, R]) closeWithCode(code wire.Code) {
 // completeness (before decode), since decode failure is non-recoverable.
 func (s *session[CI, R]) notifyPeersComplete() {
 	for _, sp := range s.peers {
-		sp.conn.closeSessionStream(s.sessCtx.Done(), sessionKey{channelID: s.channelID, messageID: s.messageID})
+		sp.conn.sendCmd(s.sessCtx.Done(), peerCloseStream{channelID: s.channelID, messageID: s.messageID})
 	}
 }
 
@@ -146,7 +146,7 @@ func (s *session[CI, R]) notifyPeersComplete() {
 // stays registered until this close.
 func (s *session[CI, R]) notifyPeersSessionDone() {
 	for _, sp := range s.peers {
-		sp.conn.closeSession(s.sessCtx.Done(), sessionKey{channelID: s.channelID, messageID: s.messageID})
+		sp.conn.sendCmd(s.sessCtx.Done(), peerCloseSession{channelID: s.channelID, messageID: s.messageID})
 	}
 }
 
@@ -177,18 +177,22 @@ func (s *session[CI, R]) handleChunkStream(peer identity.PeerID, chunkID []byte,
 	s.enqueueOrStartRead(peer, chunk, dataLen, stream)
 }
 
+func (s *session[CI, R]) redundantVerdict() Verdict {
+	if s.stage >= stageReconstructed {
+		return VerdictSurplus
+	}
+	if s.stage == stageDecoding {
+		return VerdictDecoding
+	}
+	return VerdictRedundant
+}
+
 func (s *session[CI, R]) enqueueOrStartRead(peer identity.PeerID, chunk CI, dataLen uint32, stream ethp2p.ReceiveStream) {
 	// The strategy is frozen for Decode once the session leaves stageConsuming,
 	// so HaveChunk is consulted only before that.
 	haveChunk := s.stage < stageDecoding && s.strategy.HaveChunk(chunk)
 	if s.stage >= stageDecoding || haveChunk {
-		v := VerdictRedundant
-		if s.stage >= stageReconstructed {
-			v = VerdictSurplus
-		} else if s.stage == stageDecoding {
-			v = VerdictDecoding
-		}
-		s.observer.OnChunkRcvd(peer, s.channelID, s.messageID, v)
+		s.observer.OnChunkRcvd(peer, s.channelID, s.messageID, s.redundantVerdict())
 		stream.CancelRead(Redundant)
 		return
 	}
@@ -268,19 +272,16 @@ func (s *session[CI, R]) drainReads() {
 		s.readQueue = s.readQueue[1:]
 		s.enqueueOrStartRead(pending.peer, pending.chunk, pending.dataLen, pending.stream)
 	}
+	if len(s.readQueue) == 0 {
+		s.readQueue = nil
+	}
 }
 
 // handleChunkData processes fully-read chunk data using the already-decoded
 // chunk identifier. Called on the channel goroutine via channelChunkReadDone.
 func (s *session[CI, R]) handleChunkData(peer identity.PeerID, chunk CI, payload []byte) {
 	if s.strategy.HaveChunk(chunk) {
-		v := VerdictRedundant
-		if s.stage >= stageReconstructed {
-			v = VerdictSurplus
-		} else if s.stage == stageDecoding {
-			v = VerdictDecoding
-		}
-		s.observer.OnChunkRcvd(peer, s.channelID, s.messageID, v)
+		s.observer.OnChunkRcvd(peer, s.channelID, s.messageID, s.redundantVerdict())
 		return
 	}
 
@@ -420,7 +421,7 @@ func (s *session[CI, R]) handlePeerAttached(p *PeerConn) {
 		initialRouting, _ = routing.Marshal()
 		s.observer.OnRoutingUpdate(p.id, s.channelID, s.messageID)
 	}
-	p.openSession(s.sessCtx.Done(), peerOpenSession{
+	p.sendCmd(s.sessCtx.Done(), peerOpenSession{
 		channelID:      s.channelID,
 		messageID:      s.messageID,
 		preamble:       s.preamble,
@@ -431,7 +432,7 @@ func (s *session[CI, R]) handlePeerAttached(p *PeerConn) {
 
 func (s *session[CI, R]) handlePeerDropped(peer identity.PeerID) {
 	if sp := s.peers[peer]; sp != nil {
-		sp.conn.closeSession(s.sessCtx.Done(), sessionKey{channelID: s.channelID, messageID: s.messageID})
+		sp.conn.sendCmd(s.sessCtx.Done(), peerCloseSession{channelID: s.channelID, messageID: s.messageID})
 	}
 	kept := s.readQueue[:0]
 	for _, pending := range s.readQueue {
@@ -442,7 +443,11 @@ func (s *session[CI, R]) handlePeerDropped(peer identity.PeerID) {
 		}
 	}
 	clear(s.readQueue[len(kept):])
-	s.readQueue = kept
+	if len(kept) == 0 {
+		s.readQueue = nil
+	} else {
+		s.readQueue = kept
+	}
 	delete(s.peers, peer)
 	s.cancelOutbound(peer)
 	s.strategy.DetachPeer(peer, false)
@@ -544,7 +549,7 @@ func (s *session[CI, R]) sendChunk(peer identity.PeerID, chunkID CI, data []byte
 		resultCh:    s.channelInbox,
 		sessionDone: s.sessCtx.Done(),
 	}
-	if !sp.conn.sendChunk(s.sessCtx.Done(), chunk) {
+	if !sp.conn.sendCmd(s.sessCtx.Done(), chunk) {
 		cancel()
 		s.strategy.ChunkSent(peer, handle, ErrChunkPeerGone)
 		return
@@ -562,7 +567,7 @@ func (s *session[CI, R]) broadcastRouting(update R) {
 		if sp.completed {
 			continue
 		}
-		if sp.conn.sendRouting(s.sessCtx.Done(), peerSendRouting{
+		if sp.conn.sendCmd(s.sessCtx.Done(), peerSendRouting{
 			channelID: s.channelID,
 			messageID: s.messageID,
 			update:    data,

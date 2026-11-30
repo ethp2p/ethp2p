@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"maps"
 	"net"
 	"sync"
 	"testing"
@@ -283,17 +284,8 @@ func (n *Net) AwaitPeers(t *testing.T, node *Node, channel broadcast.ChannelID, 
 				delete(current, ev.Peer)
 			}
 		}
-		if len(current) == len(want) {
-			matched := true
-			for id := range want {
-				if !current[id] {
-					matched = false
-					break
-				}
-			}
-			if matched {
-				return
-			}
+		if maps.Equal(current, want) {
+			return
 		}
 		select {
 		case <-changed:

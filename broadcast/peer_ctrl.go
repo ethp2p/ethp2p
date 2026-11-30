@@ -131,8 +131,7 @@ func (p *PeerConn) handleCtrl(
 	switch e := evt.(type) {
 	case peerOpenSession:
 		if p.handleSessionOpen(e, sessions) {
-			key := sessionKey{channelID: e.channelID, messageID: e.messageID}
-			return true, &key, e.openGen
+			return true, new(sessionKey{channelID: e.channelID, messageID: e.messageID}), e.openGen
 		}
 		return false, nil, 0
 	case peerSendRouting:
@@ -259,7 +258,7 @@ func (p *PeerConn) doSendChunk(e peerSendChunk) (int, error) {
 		return 0, ErrChunkCancelled
 	}
 
-	ctx, cancel := context.WithDeadline(p.ctx, time.Now().Add(chunkWriteTimeout))
+	ctx, cancel := context.WithTimeout(p.ctx, chunkWriteTimeout)
 	defer cancel()
 	s, err := p.handle.OpenUniStream(ctx)
 	if err != nil {
@@ -281,7 +280,7 @@ func (p *PeerConn) doSendChunk(e peerSendChunk) (int, error) {
 	head := frame.Append(nil, headerFrame, header)
 	head = frame.AppendHead(head, dataFrame, len(e.payload))
 
-	err = streamio.WithWrite(ctx, s, chunkWriteTimeout, func(cause error) wire.Code {
+	err = streamio.WithWrite(ctx, s, 0, func(cause error) wire.Code {
 		return streamFailureCode(errors.Join(cause, p.ctx.Err()))
 	}, func() error {
 		if _, err := s.Write(head); err != nil {

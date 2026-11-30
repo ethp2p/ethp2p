@@ -800,9 +800,8 @@ func testPeer(peerID identity.PeerID) *PeerConn {
 // writers already handshook (skipping network handshake) for unit tests.
 func startActorWriters(t *testing.T, p *PeerConn, ctrlOut ethp2p.SendStream) <-chan struct{} {
 	t.Helper()
-	st := newPeerLoopState(p.ctx)
+	st := newPeerLoopState()
 	st.handshook = true
-	st.loopsStarted = true
 	st.ctrlOut = ctrlOut
 	done := make(chan struct{})
 	p.done = done
@@ -837,7 +836,7 @@ func newTestChannel(inbox chan channelEvent) *Channel[*testChunk, *testRouting] 
 		id:     "test-channel",
 		scheme: Scheme[*testChunk, *testRouting]{
 			NewCI: func() *testChunk { return &testChunk{} },
-			NewR:  func() *testRouting { r := testRouting{}; return &r },
+			NewR:  func() *testRouting { return new(testRouting) },
 		},
 		inbox: inbox,
 		ctx:   context.Background(),

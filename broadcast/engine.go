@@ -57,7 +57,7 @@ func NewEngine(config EngineConfig) *Engine {
 // Serve accepts peers from reg and runs broadcast bindings for them until ctx
 // is cancelled, reg is closed, or the engine closes.
 func (e *Engine) Serve(ctx context.Context, reg *ethp2p.Registration) error {
-	bound, cleanup := joinEngineContext(ctx, e.ctx)
+	bound, cleanup := joinContext(ctx, e.ctx, nil)
 	defer cleanup()
 
 	for {
@@ -198,11 +198,7 @@ func (e *Engine) handleCmd(cmd engineCmd) {
 	case cmdPeerGone:
 		e.handlePeerGone(c.peer, c.cause)
 	case cmdInspectPeers:
-		peers := make([]*PeerConn, 0, len(e.livePeers))
-		for p := range e.livePeers {
-			peers = append(peers, p)
-		}
-		c.reply <- peers
+		c.reply <- slices.Collect(maps.Keys(e.livePeers))
 	}
 }
 
@@ -223,7 +219,7 @@ func (e *Engine) addChannel(id ChannelID, h *channelHandle, start func()) error 
 		if _, ok := p.subs[id]; ok {
 			e.enrolPeerToChannel(p, id)
 		}
-		p.announceChannel(id, true)
+		p.sendCmd(e.ctx.Done(), cmdAnnounceChannel{id: id, present: true})
 	}
 	return nil
 }
@@ -233,8 +229,8 @@ func (e *Engine) removeChannel(id ChannelID) {
 		return
 	}
 	for _, p := range e.peers {
-		p.unbindChannel(id)
-		p.announceChannel(id, false)
+		p.sendCmd(e.ctx.Done(), cmdUnbindChannel{id: id})
+		p.sendCmd(e.ctx.Done(), cmdAnnounceChannel{id: id, present: false})
 	}
 	delete(e.channels, id)
 	e.config.Observer.OnChannelDropped(id)
@@ -320,11 +316,7 @@ func (e *Engine) handlePeerHandshake(p *PeerConn, channels []ChannelID) {
 func (e *Engine) handlePeerGone(p *PeerConn, cause error) {
 	delete(e.livePeers, p)
 	e.removePeer(p)
-	p.cancel(nil)
 	e.config.Observer.OnPeerGone(p.id, cause)
-	if p.handle != nil {
-		p.handle.Close(wire.Unspecified)
-	}
 }
 
 // removePeer unenrols p from its channels if it is the current binding for
@@ -345,7 +337,7 @@ func (e *Engine) enrolPeerToChannel(p *PeerConn, channelID ChannelID) {
 	if !ok {
 		return
 	}
-	p.bindChannel(channelID, h)
+	p.sendCmd(e.ctx.Done(), cmdBindChannel{id: channelID, handle: h})
 	select {
 	case h.inbox <- channelPeerChange{peerID: p.id, peerRef: p}:
 	case <-h.done:
@@ -354,7 +346,7 @@ func (e *Engine) enrolPeerToChannel(p *PeerConn, channelID ChannelID) {
 }
 
 func (e *Engine) unenrolPeerFromChannel(p *PeerConn, channelID ChannelID) {
-	p.unbindChannel(channelID)
+	p.sendCmd(e.ctx.Done(), cmdUnbindChannel{id: channelID})
 	if h := e.channels[channelID]; h != nil {
 		select {
 		case h.inbox <- channelPeerChange{peerID: p.id}:
@@ -378,21 +370,28 @@ func (e *Engine) shutdown() {
 	}
 closedCmds:
 	for p := range e.livePeers {
-		p.cancel(nil)
 		if p.handle != nil {
 			p.handle.Close(wire.Closing)
 		}
+		p.cancel(nil)
 	}
 	for _, h := range e.channels {
 		<-h.done
 	}
 }
 
-func joinEngineContext(ctx, bound context.Context) (context.Context, func()) {
-	joined, cancel := context.WithCancelCause(ctx)
-	stop := context.AfterFunc(bound, func() { cancel(context.Cause(bound)) })
+func joinContext(parent, bound context.Context, boundCause error) (context.Context, func()) {
+	joined, cancel := context.WithCancelCause(parent)
+	cancelBound := func() {
+		if boundCause != nil {
+			cancel(boundCause)
+		} else {
+			cancel(context.Cause(bound))
+		}
+	}
+	stop := context.AfterFunc(bound, cancelBound)
 	if bound.Err() != nil {
-		cancel(context.Cause(bound))
+		cancelBound()
 	}
 	return joined, func() { stop(); cancel(nil) }
 }

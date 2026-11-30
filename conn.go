@@ -79,12 +79,7 @@ func (s *Stack) admit(
 	defer unlock()
 
 	s.mu.Lock()
-	if set := s.handshaking[id]; set != nil {
-		delete(set, hs)
-		if len(set) == 0 {
-			delete(s.handshaking, id)
-		}
-	}
+	s.removeHandshakeLocked(hs)
 	aborted := hs.aborted
 	hs.ctl = nil
 	if s.state == stateClosed {
@@ -219,16 +214,13 @@ func (pc *peerConn) teardownHandles(code wire.Code, remote bool, resetCode wire.
 	}
 }
 
-func (s *Stack) evictAndTeardown(pc *peerConn, code wire.Code, goAway bool, done chan<- struct{}) {
+func (s *Stack) evictAndTeardown(pc *peerConn, code wire.Code, goAway bool) {
 	unlock := s.lockPeer(pc.peerID)
 
 	s.mu.Lock()
 	if s.state == stateClosed || s.peers[pc.peerID] != pc {
 		s.mu.Unlock()
 		unlock()
-		if done != nil {
-			close(done)
-		}
 		return
 	}
 	delete(s.peers, pc.peerID)
@@ -241,7 +233,7 @@ func (s *Stack) evictAndTeardown(pc *peerConn, code wire.Code, goAway bool, done
 
 	go func() {
 		defer s.wg.Done()
-		s.finishCloseConn(pc, code, goAway, done)
+		s.finishCloseConn(pc, code, goAway, nil)
 	}()
 }
 
@@ -263,7 +255,7 @@ func (s *Stack) finishCloseConn(pc *peerConn, code wire.Code, goAway bool, done 
 func (pc *peerConn) watchGoAway() {
 	code, goAway, ok := pc.ctl.AwaitGoAway()
 	if ok {
-		pc.stack.evictAndTeardown(pc, code, goAway, nil)
+		pc.stack.evictAndTeardown(pc, code, goAway)
 	}
 }
 
@@ -279,7 +271,7 @@ func (pc *peerConn) watchConnClose() {
 		} else if pc.stack.ctx.Err() != nil {
 			code = wire.Closing
 		}
-		pc.stack.evictAndTeardown(pc, code, false, nil)
+		pc.stack.evictAndTeardown(pc, code, false)
 	}
 }
 
@@ -319,7 +311,7 @@ func (pc *peerConn) handleStreamHeader(s receivedStream, deliver func(*Peer) boo
 	}
 	if sel == control.ControlProtocol {
 		cancelReceived(s, wire.ControlViolation)
-		pc.stack.evictAndTeardown(pc, wire.ControlViolation, true, nil)
+		pc.stack.evictAndTeardown(pc, wire.ControlViolation, true)
 		return
 	}
 	peer := pc.routes[sel]

@@ -38,7 +38,7 @@ func New(protocols []wire.Protocol, record []byte, helloTimeout time.Duration) (
 // both within HELLO_TIMEOUT of now. On failure the connection is released and
 // the cause returned.
 func (c *Control) Handshake(ctx context.Context, conn *transport.Conn) (*Session, PeerHello, error) {
-	ctx, cancel := context.WithDeadline(ctx, time.Now().Add(c.helloTimeout))
+	ctx, cancel := context.WithTimeout(ctx, c.helloTimeout)
 	defer cancel()
 	s, err := openSession(ctx, conn, c.hello)
 	if err != nil {
@@ -201,7 +201,7 @@ func (s *Session) classifyReadError(err error, first bool) (code wire.Code, goAw
 
 // readFailure closes the connection for a failed HELLO read and returns the cause.
 // An end of the underlying QUIC connection is left to the connection, which
-// reports it through CloseCode.
+// reports it through Context.
 func (s *Session) readFailure(err error) error {
 	code, goAway, ok := s.classifyReadError(err, true)
 	if !ok {

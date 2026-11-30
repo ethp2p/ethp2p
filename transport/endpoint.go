@@ -58,15 +58,12 @@ type Endpoint struct {
 	libListener *libp2pListener
 	libDone     chan struct{}
 
-	// startMu guards wired, started, ethEnabled, and libEnabled.
+	// startMu guards wired and started.
 	// Libp2p() is strictly opt-in before Start(); Ethp2p() may be wired alone
 	// for pure-ethp2p operation.
-	startMu    sync.Mutex
-	wired      side
-	started    bool
-	ethEnabled bool
-	libEnabled bool
-	ln         *quic.Listener
+	startMu sync.Mutex
+	wired   side
+	started bool
 
 	// stopped is set by shutdown before ctx is cancelled. wgMu serializes
 	// background wg.Go spawns (such as rejectUniAfterClose) with shutdown's
@@ -131,7 +128,7 @@ func NewEndpoint(key *identity.PrivKey, packetConn net.PacketConn, config Config
 func (t *Endpoint) Libp2p() quicreuse.QUICTransport {
 	t.startMu.Lock()
 	defer t.startMu.Unlock()
-	if t.started && !t.libEnabled {
+	if t.started && t.wired&sideLibp2p == 0 {
 		panic("transport: Libp2p called after Start")
 	}
 	if !t.started {
@@ -145,7 +142,7 @@ func (t *Endpoint) Libp2p() quicreuse.QUICTransport {
 func (t *Endpoint) Ethp2p() *Ethp2pTransport {
 	t.startMu.Lock()
 	defer t.startMu.Unlock()
-	if t.started && !t.ethEnabled {
+	if t.started && t.wired&sideEthp2p == 0 {
 		panic("transport: Ethp2p called after Start")
 	}
 	if !t.started {
@@ -190,16 +187,13 @@ func (t *Endpoint) Start() error {
 		return ErrClosed
 	}
 	t.started = true
-	t.ethEnabled = t.wired&sideEthp2p != 0
-	t.libEnabled = t.wired&sideLibp2p != 0
-	ethEnabled, libEnabled := t.ethEnabled, t.libEnabled
+	ethEnabled, libEnabled := t.wired&sideEthp2p != 0, t.wired&sideLibp2p != 0
 	t.startMu.Unlock()
 
 	ln, err := t.raw.Listen(t.handshaker.serverConfig(ethEnabled, libEnabled), t.config.quicConfig())
 	if err != nil {
 		return err
 	}
-	t.ln = ln
 	t.wg.Go(func() { t.acceptLoop(ln, ethEnabled, libEnabled) })
 	return nil
 }

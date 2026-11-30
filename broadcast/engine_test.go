@@ -61,7 +61,7 @@ func TestPeerHandshakeAnnouncesChannelChangesSinceHello(t *testing.T) {
 	_ = e.addChannel("late", &channelHandle{}, nil)
 	e.handlePeerHandshake(p, nil)
 
-	st := newPeerLoopState(p.ctx)
+	st := newPeerLoopState()
 	for {
 		select {
 		case cmd := <-p.cmds:
@@ -98,7 +98,7 @@ check:
 func TestLifecycleDuplicateHandshakeAndBound(t *testing.T) {
 	p := testPeer("peer")
 	defer p.Close()
-	st := newPeerLoopState(p.ctx)
+	st := newPeerLoopState()
 	inbox := make(chan channelEvent, 4)
 	tr := newTestChannel(inbox)
 	tr.members = make(map[identity.PeerID]*PeerConn)
@@ -135,7 +135,7 @@ func TestLifecycleDuplicateHandshakeAndBound(t *testing.T) {
 func TestLifecycleAnnouncementBound(t *testing.T) {
 	p := testPeer("peer")
 	defer p.Close()
-	st := newPeerLoopState(p.ctx)
+	st := newPeerLoopState()
 	ids := []ChannelID{"a", "b", "c"}
 	e := &Engine{ctx: context.Background(), config: EngineConfig{Observer: NoOpObserver{}}, peers: make(map[identity.PeerID]*PeerConn), channels: make(map[ChannelID]*channelHandle)}
 	create := func(id ChannelID) {
@@ -229,7 +229,7 @@ func TestLifecycleTopologyBound(t *testing.T) {
 		t.Run(map[bool]string{false: "duplicate_subscribe", true: "unsubscribe_resubscribe"}[churn], func(t *testing.T) {
 			p := testPeer("peer")
 			defer p.Close()
-			st := newPeerLoopState(p.ctx)
+			st := newPeerLoopState()
 			inbox := make(chan channelEvent, 4)
 			tr := newTestChannel(inbox)
 			tr.members = make(map[identity.PeerID]*PeerConn)

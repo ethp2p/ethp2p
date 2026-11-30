@@ -24,13 +24,7 @@ func Serve(ctx context.Context, s *Stack, admit func(*PendingConn) wire.Code) er
 		conn, err := s.transport.Accept(bound)
 		if err != nil {
 			wg.Wait()
-			if s.ctx.Err() != nil {
-				return ErrStackClosed
-			}
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			return err
+			return s.acceptErr(ctx, err)
 		}
 		wg.Go(func() {
 			pending, err := s.handshakeInbound(bound, conn)

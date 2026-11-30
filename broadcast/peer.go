@@ -82,12 +82,10 @@ type sessionChunkQueue struct {
 
 // peerLoopState is owned exclusively by PeerConn.run(): zero locks, zero atomics.
 type peerLoopState struct {
-	ctx                   context.Context
 	handshook             bool
 	inboundHSDone         bool
 	outboundHSDone        bool
 	handshakeSentToEngine bool
-	loopsStarted          bool
 
 	ctrlIn         ethp2p.ReceiveStream
 	ctrlOut        ethp2p.SendStream
@@ -109,9 +107,8 @@ type peerLoopState struct {
 	nextGen       uint64
 }
 
-func newPeerLoopState(ctx context.Context) *peerLoopState {
+func newPeerLoopState() *peerLoopState {
 	return &peerLoopState{
-		ctx:           ctx,
 		ctrl:          newCtrlOutState(),
 		ctrlTx:        make(chan peerCtrlEvent, 1),
 		chunkTx:       make(chan peerSendChunk, 1),
@@ -143,41 +140,16 @@ type cmdAnnounceChannel struct {
 	present bool
 }
 
-type cmdOpenSession struct {
-	open peerOpenSession
-}
-
-type cmdCloseSession struct {
-	key sessionKey
-}
-
-type cmdCloseSessionStream struct {
-	key sessionKey
-}
-
-type cmdSendRouting struct {
-	routing peerSendRouting
-}
-
-type cmdSendChunk struct {
-	chunk peerSendChunk
-}
-
 // cmdInspectHeldCount queries how many pre-handshake openings are parked.
 type cmdInspectHeldCount struct {
 	reply chan int
 }
 
-func (cmdHandshakeAck) peerCmd()       {}
-func (cmdBindChannel) peerCmd()        {}
-func (cmdUnbindChannel) peerCmd()      {}
-func (cmdAnnounceChannel) peerCmd()    {}
-func (cmdOpenSession) peerCmd()        {}
-func (cmdCloseSession) peerCmd()       {}
-func (cmdCloseSessionStream) peerCmd() {}
-func (cmdSendRouting) peerCmd()        {}
-func (cmdSendChunk) peerCmd()          {}
-func (cmdInspectHeldCount) peerCmd()   {}
+func (cmdHandshakeAck) peerCmd()     {}
+func (cmdBindChannel) peerCmd()      {}
+func (cmdUnbindChannel) peerCmd()    {}
+func (cmdAnnounceChannel) peerCmd()  {}
+func (cmdInspectHeldCount) peerCmd() {}
 
 type peerEvent interface {
 	peerEvent()
@@ -284,48 +256,9 @@ func (p *PeerConn) sendEvent(evt peerEvent) bool {
 	}
 }
 
-func (p *PeerConn) engineStop() <-chan struct{} {
-	if p.engine != nil && p.engine.ctx != nil {
-		return p.engine.ctx.Done()
-	}
-	return nil
-}
-
-func (p *PeerConn) bindChannel(id ChannelID, handle *channelHandle) {
-	p.sendCmd(p.engineStop(), cmdBindChannel{id: id, handle: handle})
-}
-
-func (p *PeerConn) unbindChannel(id ChannelID) {
-	p.sendCmd(p.engineStop(), cmdUnbindChannel{id: id})
-}
-
-func (p *PeerConn) announceChannel(id ChannelID, present bool) {
-	p.sendCmd(p.engineStop(), cmdAnnounceChannel{id: id, present: present})
-}
-
-func (p *PeerConn) openSession(stop <-chan struct{}, open peerOpenSession) {
-	p.sendCmd(stop, cmdOpenSession{open: open})
-}
-
-func (p *PeerConn) closeSession(stop <-chan struct{}, key sessionKey) {
-	p.sendCmd(stop, cmdCloseSession{key: key})
-}
-
-func (p *PeerConn) closeSessionStream(stop <-chan struct{}, key sessionKey) {
-	p.sendCmd(stop, cmdCloseSessionStream{key: key})
-}
-
-func (p *PeerConn) sendRouting(stop <-chan struct{}, routing peerSendRouting) bool {
-	return p.sendCmd(stop, cmdSendRouting{routing: routing})
-}
-
-func (p *PeerConn) sendChunk(stop <-chan struct{}, chunk peerSendChunk) bool {
-	return p.sendCmd(stop, cmdSendChunk{chunk: chunk})
-}
-
 // run drives the peer's lockless actor loop: handshake, active routing, and cleanup.
 func (p *PeerConn) run() {
-	st := newPeerLoopState(p.ctx)
+	st := newPeerLoopState()
 	hsCtx, hsCancel := context.WithCancel(p.ctx)
 	handshakeTimer := time.NewTimer(handshakeTimeout)
 
@@ -339,7 +272,7 @@ func (p *PeerConn) run() {
 		for _, o := range st.early {
 			o.stream.CancelRead(closeCode)
 		}
-		if !st.loopsStarted {
+		if !st.handshook {
 			if st.ctrlIn != nil {
 				st.ctrlIn.CancelRead(closeCode)
 			}
@@ -391,7 +324,7 @@ func (p *PeerConn) run() {
 func (p *PeerConn) handleCmd(st *peerLoopState, cmd peerCmd) {
 	switch c := cmd.(type) {
 	case cmdHandshakeAck:
-		if p.ctx.Err() != nil || st.loopsStarted {
+		if p.ctx.Err() != nil || st.handshook {
 			return
 		}
 		st.handshook = true
@@ -401,7 +334,6 @@ func (p *PeerConn) handleCmd(st *peerLoopState, cmd peerCmd) {
 		st.ctrl.syncLocal(p.announced, c.localChannels)
 
 		ctrlIn, ctrlOut := st.ctrlIn, st.ctrlOut
-		st.loopsStarted = true
 		p.wg.Go(func() { p.runCtrlReader(ctrlIn) })
 		p.wg.Go(func() { p.runCtrlWriter(ctrlOut, st.ctrlTx) })
 		p.wg.Go(func() { p.runChunkWriter(st.chunkTx) })
@@ -411,11 +343,7 @@ func (p *PeerConn) handleCmd(st *peerLoopState, cmd peerCmd) {
 		var earlyChunks []earlyChunkRoute
 		for _, o := range early {
 			if o.open != nil {
-				if st.activeSessions < streamQueueCap {
-					st.activeSessions++
-					stream, openMsg := o.stream, o.open
-					p.wg.Go(func() { p.runInboundSession(stream, openMsg) })
-				} else {
+				if !p.startInboundSession(st, o.stream, o.open) {
 					o.stream.CancelRead(wire.Unspecified)
 				}
 				continue
@@ -444,8 +372,8 @@ func (p *PeerConn) handleCmd(st *peerLoopState, cmd peerCmd) {
 		st.ctrl.announce(c.id, c.present)
 		p.maybeDispatchCtrl(st)
 
-	case cmdOpenSession:
-		key := sessionKey{channelID: c.open.channelID, messageID: c.open.messageID}
+	case peerOpenSession:
+		key := sessionKey{c.channelID, c.messageID}
 		st.nextGen++
 		gen := st.nextGen
 		q, exists := st.chunkSessions[key]
@@ -459,16 +387,17 @@ func (p *PeerConn) handleCmd(st *peerLoopState, cmd peerCmd) {
 			q.streamReady = false
 			q.gen = gen
 		}
-		c.open.openGen = gen
-		st.ctrl.openSession(c.open)
+		c.openGen = gen
+		st.ctrl.openSession(c)
 		p.maybeDispatchCtrl(st)
 
-	case cmdCloseSession:
-		st.ctrl.closeSession(c.key)
-		if q, ok := st.chunkSessions[c.key]; ok {
+	case peerCloseSession:
+		key := sessionKey(c)
+		st.ctrl.closeSession(key)
+		if q, ok := st.chunkSessions[key]; ok {
 			clear(q.pending)
-			delete(st.chunkSessions, c.key)
-			if idx := slices.Index(st.chunkOrder, c.key); idx >= 0 {
+			delete(st.chunkSessions, key)
+			if idx := slices.Index(st.chunkOrder, key); idx >= 0 {
 				st.chunkOrder = slices.Delete(st.chunkOrder, idx, idx+1)
 				if len(st.chunkOrder) == 0 {
 					st.rrCursor = 0
@@ -481,24 +410,33 @@ func (p *PeerConn) handleCmd(st *peerLoopState, cmd peerCmd) {
 		}
 		p.maybeDispatchCtrl(st)
 
-	case cmdCloseSessionStream:
-		st.ctrl.closeSessionStream(c.key)
+	case peerCloseStream:
+		st.ctrl.closeSessionStream(sessionKey(c))
 		p.maybeDispatchCtrl(st)
 
-	case cmdSendRouting:
-		st.ctrl.setRouting(c.routing)
+	case peerSendRouting:
+		st.ctrl.setRouting(c)
 		p.maybeDispatchCtrl(st)
 
-	case cmdSendChunk:
-		key := sessionKey{channelID: c.chunk.channelID, messageID: c.chunk.messageID}
+	case peerSendChunk:
+		key := sessionKey{c.channelID, c.messageID}
 		if q := st.chunkSessions[key]; q != nil {
-			q.pending = append(q.pending, c.chunk)
+			q.pending = append(q.pending, c)
 			p.maybeDispatchChunk(st)
 		}
 
 	case cmdInspectHeldCount:
 		c.reply <- len(st.early)
 	}
+}
+
+func (p *PeerConn) startInboundSession(st *peerLoopState, stream ethp2p.ReceiveStream, openMsg *bcastpb.Sess_Open) bool {
+	if st.activeSessions >= streamQueueCap {
+		return false
+	}
+	st.activeSessions++
+	p.wg.Go(func() { p.runInboundSession(stream, openMsg) })
+	return true
 }
 
 func (p *PeerConn) handleEvent(st *peerLoopState, evt peerEvent, hsCancel context.CancelFunc, handshakeTimer *time.Timer) {
@@ -536,14 +474,7 @@ func (p *PeerConn) handleEvent(st *peerLoopState, evt peerEvent, hsCancel contex
 			return
 		}
 		if e.op.open != nil {
-			if st.activeSessions >= streamQueueCap {
-				e.reply <- openDecision{sessionOK: false}
-				return
-			}
-			st.activeSessions++
-			stream, openMsg := e.op.stream, e.op.open
-			p.wg.Go(func() { p.runInboundSession(stream, openMsg) })
-			e.reply <- openDecision{sessionOK: true}
+			e.reply <- openDecision{sessionOK: p.startInboundSession(st, e.op.stream, e.op.open)}
 			return
 		}
 		ch := st.channels[ChannelID(e.op.header.Channel)]
@@ -615,6 +546,9 @@ func (p *PeerConn) maybeDispatchChunk(st *peerLoopState) {
 		chunk := q.pending[0]
 		q.pending[0] = peerSendChunk{}
 		q.pending = q.pending[1:]
+		if len(q.pending) == 0 {
+			q.pending = nil
+		}
 		st.rrCursor = (idx + 1) % n
 		st.chunkBusy = true
 		// st.chunkTx has capacity 1 and is only written when !st.chunkBusy.

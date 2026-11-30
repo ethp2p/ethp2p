@@ -33,7 +33,7 @@ func TestStreamEndPolicyUsesWireCodes(t *testing.T) {
 			run: func(t *testing.T) []uint64 {
 				stream := &recordingReceiveStream{}
 				peer := newPeerConn(&Engine{ctx: t.Context()}, t.Context(), "peer", nil)
-				st := newPeerLoopState(peer.ctx)
+				st := newPeerLoopState()
 				timer := time.NewTimer(time.Hour)
 				defer timer.Stop()
 				timer.Stop()
