@@ -7,7 +7,7 @@ import (
 	"github.com/ethp2p/ethp2p/identity"
 )
 
-// Ethp2pTransport provides ethp2p connections on a shared endpoint.
+// Ethp2pTransport provides ethp2p connections on an [Endpoint].
 // The application closes the owning [Endpoint] to shut down the endpoint.
 type Ethp2pTransport struct{ endpoint *Endpoint }
 
@@ -28,15 +28,19 @@ func (t *Ethp2pTransport) Accept(ctx context.Context) (*Conn, error) {
 // PeerID returns the local identity, the same one [Endpoint.PeerID] reports.
 func (t *Ethp2pTransport) PeerID() identity.PeerID { return t.endpoint.PeerID() }
 
+// Addr returns the local packet connection address, the same one [Endpoint.Addr] reports.
+func (t *Ethp2pTransport) Addr() net.Addr { return t.endpoint.Addr() }
+
 // Dial connects to addr and returns once TLS has authenticated the peer. A
 // nonempty expect requires that peer identity. It returns [ErrDialLegacyPeer]
-// if the peer selects libp2p, and ErrClosed after Endpoint.Close.
+// if the peer selects libp2p (when Libp2p coexistence is enabled), and
+// ErrClosed after Endpoint.Close.
 func (t *Ethp2pTransport) Dial(ctx context.Context, addr net.Addr, expect identity.PeerID) (*Conn, error) {
 	// Reserve in wg before checking stopped, so a dial that passes the
 	// check is counted before shutdown can wait on wg, and a dial that
 	// arrives after shutdown refuses itself. The reservation is released
-	// only on return - after startDispatchers has registered the new
-	// connection's goroutines in wg, or after the dial failed - so Close
+	// only on return - after startDispatchers has registered any
+	// connection goroutines in wg, or after the dial failed - so Close
 	// cannot return while this dial is in flight. The joined context ends
 	// the handshake when shutdown cancels the endpoint.
 	t.endpoint.wg.Add(1)
@@ -46,8 +50,9 @@ func (t *Ethp2pTransport) Dial(ctx context.Context, addr net.Addr, expect identi
 	}
 	bound, cleanup := joinContext(ctx, t.endpoint.ctx)
 	defer cleanup()
+	libEnabled := t.endpoint.isLibEnabled()
 	slot := &remoteIdentitySlot{}
-	tlsConfig := t.endpoint.handshaker.connConfig(slot, expect)
+	tlsConfig := t.endpoint.handshaker.connConfig(slot, expect, alpnProtos(true, libEnabled))
 	raw, err := t.endpoint.raw.Dial(bound, addr, tlsConfig, t.endpoint.config.quicConfig())
 	if err != nil {
 		if t.endpoint.ctx.Err() != nil {
@@ -58,13 +63,19 @@ func (t *Ethp2pTransport) Dial(ctx context.Context, addr net.Addr, expect identi
 
 	alpn := raw.ConnectionState().TLS.NegotiatedProtocol
 	if alpn == AlpnLibp2p {
-		t.endpoint.offerLibp2p(raw)
+		if libEnabled {
+			t.endpoint.offerLibp2p(raw)
+		} else {
+			_ = raw.CloseWithError(appNoError, "legacy peer")
+		}
 		return nil, ErrDialLegacyPeer
 	}
 
-	conn := newConn(raw, &t.endpoint.wg, slot.pubKey.PeerID(), t.endpoint.ctx, t.endpoint.classifyTimeout)
+	conn := newConn(raw, t.endpoint, slot.pubKey.PeerID(), libEnabled)
 	conn.outbound = true
-	t.endpoint.offerLibp2p(conn.libp2p())
-	conn.startDispatchers()
+	if libEnabled {
+		t.endpoint.offerLibp2p(conn.libp2p())
+		conn.startDispatchers()
+	}
 	return conn, nil
 }

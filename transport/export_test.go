@@ -30,10 +30,7 @@ func PendingEthp2p(t *Endpoint) int { return len(t.ethQ) }
 // QueuedLibp2pStreams reports the classified streams a shared connection's
 // libp2p view holds for AcceptStream.
 func QueuedLibp2pStreams(conn quicreuse.QUICConn) int {
-	q := (*Conn)(conn.(*libp2pConn)).libp2pStreams
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	return len(q.items)
+	return (*Conn)(conn.(*libp2pConn)).libp2pStreams.Len()
 }
 
 // AssertEthp2pViewClosed checks the released ethp2p sibling of a libp2p view.

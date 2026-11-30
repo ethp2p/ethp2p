@@ -115,30 +115,22 @@ func helloWriteCode(ctx context.Context, err error) wire.Code {
 // awaitHello waits until ctx ends for the peer's first unidirectional
 // stream, its control stream, and reads its header and HELLO. The caller
 // gives ctx the same HELLO deadline as openSession. Bidirectional streams
-// stay in transport's queue until the connection is admitted.
+// stay queued in transport/QUIC until the connection is admitted.
 // On failure it releases the connection and returns the cause; transport resets
 // streams still queued with Closing.
 func (s *Session) awaitHello(ctx context.Context) (PeerHello, error) {
 	deadline, _ := ctx.Deadline()
-	var in *quic.ReceiveStream
-	for in == nil {
-		stream, ok := s.conn.NextUniStream()
-		if !ok {
-			select {
-			case <-s.conn.UniStreams():
-				continue
-			case <-s.conn.Done():
-				return PeerHello{}, &transport.ConnClosedError{Code: s.conn.CloseCode()}
-			case <-ctx.Done():
-				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-					s.Close(wire.ControlViolation, true)
-					return PeerHello{}, &transport.ConnClosedError{Code: wire.ControlViolation}
-				}
-				s.Close(wire.Closing, true)
-				return PeerHello{}, ctx.Err()
-			}
+	in, err := s.conn.AcceptUniStream(ctx)
+	if err != nil {
+		if s.conn.Context().Err() != nil {
+			return PeerHello{}, err
 		}
-		in = stream
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			s.Close(wire.ControlViolation, true)
+			return PeerHello{}, &transport.ConnClosedError{Code: wire.ControlViolation}
+		}
+		s.Close(wire.Closing, true)
+		return PeerHello{}, ctx.Err()
 	}
 	s.mu.Lock()
 	if s.closing.Load() {

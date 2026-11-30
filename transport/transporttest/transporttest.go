@@ -104,41 +104,14 @@ func DialRaw(tb testing.TB, ctx context.Context, addr net.Addr, remote identity.
 	return raw.Dial(ctx, addr, tlsConfig, config)
 }
 
-// NextRawStream pulls the next incoming bidirectional ethp2p stream, unread,
-// waiting on the view's wake channel. A stream already queued is returned even
-// if ctx has ended. Otherwise it returns ctx.Err() or a
-// transport.ErrConnClosed-matching error; if ctx has ended and the view has
-// closed, which one is unspecified.
+// NextRawStream pulls the next incoming bidirectional ethp2p stream, unread.
 func NextRawStream(ctx context.Context, c *transport.Conn) (*quic.Stream, error) {
-	for {
-		if s, ok := c.NextStream(); ok {
-			return s, nil
-		}
-		select {
-		case <-c.Streams():
-		case <-c.Done():
-			return nil, &transport.ConnClosedError{Code: c.CloseCode()}
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
+	return c.AcceptStream(ctx)
 }
 
-// NextRawUniStream pulls the next incoming unidirectional ethp2p stream like
-// NextRawStream.
+// NextRawUniStream pulls the next incoming unidirectional ethp2p stream, unread.
 func NextRawUniStream(ctx context.Context, c *transport.Conn) (*quic.ReceiveStream, error) {
-	for {
-		if s, ok := c.NextUniStream(); ok {
-			return s, nil
-		}
-		select {
-		case <-c.UniStreams():
-		case <-c.Done():
-			return nil, &transport.ConnClosedError{Code: c.CloseCode()}
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
+	return c.AcceptUniStream(ctx)
 }
 
 // NextStream pulls the next incoming bidirectional ethp2p stream like

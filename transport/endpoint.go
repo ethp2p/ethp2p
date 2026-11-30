@@ -36,7 +36,7 @@ const (
 	sideEthp2p
 )
 
-// Endpoint is a QUIC endpoint shared by libp2p and ethp2p.
+// Endpoint is a QUIC endpoint serving ethp2p and optionally libp2p.
 // The application owns endpoint shutdown; ethp2p.Stack owns only its views.
 // A closed transport cannot be restarted.
 type Endpoint struct {
@@ -58,19 +58,21 @@ type Endpoint struct {
 	libListener *libp2pListener
 	libDone     chan struct{}
 
-	// wired records, as side bits, that Libp2p and Ethp2p have each been
-	// handed out. Start requires both. started records that Start ran.
-	wired   atomic.Uint32
-	started bool
-	ln      *quic.Listener
+	// startMu guards wired, started, ethEnabled, and libEnabled.
+	// Libp2p() is strictly opt-in before Start(); Ethp2p() may be wired alone
+	// for pure-ethp2p operation.
+	startMu    sync.Mutex
+	wired      side
+	started    bool
+	ethEnabled bool
+	libEnabled bool
+	ln         *quic.Listener
 
-	// stopped is set by shutdown before ctx is cancelled. Under the shutdown
-	// choreography no new Dial or Listen begins once shutdown does - the
-	// stack and the libp2p host are already stopped - so entry points check
-	// stopped; Ethp2pTransport.Dial additionally reserves in wg before
-	// checking stopped, because it starts goroutines on the connection it
-	// creates.
+	// stopped is set by shutdown before ctx is cancelled. wgMu serializes
+	// background wg.Go spawns (such as rejectUniAfterClose) with shutdown's
+	// wg.Wait() so no goroutine can be added after Wait begins.
 	stopped atomic.Bool
+	wgMu    sync.RWMutex
 
 	classifyTimeout time.Duration
 	// wg tracks the accept loop and all dispatcher and classifier
@@ -78,10 +80,9 @@ type Endpoint struct {
 	wg sync.WaitGroup
 }
 
-// NewEndpoint creates a shared QUIC endpoint using key for authentication and
-// config for connection policy. The endpoint serves both the libp2p and
-// ethp2p views of every ethp2p_0 connection; a legacy libp2p connection
-// is libp2p-only.
+// NewEndpoint creates a QUIC endpoint using key for authentication and config
+// for connection policy. Call [Endpoint.Ethp2p] (and optionally [Endpoint.Libp2p]
+// for dual-protocol coexistence) before [Endpoint.Start].
 // The caller remains responsible for closing packetConn.
 func NewEndpoint(key *identity.PrivKey, packetConn net.PacketConn, config Config) (*Endpoint, error) {
 	if key == nil {
@@ -124,17 +125,39 @@ func NewEndpoint(key *identity.PrivKey, packetConn net.PacketConn, config Config
 	return t, nil
 }
 
-// Libp2p returns the transport to lend through
-// quicreuse.ConnManager.LendTransport.
+// Libp2p returns the opt-in transport to lend through
+// quicreuse.ConnManager.LendTransport. Must be called before [Endpoint.Start]
+// when libp2p coexistence is desired; calling it after a pure-ethp2p Start panics.
 func (t *Endpoint) Libp2p() quicreuse.QUICTransport {
-	t.wired.Or(uint32(sideLibp2p))
+	t.startMu.Lock()
+	defer t.startMu.Unlock()
+	if t.started && !t.libEnabled {
+		panic("transport: Libp2p called after Start")
+	}
+	if !t.started {
+		t.wired |= sideLibp2p
+	}
 	return &Libp2pTransport{t}
 }
 
-// Ethp2p returns the ethp2p transport.
+// Ethp2p returns the ethp2p transport. Must be called before [Endpoint.Start]
+// unless running libp2p-only; calling it after a libp2p-only Start panics.
 func (t *Endpoint) Ethp2p() *Ethp2pTransport {
-	t.wired.Or(uint32(sideEthp2p))
+	t.startMu.Lock()
+	defer t.startMu.Unlock()
+	if t.started && !t.ethEnabled {
+		panic("transport: Ethp2p called after Start")
+	}
+	if !t.started {
+		t.wired |= sideEthp2p
+	}
 	return &Ethp2pTransport{t}
+}
+
+func (t *Endpoint) isLibEnabled() bool {
+	t.startMu.Lock()
+	defer t.startMu.Unlock()
+	return t.wired&sideLibp2p != 0
 }
 
 // PeerID returns the local identity.
@@ -149,28 +172,45 @@ func (t *Endpoint) Addr() net.Addr { return t.raw.Conn.LocalAddr() }
 // [Libp2pTransport.Close] is a no-op.
 func (t *Endpoint) Close() error { return t.shutdown() }
 
-// Start begins listening, once both views have been wired by Libp2p and
-// Ethp2p. It is the only place the listener starts and the only place a
-// startup error is returned; per the client choreography the application
-// calls it once during startup and exits on error.
+// Start begins listening once at least one view has been wired via
+// [Endpoint.Ethp2p] or [Endpoint.Libp2p]. It may be called once; per the client
+// choreography the application calls it once during startup and exits on error.
 func (t *Endpoint) Start() error {
-	if side(t.wired.Load()) != sideLibp2p|sideEthp2p {
+	t.startMu.Lock()
+	if t.wired == 0 {
+		t.startMu.Unlock()
 		return errNotWired
 	}
 	if t.started {
+		t.startMu.Unlock()
 		return errAlreadyStarted
 	}
-	t.started = true
 	if t.stopped.Load() {
+		t.startMu.Unlock()
 		return ErrClosed
 	}
-	ln, err := t.raw.Listen(t.handshaker.serverConfig(), t.config.quicConfig())
+	t.started = true
+	t.ethEnabled = t.wired&sideEthp2p != 0
+	t.libEnabled = t.wired&sideLibp2p != 0
+	ethEnabled, libEnabled := t.ethEnabled, t.libEnabled
+	t.startMu.Unlock()
+
+	ln, err := t.raw.Listen(t.handshaker.serverConfig(ethEnabled, libEnabled), t.config.quicConfig())
 	if err != nil {
 		return err
 	}
 	t.ln = ln
-	t.wg.Go(func() { t.acceptLoop(ln) })
+	t.wg.Go(func() { t.acceptLoop(ln, ethEnabled, libEnabled) })
 	return nil
+}
+
+// spawnIfOpen adds a goroutine to wg unless shutdown has begun.
+func (t *Endpoint) spawnIfOpen(fn func()) {
+	t.wgMu.RLock()
+	defer t.wgMu.RUnlock()
+	if !t.stopped.Load() {
+		t.wg.Go(fn)
+	}
 }
 
 // offerEthp2p queues a new ethp2p view in ethQ. It releases the view
@@ -239,7 +279,7 @@ func (t *Endpoint) libDetached() bool {
 	}
 }
 
-func (t *Endpoint) acceptLoop(ln *quic.Listener) {
+func (t *Endpoint) acceptLoop(ln *quic.Listener, ethEnabled, libEnabled bool) {
 	for {
 		raw, err := ln.Accept(t.ctx)
 		if err != nil {
@@ -249,14 +289,24 @@ func (t *Endpoint) acceptLoop(ln *quic.Listener) {
 		state := raw.ConnectionState()
 		switch state.TLS.NegotiatedProtocol {
 		case AlpnLibp2p:
+			if !libEnabled {
+				_ = raw.CloseWithError(appFailure, "libp2p not enabled")
+				continue
+			}
 			// peer is legacy: the libp2p view is the whole connection
 			t.offerLibp2p(raw)
 		case AlpnEthp2p:
-			conn := newConn(raw, &t.wg, acceptedPeerID(raw), t.ctx, t.classifyTimeout)
-			// Offer libp2p first: when ethp2p delivery is detached, the
-			// ethp2p release below is the last one, so the raw close carries
-			// Closing and the dialer observes a ConnClosedError with that code.
-			t.offerLibp2p(conn.libp2p())
+			if !ethEnabled {
+				_ = raw.CloseWithError(appFailure, "ethp2p not enabled")
+				continue
+			}
+			conn := newConn(raw, t, acceptedPeerID(raw), libEnabled)
+			if libEnabled {
+				// Offer libp2p first: when ethp2p delivery is detached, the
+				// ethp2p release below is the last one, so the raw close carries
+				// Closing and the dialer observes a ConnClosedError with that code.
+				t.offerLibp2p(conn.libp2p())
+			}
 			t.offerEthp2p(conn)
 			conn.startDispatchers()
 		default:
@@ -279,6 +329,8 @@ func (t *Endpoint) shutdown() error {
 	t.stopped.Store(true)
 	t.cancel()
 	err := t.raw.Close()
+	t.wgMu.Lock()
+	t.wgMu.Unlock()
 	t.wg.Wait()
 	return err
 }

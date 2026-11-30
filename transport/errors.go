@@ -19,7 +19,7 @@ var (
 	// on a detached libp2p listener.
 	ErrClosed           = errors.New("endpoint closed")
 	errAlreadyListening = errors.New("already listening")
-	errNotWired         = errors.New("transport: Start before both views are wired")
+	errNotWired         = errors.New("transport: Start before any view is wired")
 	errAlreadyStarted   = errors.New("transport: Start called twice")
 	errNoKeyExtension   = errors.New("expected certificate to contain the key extension")
 	errCertChain        = errors.New("expected one certificate in the chain")
@@ -75,8 +75,8 @@ func ethp2pError(err error) error {
 // ConnectionClosed reports whether a stream operation failed because the whole
 // QUIC connection ended: an application or transport close, a stateless reset,
 // or an idle timeout. quic-go returns these from blocked stream calls before
-// [Conn.Done] is necessarily closed, so callers cannot use Done to tell a
-// connection end from a stream-level failure.
+// [Conn.Context] is necessarily cancelled, so callers cannot use Context alone
+// to tell a connection end from a stream-level failure.
 func ConnectionClosed(err error) bool {
 	_, app := errors.AsType[*quic.ApplicationError](err)
 	_, transport := errors.AsType[*quic.TransportError](err)

@@ -113,22 +113,26 @@ func (l *libp2pListener) Close() error {
 type libp2pConn Conn
 
 func (c *libp2pConn) AcceptStream(ctx context.Context) (*quic.Stream, error) {
-	for {
-		if stream, ok := c.libp2pStreams.tryPop(); ok {
-			if c.libp2pCtx.Err() != nil {
-				resetBi(stream, wire.Closing)
-				return nil, context.Cause(c.libp2pCtx)
-			}
-			return stream, nil
-		}
-		select {
-		case <-c.libp2pStreams.ready:
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-c.libp2pCtx.Done():
+	if err := c.libp2pCtx.Err(); err != nil {
+		return nil, context.Cause(c.libp2pCtx)
+	}
+	bound, cleanup := joinContext(ctx, c.libp2pCtx)
+	defer cleanup()
+	stream, ok, err := c.libp2pStreams.Pop(bound)
+	if err != nil {
+		if c.libp2pCtx.Err() != nil {
 			return nil, context.Cause(c.libp2pCtx)
 		}
+		return nil, err
 	}
+	if !ok {
+		return nil, context.Cause(c.libp2pCtx)
+	}
+	if c.libp2pCtx.Err() != nil {
+		resetBi(stream, wire.Closing)
+		return nil, context.Cause(c.libp2pCtx)
+	}
+	return stream, nil
 }
 
 func (c *libp2pConn) OpenStreamSync(ctx context.Context) (*quic.Stream, error) {

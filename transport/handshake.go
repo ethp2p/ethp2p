@@ -69,16 +69,27 @@ func newHandshaker(key *identity.PrivKey) (*handshaker, error) {
 	}, nil
 }
 
-// serverConfig returns the listener configuration whose top-level ALPN is
-// libp2p. GetConfigForClient replaces it with the full preference order, so the
-// listener accepts both ethp2p_0 and libp2p, and hands the per-connection
-// identity slot installed by ConnContext to the verify callback.
-func (h *handshaker) serverConfig() *tls.Config {
+func alpnProtos(eth, lib bool) []string {
+	switch {
+	case eth && lib:
+		return []string{AlpnEthp2p, AlpnLibp2p}
+	case eth:
+		return []string{AlpnEthp2p}
+	default:
+		return []string{AlpnLibp2p}
+	}
+}
+
+// serverConfig returns the listener configuration for the wired views.
+// GetConfigForClient binds the per-connection identity slot installed by
+// ConnContext to the verify callback.
+func (h *handshaker) serverConfig(eth, lib bool) *tls.Config {
+	protos := alpnProtos(eth, lib)
 	return &tls.Config{
-		NextProtos: []string{AlpnLibp2p},
+		NextProtos: protos,
 		GetConfigForClient: func(info *tls.ClientHelloInfo) (*tls.Config, error) {
 			slot := info.Context().Value(remoteIdentityContextKey{}).(*remoteIdentitySlot)
-			return h.connConfig(slot, ""), nil
+			return h.connConfig(slot, "", protos), nil
 		},
 	}
 }
@@ -92,8 +103,11 @@ func (h *handshaker) serverConfig() *tls.Config {
 // otherwise, and it is authenticated here exactly once per connection.
 // Build one per dial and per accept: the callback closes over slot and expect,
 // so a shared config would mix identities and pins.
-func (h *handshaker) connConfig(slot *remoteIdentitySlot, expect identity.PeerID) *tls.Config {
+func (h *handshaker) connConfig(slot *remoteIdentitySlot, expect identity.PeerID, protos []string) *tls.Config {
 	config := h.config.Clone()
+	if len(protos) > 0 {
+		config.NextProtos = protos
+	}
 	config.VerifyPeerCertificate = func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
 		chain, err := parseChain(rawCerts)
 		if err != nil {

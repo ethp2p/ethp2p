@@ -193,7 +193,6 @@ func TestClassifiedStreamsWaitWithoutOverload(t *testing.T) {
 		if err := uni.Close(); err != nil {
 			t.Fatal(err)
 		}
-		waitQueued(t, server.ethp2pUni, i+1)
 	}
 	checkLibp2pRoundTrip(t, ctx, pair.clientLib, pair.serverLib)
 	for i := range count {
@@ -227,7 +226,7 @@ func TestEthp2pViewCloseStopsPendingOperations(t *testing.T) {
 		t.Fatal(err)
 	}
 	queued := make(chan error, 1)
-	go func() { _, err := waitNextUniStream(ctx, pair.clientEth); queued <- err }()
+	go func() { _, err := pair.clientEth.AcceptUniStream(ctx); queued <- err }()
 	blocked := make(chan error, 1)
 	go func() { _, err := pair.clientEth.OpenUniStream(ctx); blocked <- err }()
 	select {
@@ -288,10 +287,9 @@ func TestClosedEthp2pViewResetsQueuedAndNewStreams(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitQueued(t, pair.serverEth.ethp2pBidi, 1)
-	waitQueued(t, pair.serverEth.ethp2pUni, 1)
 	pair.serverEth.Close()
 	select {
-	case <-pair.serverEth.Done():
+	case <-pair.serverEth.Context().Done():
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
@@ -340,7 +338,7 @@ func TestClosedEthp2pViewResetsQueuedAndNewStreams(t *testing.T) {
 
 // A view that ends because the peer closed the whole connection hands out no
 // more streams, though nothing released its queues.
-func TestNextStreamAfterPeerClosesConnection(t *testing.T) {
+func TestAcceptStreamAfterPeerClosesConnection(t *testing.T) {
 	ctx := testContext(t)
 	pair := newViewPair(t, 32)
 	_ = openStream(t, ctx, pair.clientEth, 1)
@@ -352,20 +350,19 @@ func TestNextStreamAfterPeerClosesConnection(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitQueued(t, pair.serverEth.ethp2pBidi, 1)
-	waitQueued(t, pair.serverEth.ethp2pUni, 1)
 	if err := pair.clientEth.conn.CloseWithError(99, "raw close"); err != nil {
 		t.Fatal(err)
 	}
 	select {
-	case <-pair.serverEth.Done():
+	case <-pair.serverEth.Context().Done():
 	case <-ctx.Done():
 		t.Fatal("peer's connection close did not end the view")
 	}
-	if s, ok := pair.serverEth.NextStream(); ok {
-		t.Fatalf("NextStream returned %T from a closed view", s)
+	if s, err := pair.serverEth.AcceptStream(ctx); err == nil {
+		t.Fatalf("AcceptStream returned %T from a closed view", s)
 	}
-	if s, ok := pair.serverEth.NextUniStream(); ok {
-		t.Fatalf("NextUniStream returned %T from a closed view", s)
+	if s, err := pair.serverEth.AcceptUniStream(ctx); err == nil {
+		t.Fatalf("AcceptUniStream returned %T from a closed view", s)
 	}
 }
 

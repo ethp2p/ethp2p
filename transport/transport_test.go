@@ -38,12 +38,13 @@ func TestCloseCodeFromConnectionClose(t *testing.T) {
 	}
 	dialed.CloseWithCode(wire.Duplicate)
 	select {
-	case <-accepted.Done():
+	case <-accepted.Context().Done():
 	case <-ctx.Done():
-		t.Fatalf("acceptor Done did not close: %v", ctx.Err())
+		t.Fatalf("acceptor Context did not close: %v", ctx.Err())
 	}
-	if got := accepted.CloseCode(); got != wire.Duplicate {
-		t.Fatalf("CloseCode = %s, want %s", got, wire.Duplicate)
+	closed, ok := errors.AsType[*transport.ConnClosedError](context.Cause(accepted.Context()))
+	if !ok || closed.Code != wire.Duplicate || !closed.Remote {
+		t.Fatalf("close cause = %v, want remote %s", context.Cause(accepted.Context()), wire.Duplicate)
 	}
 }
 
@@ -157,7 +158,7 @@ func TestRawConnectionClosureKeepsQuicCause(t *testing.T) {
 		t.Fatal(err)
 	}
 	select {
-	case <-server.Done():
+	case <-server.Context().Done():
 	case <-ctx.Done():
 		t.Fatal("raw connection closure did not stop view")
 	}
@@ -234,7 +235,7 @@ func TestStatelessResetAfterEndpointRestart(t *testing.T) {
 				_, _ = s.Write(bytes.Repeat([]byte{0x42}, 128))
 			}
 			select {
-			case <-conn.Done():
+			case <-conn.Context().Done():
 				closed = true
 			default:
 			}

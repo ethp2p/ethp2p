@@ -1,11 +1,14 @@
 package transport
 
 import (
+	"context"
 	"errors"
+	"io"
 	"testing"
 	"time"
 
 	"github.com/ethp2p/ethp2p/wire"
+	"github.com/quic-go/quic-go"
 )
 
 // TestEndpointStartErrors pins Start's three refusals: before both views
@@ -118,13 +121,102 @@ func TestEndpointShutdownClosesViewsWithClosing(t *testing.T) {
 		t.Fatal(err)
 	}
 	select {
-	case <-serverConn.Done():
+	case <-serverConn.Context().Done():
 	case <-ctx.Done():
 		t.Fatal("view still live after endpoint shutdown")
 	}
-	if got := serverConn.CloseCode(); got != wire.Closing {
-		t.Fatalf("CloseCode after shutdown = %s, want %s", got, wire.Closing)
+	assertEthViewCause(t, context.Cause(serverConn.Context()), wire.Closing, false)
+}
+
+func TestPureEthp2pEndpoint(t *testing.T) {
+	ctx := testContext(t)
+	clientEp, clientEth, _ := newPureEndpoint(t, Interop())
+	serverEp, serverEth, serverPC := newPureEndpoint(t, Interop())
+
+	// Calling Libp2p() after a pure-ethp2p Start must panic.
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("expected panic calling Libp2p after pure-ethp2p Start")
+			}
+		}()
+		_ = serverEp.Libp2p()
+	}()
+
+	// Legacy libp2p-only dialer is rejected cleanly by pure-ethp2p ALPN.
+	stockKey := testKey(t)
+	stockHS, err := newHandshaker(stockKey)
+	if err != nil {
+		t.Fatal(err)
 	}
+	stockTLS := stockHS.config.Clone()
+	stockTLS.NextProtos = []string{AlpnLibp2p}
+	stockRaw := &quic.Transport{Conn: testPacketConn(t)}
+	t.Cleanup(func() { _ = stockRaw.Close() })
+	if _, err := stockRaw.Dial(ctx, serverPC.LocalAddr(), stockTLS, Interop().quicConfig()); err == nil {
+		t.Fatal("legacy libp2p-only dial succeeded against pure-ethp2p endpoint")
+	}
+
+	// Pure-ethp2p dialer exchanges uni and bidi streams directly without dispatchers.
+	dialed, err := clientEth.Dial(ctx, serverPC.LocalAddr(), serverEp.PeerID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	accepted, err := serverEth.Accept(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertPeer(t, dialed, serverEp.PeerID())
+	assertPeer(t, accepted, clientEp.PeerID())
+
+	uniOut, err := dialed.OpenUniStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := uniOut.Write([]byte("uni-pure")); err != nil {
+		t.Fatal(err)
+	}
+	_ = uniOut.Close()
+	uniIn, err := accepted.AcceptUniStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var uniBuf [8]byte
+	if _, err := io.ReadFull(uniIn, uniBuf[:]); err != nil || string(uniBuf[:]) != "uni-pure" {
+		t.Fatalf("uni = %q, %v", uniBuf[:], err)
+	}
+
+	biOut, err := dialed.OpenStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := biOut.Write([]byte("ping")); err != nil {
+		t.Fatal(err)
+	}
+	biIn, err := accepted.AcceptStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var biBuf [4]byte
+	if _, err := io.ReadFull(biIn, biBuf[:]); err != nil || string(biBuf[:]) != "ping" {
+		t.Fatalf("bi = %q, %v", biBuf[:], err)
+	}
+	if _, err := biIn.Write([]byte("pong")); err != nil {
+		t.Fatal(err)
+	}
+	_ = biIn.Close()
+	if _, err := io.ReadFull(biOut, biBuf[:]); err != nil || string(biBuf[:]) != "pong" {
+		t.Fatalf("bi reply = %q, %v", biBuf[:], err)
+	}
+	_ = biOut.Close()
+
+	dialed.Close()
+	select {
+	case <-accepted.Context().Done():
+	case <-ctx.Done():
+		t.Fatal("closing pure-ethp2p view did not close physical connection")
+	}
+	assertEthViewCause(t, context.Cause(accepted.Context()), wire.Closing, true)
 }
 
 // With no libp2p listener draining libQ, the 17th connection finds it full and
@@ -156,8 +248,8 @@ func TestFullLibp2pQueueKeepsDialedEthp2pView(t *testing.T) {
 	// view may be closed by it.
 	for _, c := range []*Conn{conn, serverConn} {
 		select {
-		case <-c.Done():
-			t.Fatalf("ethp2p view closed by the libp2p queue overflow: %v", c.CloseCode())
+		case <-c.Context().Done():
+			t.Fatalf("ethp2p view closed by the libp2p queue overflow: %v", context.Cause(c.Context()))
 		default:
 		}
 	}

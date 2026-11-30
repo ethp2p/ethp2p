@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/ethp2p/ethp2p/identity"
+	"github.com/ethp2p/ethp2p/internal/queue"
 	"github.com/ethp2p/ethp2p/wire"
 	"github.com/libp2p/go-libp2p/p2p/transport/quicreuse"
 	"github.com/quic-go/quic-go"
@@ -56,66 +57,26 @@ func assertPeer(t *testing.T, conn *Conn, remote identity.PeerID) {
 	}
 }
 
-// waitNextStream pulls the next incoming bidirectional ethp2p stream, unread,
-// waiting on the view's wake channel. It returns the view closure cause or
-// ctx's error when no stream arrives first. Unlike nextStream it reports
-// errors, so goroutines other than the test goroutine can use it.
-func waitNextStream(ctx context.Context, c *Conn) (*quic.Stream, error) {
-	for {
-		if s, ok := c.NextStream(); ok {
-			return s, nil
-		}
-		select {
-		case <-c.Streams():
-		case <-c.Done():
-			return nil, ethp2pError(context.Cause(c.ethp2pCtx))
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
-}
-
-// nextStream pulls the next incoming bidirectional ethp2p stream, waiting on
-// the view's wake channel up to 10 seconds. It fails tb on timeout or when the
-// view closes.
+// nextStream pulls the next incoming bidirectional ethp2p stream, waiting up to
+// 10 seconds. It fails tb on timeout or when the view closes.
 func nextStream(tb testing.TB, c *Conn) *quic.Stream {
 	tb.Helper()
 	ctx, cancel := context.WithTimeout(tb.Context(), 10*time.Second)
 	defer cancel()
-	s, err := waitNextStream(ctx, c)
+	s, err := c.AcceptStream(ctx)
 	if err != nil {
 		tb.Fatal(err)
 	}
 	return s
 }
 
-// waitNextUniStream pulls the next incoming unidirectional ethp2p stream,
-// unread, waiting on the view's wake channel. It returns the view closure
-// cause or ctx's error when no stream arrives first. Unlike nextUniStream it
-// reports errors, so goroutines other than the test goroutine can use it.
-func waitNextUniStream(ctx context.Context, c *Conn) (*quic.ReceiveStream, error) {
-	for {
-		if s, ok := c.NextUniStream(); ok {
-			return s, nil
-		}
-		select {
-		case <-c.UniStreams():
-		case <-c.Done():
-			return nil, ethp2pError(context.Cause(c.ethp2pCtx))
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
-}
-
-// nextUniStream pulls the next incoming unidirectional ethp2p stream, waiting
-// on the view's wake channel up to 10 seconds. It fails tb on timeout or when
-// the view closes.
+// nextUniStream pulls the next incoming unidirectional ethp2p stream, waiting up
+// to 10 seconds. It fails tb on timeout or when the view closes.
 func nextUniStream(tb testing.TB, c *Conn) *quic.ReceiveStream {
 	tb.Helper()
 	ctx, cancel := context.WithTimeout(tb.Context(), 10*time.Second)
 	defer cancel()
-	s, err := waitNextUniStream(ctx, c)
+	s, err := c.AcceptUniStream(ctx)
 	if err != nil {
 		tb.Fatal(err)
 	}
@@ -153,7 +114,7 @@ func newEndpoint(t *testing.T) (*Endpoint, quicreuse.QUICTransport, *Ethp2pTrans
 	return newEndpointWith(t, Interop())
 }
 
-// newEndpointWith builds an endpoint with an explicit connection config.
+// newEndpointWith builds a dual-view endpoint with an explicit connection config.
 func newEndpointWith(t *testing.T, config Config) (*Endpoint, quicreuse.QUICTransport, *Ethp2pTransport, *net.UDPConn) {
 	t.Helper()
 	packetConn := testPacketConn(t)
@@ -169,9 +130,25 @@ func newEndpointWith(t *testing.T, config Config) (*Endpoint, quicreuse.QUICTran
 	return endpoint, libp2p, ethp2p, packetConn
 }
 
+// newPureEndpoint builds an ethp2p-only endpoint without wiring Libp2p.
+func newPureEndpoint(t *testing.T, config Config) (*Endpoint, *Ethp2pTransport, *net.UDPConn) {
+	t.Helper()
+	packetConn := testPacketConn(t)
+	endpoint, err := NewEndpoint(testKey(t), packetConn, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ethp2p := endpoint.Ethp2p()
+	if err := endpoint.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = endpoint.Close() })
+	return endpoint, ethp2p, packetConn
+}
+
 func listen(t *testing.T, libp2p quicreuse.QUICTransport, ethp2p *Ethp2pTransport) quicreuse.QUICListener {
 	t.Helper()
-	listener, err := libp2p.Listen(ethp2p.endpoint.handshaker.serverConfig(), &quic.Config{})
+	listener, err := libp2p.Listen(ethp2p.endpoint.handshaker.serverConfig(true, true), &quic.Config{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -205,13 +182,11 @@ func testContext(t *testing.T) context.Context {
 	return ctx
 }
 
-func waitQueued[T any](t *testing.T, q *streamQueue[T], n int) {
+func waitQueued[T any](t *testing.T, q *queue.Queue[T], n int) {
 	t.Helper()
 	deadline := time.After(time.Second)
 	for {
-		q.mu.Lock()
-		count := len(q.items)
-		q.mu.Unlock()
+		count := q.Len()
 		if count == n {
 			return
 		}
