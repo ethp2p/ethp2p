@@ -184,24 +184,26 @@ func (c *Conn) ConnectionStats() (uint64, uint64) {
 
 func newConn(raw *quic.Conn, ep *Endpoint, remote identity.PeerID, libEnabled bool) *Conn {
 	ethp2pCtx, cancelEthp2pRaw := context.WithCancelCause(context.Background())
-	stopEp := context.AfterFunc(ep.ctx, func() {
-		cancelEthp2pRaw(&ConnClosedError{Code: wire.Closing})
-	})
-	stopRaw := context.AfterFunc(raw.Context(), func() {
-		if ep.ctx.Err() != nil {
-			cancelEthp2pRaw(&ConnClosedError{Code: wire.Closing})
-			return
-		}
-		cancelEthp2pRaw(ethp2pError(context.Cause(raw.Context())))
-	})
+	stopCh := make(chan struct{})
 	var stopOnce sync.Once
+	var stopEp, stopRaw func() bool
 	cancelEthp2p := func(cause error) {
 		stopOnce.Do(func() {
+			cancelEthp2pRaw(cause)
+			<-stopCh
 			stopEp()
 			stopRaw()
-			cancelEthp2pRaw(cause)
 		})
 	}
+	stopEp = context.AfterFunc(ep.ctx, func() { cancelEthp2p(&ConnClosedError{Code: wire.Closing}) })
+	stopRaw = context.AfterFunc(raw.Context(), func() {
+		if ep.ctx.Err() != nil {
+			cancelEthp2p(&ConnClosedError{Code: wire.Closing})
+			return
+		}
+		cancelEthp2p(ethp2pError(context.Cause(raw.Context())))
+	})
+	close(stopCh)
 
 	sc := &Conn{
 		conn:         raw,

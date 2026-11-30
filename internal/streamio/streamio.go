@@ -60,9 +60,11 @@ func withCancel(
 	if timeout > 0 {
 		_ = setDeadline(time.Now().Add(timeout))
 	}
+	var cancelled bool
 	done := make(chan struct{})
 	stopAfter := context.AfterFunc(ctx, func() {
 		defer close(done)
+		cancelled = true
 		cancelStream(codeFn(context.Cause(ctx)))
 	})
 	stop := sync.OnceFunc(func() {
@@ -81,6 +83,9 @@ func withCancel(
 	stop()
 	if ctx.Err() != nil {
 		cause := context.Cause(ctx)
+		if !cancelled {
+			cancelStream(codeFn(cause))
+		}
 		if err == nil {
 			return cause
 		}
