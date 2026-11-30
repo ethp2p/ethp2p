@@ -154,5 +154,5 @@ func TestPeerCloseLastProtocolClosesConnection(t *testing.T) {
 	awaitPeerDown(t, leftPeer, wire.Refused)
 	// With no protocol holding the connection, it closes; the peer learns the reason.
 	awaitPeerDown(t, rightPeer, wire.NoSharedProtocols)
-	waitFor(t, func() bool { return len(left.Connections()) == 0 })
+	waitFor(t, func() bool { return len(left.Stats().Connections) == 0 })
 }

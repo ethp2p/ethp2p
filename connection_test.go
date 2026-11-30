@@ -122,12 +122,12 @@ func TestConnectRecordsAndSnapshot(t *testing.T) {
 		id  identity.PeerID
 		out bool
 	}{{left, b.Endpoint.PeerID(), true}, {right, a.Endpoint.PeerID(), false}} {
-		infos := x.s.Connections()
+		infos := x.s.Stats().Connections
 		if len(infos) != 1 || infos[0].ID != 1 || infos[0].Peer != x.id || infos[0].Outbound != x.out || infos[0].Since.Before(before) {
 			t.Fatalf("connections = %+v", infos)
 		}
 		infos[0].Peer = "mutated"
-		if x.s.Connections()[0].Peer != x.id {
+		if x.s.Stats().Connections[0].Peer != x.id {
 			t.Fatal("snapshot aliases table")
 		}
 	}
@@ -139,7 +139,7 @@ func TestConnectRecordsAndSnapshot(t *testing.T) {
 	_ = out.Close()
 	s := awaitUniStream(t, rp)
 	s.CancelRead(wire.Refused)
-	sent, received := left.Traffic()
+	sent, received := left.Stats().Totals()
 	if sent == 0 || received == 0 {
 		t.Fatalf("traffic %d %d", sent, received)
 	}
@@ -172,7 +172,7 @@ func TestStackCloseReleasesConnections(t *testing.T) {
 	}
 	awaitPeerDown(t, lp, wire.Closing)
 	awaitPeerDown(t, rp, wire.Closing)
-	if len(left.Connections()) != 0 {
+	if len(left.Stats().Connections) != 0 {
 		t.Fatal("Close returned before release")
 	}
 	if err := left.Close(); err != nil {
@@ -282,7 +282,7 @@ func TestSimultaneousConnectConverges(t *testing.T) {
 	// Opposite directions keep the connection dialed by the lower peer on both sides.
 	lowerOutbound := a.Endpoint.PeerID() < b.Endpoint.PeerID()
 	waitFor(t, func() bool {
-		l, r := left.Connections(), right.Connections()
+		l, r := left.Stats().Connections, right.Stats().Connections
 		return len(l) == 1 && len(r) == 1 && (l[0].Outbound == lowerOutbound) && (r[0].Outbound == !lowerOutbound)
 	})
 }
@@ -317,7 +317,7 @@ func TestDisconnectAbandonsDial(t *testing.T) {
 	if err := <-errs; !errors.Is(err, ErrDisconnected) {
 		t.Fatalf("Dial = %v, want ErrDisconnected", err)
 	}
-	if infos := left.Connections(); len(infos) != 0 {
+	if infos := left.Stats().Connections; len(infos) != 0 {
 		t.Fatalf("abandoned dial admitted: %+v", infos)
 	}
 }
@@ -356,7 +356,7 @@ func TestDisconnectBeforeAdmission(t *testing.T) {
 		t.Fatalf("Admit after Disconnect = %v, want ErrDisconnected", err)
 	}
 	awaitPeerDown(t, rightPeer, wire.Closing)
-	if infos := left.Connections(); len(infos) != 0 {
+	if infos := left.Stats().Connections; len(infos) != 0 {
 		t.Fatalf("stale admission committed: %+v", infos)
 	}
 	assertNoPeer(t, prot)
@@ -401,7 +401,7 @@ func TestDisconnectCancelsPendingInbound(t *testing.T) {
 		_, _ = out.Write(hello)
 	}
 	assertRawGoAway(t, in, wire.Closing)
-	if infos := left.Connections(); len(infos) != 0 {
+	if infos := left.Stats().Connections; len(infos) != 0 {
 		t.Fatalf("disconnected peer admitted: %+v", infos)
 	}
 	assertNoPeer(t, prot)
@@ -545,7 +545,7 @@ func TestAcceptPeerSkipsClosedPeer(t *testing.T) {
 	registerTestProtocol(t, st1, 1)
 	startTestStack(t, st1)
 	connectTest(t, st1, server)
-	waitFor(t, func() bool { return len(s.Connections()) == 1 })
+	waitFor(t, func() bool { return len(s.Stats().Connections) == 1 })
 	disconnectTest(t, s, ep1.Endpoint.PeerID())
 
 	// Connect peer2, then call AcceptPeer once: it must skip peer1 and return peer2.

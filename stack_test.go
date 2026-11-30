@@ -63,13 +63,7 @@ func startTestStack(t *testing.T, s *Stack) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		for {
-			pending, err := s.Accept(ctx)
-			if err != nil {
-				return
-			}
-			go func() { _ = pending.Admit() }()
-		}
+		_ = Serve(ctx, s, nil)
 	}()
 	t.Cleanup(func() {
 		cancel()
@@ -118,7 +112,7 @@ func (p *testPair) connect(t *testing.T, client, server *Stack) {
 		}
 	}
 	// The stack owns its connection; wait for admission instead of reaching in.
-	waitFor(t, func() bool { return len(server.Connections()) == 1 })
+	waitFor(t, func() bool { return len(server.Stats().Connections) == 1 })
 	p.clientLib, err = cl.Accept(ctx)
 	if err != nil {
 		t.Fatal(err)
