@@ -7,7 +7,6 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"net"
-	"net/netip"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -15,7 +14,6 @@ import (
 
 	ethp2p "github.com/ethp2p/ethp2p"
 	"github.com/ethp2p/ethp2p/broadcast"
-	"github.com/ethp2p/ethp2p/enr"
 	"github.com/ethp2p/ethp2p/identity"
 	"github.com/ethp2p/ethp2p/internal/trace"
 	"github.com/ethp2p/ethp2p/transport"
@@ -82,10 +80,16 @@ func (n *Net) latencyFor(p *simnet.Packet) time.Duration {
 
 type nodeOptions struct {
 	beforeStart []func(*ethp2p.Stack)
+	libp2p      bool
 }
 
 // NodeOption configures a node before its engine starts.
 type NodeOption func(*nodeOptions)
+
+// WithLibp2p enables libp2p ALPN coexistence on the node's endpoint.
+func WithLibp2p() NodeOption {
+	return func(o *nodeOptions) { o.libp2p = true }
+}
 
 // BeforeStart runs after broadcast registration and before the stack starts.
 // Multiple callbacks run in option order, while registration is still open.
@@ -120,30 +124,32 @@ func (n *Net) Node(name string, opts ...NodeOption) *Node {
 	}
 	ctx, cancel := context.WithCancel(n.t.Context())
 	nd := &Node{Name: name, ID: endpoint.PeerID(), net: n, packet: packet, endpoint: endpoint, ctx: ctx, cancel: cancel, channels: make(map[broadcast.ChannelID]*Channel)}
-	nd.Record, err = enr.Sign(key, 1, enr.EntryIP(netip.AddrFrom4([4]byte(ip))), enr.EntryQUIC(9000))
-	if err != nil {
-		panic(err)
-	}
 	n.recorder.registerPeer(string(nd.ID), name)
 	config := broadcast.EngineConfig{Observer: observer{name: name, recorder: n.recorder}}
 	nd.Engine = broadcast.NewEngine(config)
-	nd.Stack, err = ethp2p.NewStack(endpoint.Ethp2p(), ethp2p.Config{ENR: nd.Record})
+	nd.Stack, err = ethp2p.NewStack(endpoint.Ethp2p(), ethp2p.Config{PrivKey: key})
 	if err != nil {
 		panic(err)
 	}
-	if err := nd.Engine.Register(nd.Stack); err != nil {
+	bcastReg, err := nd.Stack.Register(broadcast.Protocol)
+	if err != nil {
 		panic(err)
 	}
 	for _, fn := range o.beforeStart {
 		fn(nd.Stack)
 	}
-	_ = endpoint.Libp2p()
+	if o.libp2p {
+		_ = endpoint.Libp2p()
+	}
 	if err := endpoint.Start(); err != nil {
 		panic(err)
 	}
 	if err := nd.Stack.Start(); err != nil {
 		panic(err)
 	}
+	nd.Record = nd.Stack.Record()
+	nd.wg.Go(func() { _ = ethp2p.Serve(nd.ctx, nd.Stack, nil) })
+	nd.wg.Go(func() { _ = nd.Engine.Serve(nd.ctx, bcastReg) })
 	n.nodes = append(n.nodes, nd)
 	return nd
 }
@@ -163,7 +169,7 @@ func (n *Net) Connect(a, b *Node) {
 	n.mu.Unlock()
 	ctx, cancel := context.WithTimeout(a.ctx, DefaultTimeout)
 	defer cancel()
-	if err := a.Stack.Connect(ctx, b.Record); err != nil {
+	if err := a.Stack.Dial(ctx, b.Record); err != nil {
 		n.t.Fatalf("connect %s to %s: %v\n%s", a.Name, b.Name, err, n.recorder.timeline())
 	}
 	n.links = append(n.links, &connection{a: a, b: b})
@@ -213,15 +219,15 @@ func (n *Net) reportLinkClose(err error) {
 }
 
 // ConnInfo returns a's current stack entry for b, with a timeline on failure.
-func (n *Net) ConnInfo(t *testing.T, a, b *Node) ethp2p.ConnInfo {
+func (n *Net) ConnInfo(t *testing.T, a, b *Node) ethp2p.ConnectionStats {
 	t.Helper()
-	for _, info := range a.Stack.Connections() {
+	for _, info := range a.Stack.Stats().Connections {
 		if info.Peer == b.ID {
 			return info
 		}
 	}
 	t.Fatalf("no connection from %s to %s\n%s", a.Name, b.Name, n.recorder.timeline())
-	return ethp2p.ConnInfo{}
+	return ethp2p.ConnectionStats{}
 }
 
 // Settle runs all currently runnable bubble goroutines to a durable block.

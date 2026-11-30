@@ -16,17 +16,16 @@ func TestEngineCloseCleanup(t *testing.T) {
 	harness.Run(t, func(t *testing.T, n *harness.Net) {
 		const probeProtocol wire.Protocol = 17
 		var probeA, probeB *ethp2p.Registration
-		wakeA, wakeB := make(chan struct{}, 1), make(chan struct{}, 1)
 		a := n.Node("a", harness.BeforeStart(func(s *ethp2p.Stack) {
 			var err error
-			probeA, err = s.Register(probeProtocol, wakeA)
+			probeA, err = s.Register(probeProtocol)
 			if err != nil {
 				t.Fatal(err)
 			}
 		}))
 		b := n.Node("b", harness.BeforeStart(func(s *ethp2p.Stack) {
 			var err error
-			probeB, err = s.Register(probeProtocol, wakeB)
+			probeB, err = s.Register(probeProtocol)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -45,20 +44,9 @@ func TestEngineCloseCleanup(t *testing.T) {
 		}
 		// The engine borrows its connection. The probe protocol still routes
 		// a bidirectional stream through the same Stack after engine shutdown.
-		var peer *ethp2p.Peer
-		for peer == nil {
-			if ev, ok := probeA.Next(); ok {
-				if ev.Kind != ethp2p.PeerUp {
-					t.Fatalf("probe event=%v, want PeerUp", ev.Kind)
-				}
-				peer = ev.Peer
-				break
-			}
-			select {
-			case <-wakeA:
-			case <-ctx.Done():
-				t.Fatal(ctx.Err())
-			}
+		peer, err := probeA.AcceptPeer(ctx)
+		if err != nil {
+			t.Fatal(err)
 		}
 		out, err := peer.OpenStream(ctx)
 		if err != nil {
@@ -75,22 +63,13 @@ func TestEngineCloseCleanup(t *testing.T) {
 		if err := out.Close(); err != nil {
 			t.Fatal(err)
 		}
-		var ev ethp2p.Event
-		// PeerUp precedes StreamIn; drain each wake fully before waiting again.
-		for ev.Kind != ethp2p.StreamIn {
-			if next, ok := probeB.Next(); ok {
-				ev = next
-				continue
-			}
-			select {
-			case <-wakeB:
-			case <-ctx.Done():
-				t.Fatal(ctx.Err())
-			}
+		peerB, err := probeB.AcceptPeer(ctx)
+		if err != nil {
+			t.Fatal(err)
 		}
-		stream, ok := ev.Stream.(ethp2p.Stream)
-		if !ok {
-			t.Fatalf("stream type %T", ev.Stream)
+		stream, err := peerB.AcceptStream(ctx)
+		if err != nil {
+			t.Fatal(err)
 		}
 		defer stream.Close()
 		if err := stream.SetDeadline(deadline); err != nil {

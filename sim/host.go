@@ -12,7 +12,6 @@ import (
 
 	"github.com/ethp2p/ethp2p/enr"
 	"github.com/ethp2p/ethp2p/identity"
-	"github.com/ethp2p/ethp2p/transport"
 )
 
 // nodeRecord derives the simulation identity and advertises its bound endpoint.
@@ -45,22 +44,4 @@ func nodeIdentity(nodeNum int) (*identity.PrivKey, identity.PeerID, error) {
 		return nil, "", fmt.Errorf("derive identity for node %d: %w", nodeNum, err)
 	}
 	return key, key.Public().PeerID(), nil
-}
-
-// newNodeEndpoint builds the shared QUIC endpoint for a simulation node over the
-// packet connection supplied by the driver. The config disables path MTU
-// discovery, which Shadow requires, and raises the stream limits for large
-// topologies.
-//
-// The caller owns the packet connection and the endpoint's shutdown.
-func newNodeEndpoint(nodeNum int, packetConn net.PacketConn) (*transport.Endpoint, error) {
-	key, _, err := nodeIdentity(nodeNum)
-	if err != nil {
-		return nil, err
-	}
-	endpoint, err := transport.NewEndpoint(key, packetConn, transport.Shadow())
-	if err != nil {
-		return nil, fmt.Errorf("create endpoint: %w", err)
-	}
-	return endpoint, nil
 }

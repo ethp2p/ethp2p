@@ -11,7 +11,7 @@ import (
 
 func TestEndpointBroadcastRoundTrip(t *testing.T) {
 	harness.Run(t, func(t *testing.T, n *harness.Net) {
-		a, b := n.Node("a"), n.Node("b")
+		a, b := n.Node("a", harness.WithLibp2p()), n.Node("b", harness.WithLibp2p())
 		la, lb := a.Libp2pListener(t), b.Libp2pListener(t)
 		ca, cb := a.Channel("endpoint-channel"), b.Channel("endpoint-channel")
 		n.Connect(a, b)

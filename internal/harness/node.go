@@ -174,11 +174,14 @@ type Channel struct {
 }
 
 // Attach attaches scheme as channel id on nd and subscribes a collector.
-func Attach[CI broadcast.ChunkIdent, R broadcast.Wire, P broadcast.Wire](nd *Node, id broadcast.ChannelID, scheme broadcast.Scheme[CI, R, P]) *Channel {
+func Attach[CI broadcast.ChunkIdent, R broadcast.Wire](nd *Node, id broadcast.ChannelID, scheme broadcast.Scheme[CI, R]) *Channel {
 	if _, exists := nd.channels[id]; exists {
 		panic("duplicate channel: " + string(id))
 	}
-	channel := broadcast.AttachChannel(nd.Engine, id, scheme)
+	channel, err := broadcast.AttachChannel(nd.Engine, id, scheme)
+	if err != nil {
+		panic(err)
+	}
 	recv := make(chan broadcast.FullMessage, 128)
 	if err := channel.Subscribe(recv); err != nil {
 		panic(err)
