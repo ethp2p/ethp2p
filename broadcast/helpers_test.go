@@ -338,12 +338,7 @@ func (r testRouting) Marshal() ([]byte, error) { return []byte(r), nil }
 
 func (r *testRouting) Unmarshal(data []byte) error { *r = testRouting(data); return nil }
 
-// testPreamble is the canonical preamble type for all core tests.
-type testPreamble []byte
-
-func (p testPreamble) Marshal() ([]byte, error) { return []byte(p), nil }
-
-func (p *testPreamble) Unmarshal(data []byte) error { *p = testPreamble(data); return nil }
+// testPreamble is removed from Scheme; helpers_test uses raw preamble bytes.
 
 type mockTakeCall struct {
 	peer    identity.PeerID
@@ -577,24 +572,23 @@ func newFakeChunk(peer identity.PeerID, msgID MessageID, payload []byte) channel
 // newMockScheme returns a Scheme factory that creates mockStrategy
 // instances for both origin and relay sessions. The relay coder
 // decodes on first receive by default.
-func newMockScheme() Scheme[*testChunk, *testRouting, *testPreamble] {
+func newMockScheme() Scheme[*testChunk, *testRouting] {
 	return newMockSchemeWithFactories(nil, nil)
 }
 
 func newMockSchemeWithFactories(
-	originHook func(MessageID, []byte) (Strategy[*testChunk, *testRouting], *testPreamble, error),
-	relayHook func(MessageID, *testPreamble) (Strategy[*testChunk, *testRouting], error),
-) Scheme[*testChunk, *testRouting, *testPreamble] {
-	return Scheme[*testChunk, *testRouting, *testPreamble]{
-		NewOrigin: func(msgID MessageID, payload []byte) (Strategy[*testChunk, *testRouting], *testPreamble, error) {
+	originHook func(MessageID, []byte) (Strategy[*testChunk, *testRouting], []byte, error),
+	relayHook func(MessageID, []byte) (Strategy[*testChunk, *testRouting], error),
+) Scheme[*testChunk, *testRouting] {
+	return Scheme[*testChunk, *testRouting]{
+		NewOrigin: func(msgID MessageID, payload []byte) (Strategy[*testChunk, *testRouting], []byte, error) {
 			if originHook != nil {
 				return originHook(msgID, payload)
 			}
 			ms := newMockStrategy()
-			p := testPreamble("mock-preamble")
-			return ms, &p, nil
+			return ms, []byte("mock-preamble"), nil
 		},
-		NewRelay: func(msgID MessageID, preamble *testPreamble) (Strategy[*testChunk, *testRouting], error) {
+		NewRelay: func(msgID MessageID, preamble []byte) (Strategy[*testChunk, *testRouting], error) {
 			if relayHook != nil {
 				return relayHook(msgID, preamble)
 			}
@@ -602,7 +596,6 @@ func newMockSchemeWithFactories(
 		},
 		NewCI: func() *testChunk { return &testChunk{} },
 		NewR:  func() *testRouting { r := testRouting{}; return &r },
-		NewP:  func() *testPreamble { p := testPreamble{}; return &p },
 	}
 }
 
@@ -838,11 +831,11 @@ func startActorWriters(t *testing.T, p *PeerConn, ctrlOut ethp2p.SendStream) <-c
 	return done
 }
 
-func newTestChannel(inbox chan channelEvent) *Channel[*testChunk, *testRouting, *testPreamble] {
-	return &Channel[*testChunk, *testRouting, *testPreamble]{
+func newTestChannel(inbox chan channelEvent) *Channel[*testChunk, *testRouting] {
+	return &Channel[*testChunk, *testRouting]{
 		engine: &Engine{config: EngineConfig{Observer: NoOpObserver{}}},
 		id:     "test-channel",
-		scheme: Scheme[*testChunk, *testRouting, *testPreamble]{
+		scheme: Scheme[*testChunk, *testRouting]{
 			NewCI: func() *testChunk { return &testChunk{} },
 			NewR:  func() *testRouting { r := testRouting{}; return &r },
 		},

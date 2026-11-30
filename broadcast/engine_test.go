@@ -20,12 +20,12 @@ func TestDuplicateChannelReportsError(t *testing.T) {
 	engine := NewEngine(EngineConfig{Observer: observer})
 	defer engine.Close()
 
-	first, err := AttachChannel[*testChunk, *testRouting, *testPreamble](engine, "duplicate", newMockScheme())
+	first, err := AttachChannel[*testChunk, *testRouting](engine, "duplicate", newMockScheme())
 	if err != nil {
 		t.Fatalf("first AttachChannel: %v", err)
 	}
 	defer first.Stop()
-	second, err := AttachChannel[*testChunk, *testRouting, *testPreamble](engine, "duplicate", newMockScheme())
+	second, err := AttachChannel[*testChunk, *testRouting](engine, "duplicate", newMockScheme())
 	if !errors.Is(err, ErrChannelExists) || second != nil {
 		t.Fatalf("second AttachChannel = (%v, %v), want (nil, %v)", second, err, ErrChannelExists)
 	}
@@ -297,7 +297,7 @@ func TestTopologyEventsSkipStoppedChannel(t *testing.T) {
 				p := testPeer("peer")
 				defer p.Close()
 				inbox := make(chan channelEvent, 1)
-				inbox <- channelReadDone{}
+				inbox <- channelChunkReadDone[*testChunk]{}
 				stopped := make(chan struct{})
 				close(stopped)
 				id := ChannelID("channel")

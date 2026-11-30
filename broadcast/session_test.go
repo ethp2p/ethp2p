@@ -3,9 +3,9 @@ package broadcast
 import (
 	"bytes"
 	"context"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
-	"time"
 
 	"github.com/ethp2p/ethp2p/frame"
 	"github.com/ethp2p/ethp2p/identity"
@@ -34,7 +34,7 @@ func TestSession_ChunkIntake(t *testing.T) {
 				defer s.Close()
 
 				for _, peer := range test.peers {
-					s.handleChunkData(peer, []byte("chunk-data"), []byte("chunk-data"))
+					s.handleChunkData(peer, &testChunk{Data: []byte("chunk-data")}, []byte("chunk-data"))
 				}
 				if len(strat.takeCalls) != len(test.wantTakes) {
 					t.Fatalf("TakeChunk calls = %d, want %d", len(strat.takeCalls), len(test.wantTakes))
@@ -250,9 +250,9 @@ func TestSession_HandleChunkData_DedupCancellation(t *testing.T) {
 		}
 
 		evt := <-inbox
-		cr := evt.(channelChunkData)
+		cr := evt.(channelChunkReadDone[*testChunk])
 
-		s.handleChunkData(cr.peerID, cr.chunkID, cr.payload)
+		s.handleReadDone(cr)
 
 		if _, ok := s.dedupGroups[string(chunkID)]; ok {
 			t.Fatal("dedup group should be removed after VerdictAccepted")
@@ -271,8 +271,7 @@ func TestSessionReadQueueDeliversBurst(t *testing.T) {
 	inbox := make(chan channelEvent, 256)
 	s := newTestSession(newMockStrategy(), inbox)
 	defer s.Close()
-	s.readSem = make(chan struct{}, 1)
-	s.readSem <- struct{}{}
+	s.activeReads = maxConcurrentReads
 	const count = 80
 	for i := range count {
 		raw, in := f.incoming(t, bytes.NewReader(frame.Append(nil, dataFrame, []byte{byte(i)})))
@@ -281,22 +280,18 @@ func TestSessionReadQueueDeliversBurst(t *testing.T) {
 		s.handleChunkStream("peer", []byte{byte(i)}, 1, in)
 	}
 	if len(s.readQueue) != count || len(inbox) != 0 {
-		t.Fatal("a read started while the payload slot was held")
+		t.Fatal("a read started while activeReads was at cap")
 	}
-	<-s.readSem
+	// Release one virtual slot at a time so queued reads run in strict FIFO order.
+	s.activeReads = maxConcurrentReads - 1
 	s.drainReads()
 	for received := 0; received < count; {
-		switch event := capacityTake(t, inbox).(type) {
-		case channelChunkData:
-			if len(event.payload) != 1 || event.payload[0] != byte(received) {
-				t.Fatalf("payload %d = %x", received, event.payload)
-			}
-			received++
-		case channelReadDone:
-			s.drainReads()
-		default:
-			t.Fatalf("unexpected event %T", event)
+		event := capacityTake(t, inbox).(channelChunkReadDone[*testChunk])
+		if !event.ok || len(event.payload) != 1 || event.payload[0] != byte(received) {
+			t.Fatalf("payload %d = ok:%v %x", received, event.ok, event.payload)
 		}
+		received++
+		s.handleReadDone(event)
 	}
 }
 
@@ -331,32 +326,180 @@ func TestChunkDataFrame(t *testing.T) {
 			sess := newTestSession(newMockStrategy(), inbox)
 			defer sess.Close()
 			sess.handleChunkStream("p1", []byte("chunk-id"), 3, in)
-			var delivered []byte
-			for done := false; !done; {
-				select {
-				case ev := <-inbox:
-					switch ev := ev.(type) {
-					case channelChunkData:
-						delivered = ev.payload
-					case channelReadDone:
-						done = true
-					}
-				case <-time.After(5 * time.Second):
-					t.Fatal("chunk read did not finish")
-				}
-			}
+			ev := capacityTake(t, inbox).(channelChunkReadDone[*testChunk])
 			if test.deliver {
-				if string(delivered) != "abc" {
-					t.Fatalf("payload = %q, want abc", delivered)
+				if !ev.ok || string(ev.payload) != "abc" {
+					t.Fatalf("payload = ok:%v %q, want abc", ev.ok, ev.payload)
 				}
 				return
 			}
-			if delivered != nil {
-				t.Fatalf("delivered %q from an invalid DATA frame", delivered)
+			if ev.ok || ev.payload != nil {
+				t.Fatalf("delivered ok:%v %q from an invalid DATA frame", ev.ok, ev.payload)
 			}
 			if !test.fin {
 				requireCode(t, raw.CancelReadCodes(), wire.Refused.Wire())
 			}
 		})
 	}
+}
+
+type countingChunk struct {
+	data       []byte
+	unmarshals *atomic.Int32
+	marshals   *atomic.Int32
+}
+
+func (c *countingChunk) Marshal() ([]byte, error) {
+	c.marshals.Add(1)
+	return append([]byte(nil), c.data...), nil
+}
+
+func (c *countingChunk) Unmarshal(b []byte) error {
+	c.unmarshals.Add(1)
+	c.data = append([]byte(nil), b...)
+	return nil
+}
+
+func (c *countingChunk) Handle() ChunkHandle { return 0 }
+
+type countingStrategy struct {
+	unmarshals *atomic.Int32
+	verifyMode Verdict
+	verifiedCh chan VerifyResult[*countingChunk]
+	takes      int
+}
+
+func (s *countingStrategy) HaveChunk(_ *countingChunk) bool { return false }
+func (s *countingStrategy) DedupKey(_ *countingChunk) []byte { return nil }
+func (s *countingStrategy) AttachPeer(identity.PeerID)       {}
+func (s *countingStrategy) DetachPeer(identity.PeerID, bool) {}
+func (s *countingStrategy) VerifyChunk(_ identity.PeerID, _ *countingChunk, _ []byte) Verdict {
+	return s.verifyMode
+}
+func (s *countingStrategy) Verified() <-chan VerifyResult[*countingChunk] { return s.verifiedCh }
+func (s *countingStrategy) TakeChunk(_ identity.PeerID, _ *countingChunk, _ []byte, _ *DedupCancel) (Verdict, bool, error) {
+	s.takes++
+	return VerdictAccepted, false, nil
+}
+func (s *countingStrategy) RoutingUpdate(_ identity.PeerID, _ *testRouting) ([]ChunkHandle, error) {
+	return nil, nil
+}
+func (s *countingStrategy) PollChunks() []ChunkDispatch[*countingChunk]     { return nil }
+func (s *countingStrategy) PollRouting(bool) (*testRouting, bool)          { return nil, false }
+func (s *countingStrategy) ChunkSent(identity.PeerID, ChunkHandle, error) {}
+func (s *countingStrategy) Progress() (have, need int)                    { return s.takes, 10 }
+func (s *countingStrategy) Decode() ([]byte, error)                       { return nil, nil }
+func (s *countingStrategy) Close() error                                  { return nil }
+
+func TestSessionDecodesChunkIdentOnceAcrossAllPaths(t *testing.T) {
+	newCountingSession := func(t *testing.T, mode Verdict, unmarshals, marshals *atomic.Int32) (*Channel[*countingChunk, *testRouting], *countingStrategy, *session[*countingChunk, *testRouting]) {
+		t.Helper()
+		strat := &countingStrategy{
+			unmarshals: unmarshals,
+			verifyMode: mode,
+			verifiedCh: make(chan VerifyResult[*countingChunk], 4),
+		}
+		tr := &Channel[*countingChunk, *testRouting]{
+			engine: &Engine{config: EngineConfig{Observer: NoOpObserver{}}},
+			id:     "count-ch",
+			scheme: Scheme[*countingChunk, *testRouting]{
+				NewCI: func() *countingChunk { return &countingChunk{unmarshals: unmarshals, marshals: marshals} },
+				NewR:  func() *testRouting { r := testRouting{}; return &r },
+			},
+			inbox:    make(chan channelEvent, 32),
+			ctx:      t.Context(),
+			sessions: make(map[MessageID]*session[*countingChunk, *testRouting]),
+			members:  make(map[identity.PeerID]*PeerConn),
+			parked:   make(map[MessageID]*parkedGroup),
+		}
+		sess := tr.newSession("m", []byte("preamble"), false, strat)
+		tr.sessions["m"] = sess
+		tr.maybeWatchVerified(sess)
+		t.Cleanup(func() {
+			sess.Close()
+			tr.watchWg.Wait()
+		})
+		return tr, strat, sess
+	}
+
+	t.Run("sync verify", func(t *testing.T) {
+		var unmarshals, marshals atomic.Int32
+		tr, strat, sess := newCountingSession(t, VerdictAccepted, &unmarshals, &marshals)
+		stream := &fakeReceiveStream{bytes.NewReader(frame.Append(nil, dataFrame, []byte("ok")))}
+		sess.handleChunkStream("p1", []byte("cid"), 2, stream)
+		ev := capacityTake(t, tr.inbox).(channelChunkReadDone[*countingChunk])
+		sess.handleReadDone(ev)
+		if strat.takes != 1 {
+			t.Fatalf("takes = %d, want 1", strat.takes)
+		}
+		if got := unmarshals.Load(); got != 1 {
+			t.Fatalf("Unmarshal calls = %d, want 1", got)
+		}
+		if got := marshals.Load(); got != 0 {
+			t.Fatalf("Marshal calls = %d, want 0", got)
+		}
+	})
+
+	t.Run("async verified", func(t *testing.T) {
+		var unmarshals, marshals atomic.Int32
+		tr, strat, sess := newCountingSession(t, VerdictPending, &unmarshals, &marshals)
+		stream := &fakeReceiveStream{bytes.NewReader(frame.Append(nil, dataFrame, []byte("ok")))}
+		sess.handleChunkStream("p1", []byte("cid"), 2, stream)
+		ev := capacityTake(t, tr.inbox).(channelChunkReadDone[*countingChunk])
+		sess.handleReadDone(ev)
+		if strat.takes != 0 {
+			t.Fatalf("sync takes = %d while pending", strat.takes)
+		}
+		strat.verifiedCh <- VerifyResult[*countingChunk]{
+			Peer:    "p1",
+			ChunkID: ev.chunk,
+			Data:    ev.payload,
+			Verdict: VerdictAccepted,
+		}
+		vEv := capacityTake(t, tr.inbox).(channelVerifyResult[*countingChunk])
+		tr.handle(vEv)
+		if strat.takes != 1 {
+			t.Fatalf("takes after Verified = %d, want 1", strat.takes)
+		}
+		if got := unmarshals.Load(); got != 1 {
+			t.Fatalf("Unmarshal calls = %d, want 1", got)
+		}
+		if got := marshals.Load(); got != 0 {
+			t.Fatalf("Marshal calls = %d, want 0", got)
+		}
+	})
+
+	t.Run("queued read drained after failed read", func(t *testing.T) {
+		var unmarshals, marshals atomic.Int32
+		tr, strat, sess := newCountingSession(t, VerdictAccepted, &unmarshals, &marshals)
+		// Occupy maxConcurrentReads-1 virtual slots and start 1 failing read, then
+		// enqueue a second valid read onto readQueue.
+		sess.activeReads = maxConcurrentReads - 1
+		badStream := &fakeReceiveStream{bytes.NewReader(nil)} // immediate EOF before DATA -> ok:false
+		sess.handleChunkStream("p1", []byte("bad"), 2, badStream)
+		if sess.activeReads != maxConcurrentReads {
+			t.Fatalf("activeReads = %d, want %d", sess.activeReads, maxConcurrentReads)
+		}
+
+		goodStream := &fakeReceiveStream{bytes.NewReader(frame.Append(nil, dataFrame, []byte("ok")))}
+		sess.handleChunkStream("p1", []byte("good"), 2, goodStream)
+		if len(sess.readQueue) != 1 {
+			t.Fatalf("readQueue = %d, want 1", len(sess.readQueue))
+		}
+
+		badDone := capacityTake(t, tr.inbox).(channelChunkReadDone[*countingChunk])
+		if badDone.ok || badDone.payload != nil {
+			t.Fatalf("badDone = ok:%v payload:%v, want failed read", badDone.ok, badDone.payload)
+		}
+		sess.handleReadDone(badDone) // decrements activeReads and drains goodStream!
+
+		goodDone := capacityTake(t, tr.inbox).(channelChunkReadDone[*countingChunk])
+		sess.handleReadDone(goodDone)
+		if strat.takes != 1 {
+			t.Fatalf("takes = %d, want 1", strat.takes)
+		}
+		if got := unmarshals.Load(); got != 2 {
+			t.Fatalf("Unmarshal calls across 2 chunks = %d, want 2 (1 per chunk, no re-unmarshal on drain)", got)
+		}
+	})
 }

@@ -2,14 +2,13 @@ package broadcast
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"sync"
 	"time"
 
 	ethp2p "github.com/ethp2p/ethp2p"
 	"github.com/ethp2p/ethp2p/identity"
-	"github.com/ethp2p/ethp2p/internal/ctxutil"
+	"github.com/ethp2p/ethp2p/internal/streamio"
 	"github.com/ethp2p/ethp2p/wire"
 )
 
@@ -18,9 +17,9 @@ const (
 	maxOutboundChunksPerPeer = 16
 )
 
-type pendingChunkRead struct {
+type pendingChunkRead[CI ChunkIdent] struct {
 	peer    identity.PeerID
-	chunkID []byte
+	chunk   CI
 	dataLen uint32
 	stream  ethp2p.ReceiveStream
 }
@@ -86,9 +85,9 @@ type session[CI ChunkIdent, R Wire] struct {
 	// send is cancelled via this map.
 	outboundCancels map[outboundKey]context.CancelFunc
 
-	// readSem bounds the number of concurrent inbound data reads.
-	readSem   chan struct{}
-	readQueue []pendingChunkRead
+	// activeReads bounds the number of concurrent inbound data reads.
+	activeReads int
+	readQueue   []pendingChunkRead[CI]
 
 	// dedupGroups maps dedup keys to cancel functions. All concurrent
 	// reads with the same non-nil key share a context; when one
@@ -151,10 +150,8 @@ func (s *session[CI, R]) notifyPeersSessionDone() {
 	}
 }
 
-// handleChunkStream decides whether to read data from an inbound chunk
-// stream. If the chunk is needed, it acquires a semaphore slot, resolves
-// a dedup group, and spawns a goroutine to read the data. The goroutine
-// posts a channelChunkData back to the channel inbox on completion.
+// handleChunkStream decodes chunkID once, validates dataLen, and either starts
+// an inbound payload read or queues the stream when activeReads is at cap.
 func (s *session[CI, R]) handleChunkStream(peer identity.PeerID, chunkID []byte, dataLen uint32, stream ethp2p.ReceiveStream) {
 	chunk := s.newCI()
 	if err := chunk.Unmarshal(chunkID); err != nil {
@@ -177,6 +174,10 @@ func (s *session[CI, R]) handleChunkStream(peer identity.PeerID, chunkID []byte,
 		stream.CancelRead(wire.Unspecified)
 		return
 	}
+	s.enqueueOrStartRead(peer, chunk, dataLen, stream)
+}
+
+func (s *session[CI, R]) enqueueOrStartRead(peer identity.PeerID, chunk CI, dataLen uint32, stream ethp2p.ReceiveStream) {
 	// The strategy is frozen for Decode once the session leaves stageConsuming,
 	// so HaveChunk is consulted only before that.
 	haveChunk := s.stage < stageDecoding && s.strategy.HaveChunk(chunk)
@@ -193,13 +194,12 @@ func (s *session[CI, R]) handleChunkStream(peer identity.PeerID, chunkID []byte,
 	}
 
 	// The actor never waits for a reader. Queue independent payload reads and
-	// let a completion wake the actor when a slot becomes available.
-	select {
-	case s.readSem <- struct{}{}:
-	default:
-		s.readQueue = append(s.readQueue, pendingChunkRead{peer, chunkID, dataLen, stream})
+	// let handleReadDone wake drainReads when an active reader finishes.
+	if s.activeReads >= maxConcurrentReads {
+		s.readQueue = append(s.readQueue, pendingChunkRead[CI]{peer, chunk, dataLen, stream})
 		return
 	}
+	s.activeReads++
 
 	readCtx := s.sessCtx
 	dedupKey := s.strategy.DedupKey(chunk)
@@ -217,65 +217,62 @@ func (s *session[CI, R]) handleChunkStream(peer identity.PeerID, chunkID []byte,
 	msgID := s.messageID
 	inbox := s.channelInbox
 	s.wg.Go(func() {
+		var (
+			buf []byte
+			ok  bool
+		)
 		defer func() {
-			<-s.readSem
 			select {
-			case inbox <- channelReadDone{messageID: msgID}:
+			case inbox <- channelChunkReadDone[CI]{
+				messageID: msgID,
+				peerID:    peer,
+				chunk:     chunk,
+				payload:   buf,
+				ok:        ok,
+			}:
 			case <-s.sessCtx.Done():
 			}
 		}()
 
-		// Once readCtx ends, the callback owns cancelling the stream; stop
-		// joins it, so no path below races it.
-		stop := ctxutil.OnCancel(readCtx, func() { stream.CancelRead(streamCancellationCode(context.Cause(readCtx))) })
-		defer stop()
-		_ = stream.SetReadDeadline(time.Now().Add(chunkReadTimeout))
-		defer func() { _ = stream.SetReadDeadline(time.Time{}) }()
-
-		buf, err := readChunkData(stream, dataLen)
+		err := streamio.WithRead(readCtx, stream, chunkReadTimeout, streamCancellationCode, func() error {
+			var readErr error
+			buf, readErr = readChunkData(stream, dataLen)
+			return readErr
+		})
 		if err != nil {
-			stop()
-			// Reads never cancel a side, so end it here with the read error's
-			// code: a DATA frame out of place or of the wrong length is
-			// Refused, and one truncated by FIN is Unspecified.
-			stream.CancelRead(streamCancellationCode(errors.Join(err, context.Cause(readCtx))))
+			if readCtx.Err() == nil {
+				// Reads never cancel a side, so end it here with the read error's code.
+				stream.CancelRead(streamCancellationCode(err))
+			}
+			buf = nil
 			return
 		}
-
-		select {
-		case inbox <- channelChunkData{
-			messageID: msgID,
-			peerID:    peer,
-			chunkID:   chunkID,
-			payload:   buf,
-		}:
-		case <-readCtx.Done():
-		}
+		ok = true
 	})
 }
 
+func (s *session[CI, R]) handleReadDone(e channelChunkReadDone[CI]) {
+	if s.activeReads > 0 {
+		s.activeReads--
+	}
+	if e.ok {
+		s.handleChunkData(e.peerID, e.chunk, e.payload)
+	}
+	s.drainReads()
+}
+
 func (s *session[CI, R]) drainReads() {
-	for len(s.readQueue) > 0 && len(s.readSem) < cap(s.readSem) {
+	for len(s.readQueue) > 0 && s.activeReads < maxConcurrentReads {
 		pending := s.readQueue[0]
-		s.readQueue[0] = pendingChunkRead{}
+		s.readQueue[0] = pendingChunkRead[CI]{}
 		s.readQueue = s.readQueue[1:]
-		s.handleChunkStream(pending.peer, pending.chunkID, pending.dataLen, pending.stream)
+		s.enqueueOrStartRead(pending.peer, pending.chunk, pending.dataLen, pending.stream)
 	}
 }
 
-// handleChunkData processes fully-read chunk data. Called on the channel
-// goroutine via channelChunkData events.
-func (s *session[CI, R]) handleChunkData(peer identity.PeerID, chunkID []byte, payload []byte) {
-	chunk := s.newCI()
-	if err := chunk.Unmarshal(chunkID); err != nil {
-		s.observer.OnChunkError(ChunkProcessError{
-			Peer:      peer,
-			ChannelID: s.channelID,
-			MessageID: s.messageID,
-			Err:       fmt.Errorf("unmarshal chunk id: %w", err),
-		})
-		return
-	}
+// handleChunkData processes fully-read chunk data using the already-decoded
+// chunk identifier. Called on the channel goroutine via channelChunkReadDone.
+func (s *session[CI, R]) handleChunkData(peer identity.PeerID, chunk CI, payload []byte) {
 	if s.strategy.HaveChunk(chunk) {
 		v := VerdictRedundant
 		if s.stage >= stageReconstructed {
@@ -297,14 +294,9 @@ func (s *session[CI, R]) handleChunkData(peer identity.PeerID, chunkID []byte, p
 	}
 }
 
-// handleVerifyResult processes the outcome of an async chunk
-// verification. Called on the channel goroutine via channelVerifyResult.
-func (s *session[CI, R]) handleVerifyResult(peer identity.PeerID, chunkID []byte, payload []byte, verdict Verdict) {
-	chunk := s.newCI()
-	if err := chunk.Unmarshal(chunkID); err != nil {
-		return
-	}
-
+// handleVerifyResult processes the outcome of an async chunk verification.
+// Called on the channel goroutine via channelVerifyResult.
+func (s *session[CI, R]) handleVerifyResult(peer identity.PeerID, chunk CI, payload []byte, verdict Verdict) {
 	switch verdict {
 	case VerdictAccepted:
 		s.acceptChunk(peer, chunk, payload)

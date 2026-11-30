@@ -185,10 +185,10 @@ func benchmarkSessionDispatchFanout(b *testing.B, numPeers int) {
 
 	channelInbox := make(chan channelEvent, 4096)
 
-	tr := &Channel[*testChunk, *testRouting, *testPreamble]{
+	tr := &Channel[*testChunk, *testRouting]{
 		engine: &Engine{config: EngineConfig{Observer: NoOpObserver{}}},
 		id:     "bench-channel",
-		scheme: Scheme[*testChunk, *testRouting, *testPreamble]{
+		scheme: Scheme[*testChunk, *testRouting]{
 			NewCI: func() *testChunk { return &testChunk{} },
 			NewR:  func() *testRouting { return &testRouting{} },
 		},

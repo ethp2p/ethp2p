@@ -22,11 +22,11 @@ const (
 // All mutable state (peers, sessions, pending chunks) is owned exclusively
 // by the run() goroutine. External callers interact via channel sends.
 // Must be created via AttachChannel.
-type Channel[CI ChunkIdent, R Wire, P Wire] struct {
+type Channel[CI ChunkIdent, R Wire] struct {
 	engine *Engine
 
 	id     ChannelID
-	scheme Scheme[CI, R, P]
+	scheme Scheme[CI, R]
 	subCh  chan FullMessage
 
 	// Owned exclusively by run(), lock-free
@@ -57,10 +57,10 @@ type Channel[CI ChunkIdent, R Wire, P Wire] struct {
 //
 // This is a package-level generic function because Go does not allow
 // generic methods on non-generic types.
-func AttachChannel[CI ChunkIdent, R Wire, P Wire](e *Engine, id ChannelID, scheme Scheme[CI, R, P]) (*Channel[CI, R, P], error) {
+func AttachChannel[CI ChunkIdent, R Wire](e *Engine, id ChannelID, scheme Scheme[CI, R]) (*Channel[CI, R], error) {
 	ctx, cancel := context.WithCancel(e.ctx)
 
-	tr := &Channel[CI, R, P]{
+	tr := &Channel[CI, R]{
 		engine:   e,
 		id:       id,
 		scheme:   scheme,
@@ -101,7 +101,7 @@ func AttachChannel[CI ChunkIdent, R Wire, P Wire](e *Engine, id ChannelID, schem
 // creates the channel; Channel takes ownership and closes it on Stop.
 // The channel must be buffered; deliverMessage drops messages non-blockingly
 // when the channel is full.
-func (tr *Channel[CI, R, P]) Subscribe(ch chan FullMessage) error {
+func (tr *Channel[CI, R]) Subscribe(ch chan FullMessage) error {
 	if cap(ch) == 0 {
 		return ErrUnbufferedSubscription
 	}
@@ -119,7 +119,7 @@ func (tr *Channel[CI, R, P]) Subscribe(ch chan FullMessage) error {
 	}
 }
 
-func (tr *Channel[CI, R, P]) newSession(
+func (tr *Channel[CI, R]) newSession(
 	messageID MessageID,
 	preamble []byte,
 	isOrigin bool,
@@ -143,7 +143,6 @@ func (tr *Channel[CI, R, P]) newSession(
 		channelInbox:    tr.inbox,
 		observer:        tr.engine.config.Observer,
 		outboundCancels: make(map[outboundKey]context.CancelFunc),
-		readSem:         make(chan struct{}, maxConcurrentReads),
 		dedupGroups:     make(map[string]*dedupGroup),
 		sessCtx:         sessCtx,
 		sessCancel:      sessCancel,
@@ -155,7 +154,7 @@ func (tr *Channel[CI, R, P]) newSession(
 // scheduleExpiry posts one expiry event at deadline. Sessions and parked
 // groups each schedule their own, so expiry needs no periodic scan; a
 // stale event is harmless because expireDue rechecks ages.
-func (tr *Channel[CI, R, P]) scheduleExpiry(deadline time.Time) {
+func (tr *Channel[CI, R]) scheduleExpiry(deadline time.Time) {
 	ctx, inbox := tr.ctx, tr.inbox
 	time.AfterFunc(time.Until(deadline), func() {
 		select {
@@ -166,7 +165,7 @@ func (tr *Channel[CI, R, P]) scheduleExpiry(deadline time.Time) {
 }
 
 // Stop stops the channel event loop and unregisters from the engine.
-func (tr *Channel[CI, R, P]) Stop() {
+func (tr *Channel[CI, R]) Stop() {
 	tr.cancel()
 	<-tr.done
 	tr.engine.DropChannel(tr.id)
@@ -175,12 +174,8 @@ func (tr *Channel[CI, R, P]) Stop() {
 // Publish publishes a message to the channel. Encoding (strategy creation,
 // preamble marshalling) runs on the caller's goroutine to keep the event
 // loop lean. The event loop only does session registration and peer attachment.
-func (tr *Channel[CI, R, P]) Publish(messageID MessageID, payload []byte) error {
-	strat, preamble, err := tr.scheme.NewOrigin(messageID, payload)
-	if err != nil {
-		return err
-	}
-	preambleBytes, err := preamble.Marshal()
+func (tr *Channel[CI, R]) Publish(messageID MessageID, payload []byte) error {
+	strat, preambleBytes, err := tr.scheme.NewOrigin(messageID, payload)
 	if err != nil {
 		return err
 	}
@@ -199,7 +194,7 @@ func (tr *Channel[CI, R, P]) Publish(messageID MessageID, payload []byte) error 
 	}
 }
 
-func (tr *Channel[CI, R, P]) deliverMessage(messageID MessageID, payload []byte) {
+func (tr *Channel[CI, R]) deliverMessage(messageID MessageID, payload []byte) {
 	if ch := tr.subCh; ch != nil {
 		msg := FullMessage{
 			ChannelID: tr.id,
@@ -220,7 +215,7 @@ func (tr *Channel[CI, R, P]) deliverMessage(messageID MessageID, payload []byte)
 }
 
 // run is the Channel actor's event loop. All mutable state lives here.
-func (tr *Channel[CI, R, P]) run() {
+func (tr *Channel[CI, R]) run() {
 	defer close(tr.done)
 	for {
 		select {
@@ -233,7 +228,7 @@ func (tr *Channel[CI, R, P]) run() {
 	}
 }
 
-func (tr *Channel[CI, R, P]) handle(evt channelEvent) {
+func (tr *Channel[CI, R]) handle(evt channelEvent) {
 	switch e := evt.(type) {
 	case channelSubscribe:
 		if tr.subCh != nil {
@@ -244,15 +239,11 @@ func (tr *Channel[CI, R, P]) handle(evt channelEvent) {
 		e.errCh <- nil
 	case channelExpiry:
 		tr.expireDue()
-	case channelReadDone:
-		if sess := tr.sessions[e.messageID]; sess != nil {
-			sess.drainReads()
-		}
 	case channelChunkStream:
 		tr.handleChunk(e)
-	case channelChunkData:
+	case channelChunkReadDone[CI]:
 		if sess := tr.sessions[e.messageID]; sess != nil {
-			sess.handleChunkData(e.peerID, e.chunkID, e.payload)
+			sess.handleReadDone(e)
 		}
 	case channelSessionOpen:
 		tr.handleSessionOpen(e)
@@ -287,9 +278,9 @@ func (tr *Channel[CI, R, P]) handle(evt channelEvent) {
 			sess.handlePeerDropped(e.peerID)
 			tr.disposeIfIdle(sess)
 		}
-	case channelVerifyResult:
+	case channelVerifyResult[CI]:
 		if sess := tr.sessions[e.messageID]; sess != nil {
-			sess.handleVerifyResult(e.peerID, e.chunkID, e.payload, e.verdict)
+			sess.handleVerifyResult(e.peerID, e.chunk, e.payload, e.verdict)
 		}
 	case channelDecoded:
 		if sess := tr.sessions[e.messageID]; sess != nil && sess.stage < stageReconstructed {
@@ -308,11 +299,10 @@ func (tr *Channel[CI, R, P]) handle(evt channelEvent) {
 	}
 }
 
-func (tr *Channel[CI, R, P]) handleChunk(e channelChunkStream) {
+func (tr *Channel[CI, R]) handleChunk(e channelChunkStream) {
 	messageID := MessageID(e.frame.ObjectId)
 	sess, ok := tr.sessions[messageID]
 	if ok {
-		sess.drainReads()
 		sess.handleChunkStream(e.peerID, e.frame.ChunkId, e.frame.DataLength, e.stream)
 		return
 	}
@@ -334,7 +324,7 @@ func (tr *Channel[CI, R, P]) handleChunk(e channelChunkStream) {
 	group.streams = append(group.streams, e)
 }
 
-func (tr *Channel[CI, R, P]) handleSessionOpen(e channelSessionOpen) {
+func (tr *Channel[CI, R]) handleSessionOpen(e channelSessionOpen) {
 	messageID := MessageID(e.msg.ObjectId)
 	if sess, exists := tr.sessions[messageID]; exists {
 		// Every open carries its sender's routing state, including opens for
@@ -351,7 +341,7 @@ func (tr *Channel[CI, R, P]) handleSessionOpen(e channelSessionOpen) {
 	}
 }
 
-func (tr *Channel[CI, R, P]) handlePeerBound(e channelPeerChange) {
+func (tr *Channel[CI, R]) handlePeerBound(e channelPeerChange) {
 	if tr.members[e.peerID] == e.peerRef {
 		return
 	}
@@ -361,7 +351,7 @@ func (tr *Channel[CI, R, P]) handlePeerBound(e channelPeerChange) {
 	}
 }
 
-func (tr *Channel[CI, R, P]) handlePeerUnbound(e channelPeerChange) {
+func (tr *Channel[CI, R]) handlePeerUnbound(e channelPeerChange) {
 	delete(tr.members, e.peerID)
 	for id, group := range tr.parked {
 		kept := group.streams[:0]
@@ -385,13 +375,13 @@ func (tr *Channel[CI, R, P]) handlePeerUnbound(e channelPeerChange) {
 	}
 }
 
-func (tr *Channel[CI, R, P]) disposeIfIdle(sess *session[CI, R]) {
+func (tr *Channel[CI, R]) disposeIfIdle(sess *session[CI, R]) {
 	if sess.idle() {
 		tr.disposeSession(sess.messageID, "all_peers_done")
 	}
 }
 
-func (tr *Channel[CI, R, P]) handlePublish(e channelPublish[CI, R]) {
+func (tr *Channel[CI, R]) handlePublish(e channelPublish[CI, R]) {
 	// Replacing a relay with a local publication must retire its attachment
 	// lifecycle before overwriting the session map entry.
 	tr.disposeSession(e.messageID, "replaced")
@@ -417,12 +407,8 @@ func (tr *Channel[CI, R, P]) handlePublish(e channelPublish[CI, R]) {
 // routing must be applied before pending chunks so that the strategy
 // knows the opener's inventory before deciding what to emit.
 // Called from within run(), so no locking needed.
-func (tr *Channel[CI, R, P]) createRelaySession(messageID MessageID, preambleBytes []byte, initialPeer identity.PeerID, initialRouting []byte) (*session[CI, R], error) {
-	p := tr.scheme.NewP()
-	if err := p.Unmarshal(preambleBytes); err != nil {
-		return nil, err
-	}
-	strat, err := tr.scheme.NewRelay(messageID, p)
+func (tr *Channel[CI, R]) createRelaySession(messageID MessageID, preambleBytes []byte, initialPeer identity.PeerID, initialRouting []byte) (*session[CI, R], error) {
+	strat, err := tr.scheme.NewRelay(messageID, preambleBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -454,7 +440,7 @@ func (tr *Channel[CI, R, P]) createRelaySession(messageID MessageID, preambleByt
 // maybeWatchVerified spawns a goroutine to forward the strategy's
 // Verified() results into the channel inbox as channelVerifyResult events.
 // If Verified() returns nil (no async verification), this is a no-op.
-func (tr *Channel[CI, R, P]) maybeWatchVerified(sess *session[CI, R]) {
+func (tr *Channel[CI, R]) maybeWatchVerified(sess *session[CI, R]) {
 	ch := sess.strategy.Verified()
 	if ch == nil {
 		return
@@ -467,15 +453,11 @@ func (tr *Channel[CI, R, P]) maybeWatchVerified(sess *session[CI, R]) {
 				if !ok {
 					return
 				}
-				chunkIDBytes, err := result.ChunkID.Marshal()
-				if err != nil {
-					continue
-				}
 				select {
-				case tr.inbox <- channelVerifyResult{
+				case tr.inbox <- channelVerifyResult[CI]{
 					messageID: msgID,
 					peerID:    result.Peer,
-					chunkID:   chunkIDBytes,
+					chunk:     result.ChunkID,
 					payload:   result.Data,
 					verdict:   result.Verdict,
 				}:
@@ -490,7 +472,7 @@ func (tr *Channel[CI, R, P]) maybeWatchVerified(sess *session[CI, R]) {
 	tr.watchWg.Go(verifyFn)
 }
 
-func (tr *Channel[CI, R, P]) disposeSession(messageID MessageID, reason string) {
+func (tr *Channel[CI, R]) disposeSession(messageID MessageID, reason string) {
 	sess, ok := tr.sessions[messageID]
 	if !ok {
 		return
@@ -513,7 +495,7 @@ func (tr *Channel[CI, R, P]) disposeSession(messageID MessageID, reason string) 
 	tr.engine.config.Observer.OnSessionDisposed(tr.id, messageID, reason)
 }
 
-func (tr *Channel[CI, R, P]) expireDue() {
+func (tr *Channel[CI, R]) expireDue() {
 	now := time.Now()
 	for mid, sess := range tr.sessions {
 		if now.Sub(sess.createdAt) >= activeSessionTTL {
@@ -533,8 +515,8 @@ func (tr *Channel[CI, R, P]) expireDue() {
 // drainInbox cancels chunk streams still buffered once tr.ctx has ended. It
 // runs after every session and watcher has stopped, so only peers and the
 // engine can still send. A producer whose send lands after the final poll
-// sees ch.ctx ended and cancels its own stream (see processChunk).
-func (tr *Channel[CI, R, P]) drainInbox() {
+// sees ch.ctx ended and cancels its own stream.
+func (tr *Channel[CI, R]) drainInbox() {
 	for {
 		select {
 		case evt := <-tr.inbox:
@@ -547,7 +529,7 @@ func (tr *Channel[CI, R, P]) drainInbox() {
 	}
 }
 
-func (tr *Channel[CI, R, P]) shutdown() {
+func (tr *Channel[CI, R]) shutdown() {
 	for _, sess := range tr.sessions {
 		sess.Close()
 	}

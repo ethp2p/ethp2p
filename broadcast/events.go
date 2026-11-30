@@ -31,22 +31,17 @@ type channelChunkStream struct {
 	stream ethp2p.ReceiveStream
 }
 
-// channelChunkData is posted by a read goroutine (spawned by session) after
-// reading chunk data from a stream. Routes back through the channel inbox.
-type channelChunkData struct {
+// channelChunkReadDone is posted by a read goroutine (spawned by session) when
+// an inbound chunk payload read completes, succeeds, or fails.
+type channelChunkReadDone[CI ChunkIdent] struct {
 	messageID MessageID
 	peerID    identity.PeerID
-	chunkID   []byte
+	chunk     CI
 	payload   []byte
+	ok        bool
 }
 
-// channelReadDone wakes the actor after a payload reader frees its slot.
-// A late completion may wake a replacement session; drainReads is idempotent.
-type channelReadDone struct {
-	messageID MessageID
-}
-
-func (channelReadDone) channelEvent() {}
+func (channelChunkReadDone[CI]) channelEvent() {}
 
 // channelExpiry is posted by a session's or parked group's deadline timer.
 type channelExpiry struct{}
@@ -113,10 +108,10 @@ type channelRoutingUpdate struct {
 	msg       *bcastpb.Sess_Update
 }
 
-type channelVerifyResult struct {
+type channelVerifyResult[CI ChunkIdent] struct {
 	messageID MessageID
 	peerID    identity.PeerID
-	chunkID   []byte
+	chunk     CI
 	payload   []byte
 	verdict   Verdict
 }
@@ -128,14 +123,13 @@ type channelDecoded struct {
 }
 
 func (channelChunkStream) channelEvent()       {}
-func (channelChunkData) channelEvent()         {}
 func (channelSessionOpen) channelEvent()       {}
 func (channelPeerChange) channelEvent()        {}
 func (channelChunkSent) channelEvent()         {}
 func (channelRoutingUpdate) channelEvent()     {}
 func (channelPeerReconstructed) channelEvent() {}
 func (channelPeerSessionEnded) channelEvent()  {}
-func (channelVerifyResult) channelEvent()      {}
+func (channelVerifyResult[CI]) channelEvent()  {}
 func (channelDecoded) channelEvent()           {}
 func (channelPublish[CI, R]) channelEvent()    {}
 

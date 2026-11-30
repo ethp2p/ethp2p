@@ -38,22 +38,28 @@ func DefaultConfig() Config {
 
 // NewScheme returns a Scheme factory that creates unified sessionStrategy
 // instances for the RS erasure code.
-func NewScheme(config Config) broadcast.Scheme[*ChunkIdent, *Bitmap, *Preamble] {
-	return broadcast.Scheme[*ChunkIdent, *Bitmap, *Preamble]{
-		NewOrigin: func(_ broadcast.MessageID, payload []byte) (broadcast.Strategy[*ChunkIdent, *Bitmap], *Preamble, error) {
+func NewScheme(config Config) broadcast.Scheme[*ChunkIdent, *Bitmap] {
+	return broadcast.Scheme[*ChunkIdent, *Bitmap]{
+		NewOrigin: func(_ broadcast.MessageID, payload []byte) (broadcast.Strategy[*ChunkIdent, *Bitmap], []byte, error) {
 			s, err := newOriginStrategy(&config, payload)
 			if err != nil {
 				return nil, nil, err
 			}
-			p := s.preamble
-			return s, &p, nil
+			preambleBytes, err := s.preamble.Marshal()
+			if err != nil {
+				return nil, nil, err
+			}
+			return s, preambleBytes, nil
 		},
-		NewRelay: func(_ broadcast.MessageID, p *Preamble) (broadcast.Strategy[*ChunkIdent, *Bitmap], error) {
-			return newRelayStrategy(&config, p)
+		NewRelay: func(_ broadcast.MessageID, preambleBytes []byte) (broadcast.Strategy[*ChunkIdent, *Bitmap], error) {
+			var p Preamble
+			if err := p.Unmarshal(preambleBytes); err != nil {
+				return nil, err
+			}
+			return newRelayStrategy(&config, &p)
 		},
 		NewCI: func() *ChunkIdent { return &ChunkIdent{} },
 		NewR:  func() *Bitmap { b := Bitmap{}; return &b },
-		NewP:  func() *Preamble { return &Preamble{} },
 	}
 }
 

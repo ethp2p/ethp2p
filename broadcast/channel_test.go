@@ -21,10 +21,10 @@ func TestChannelReceive(t *testing.T) {
 		engine := NewEngine(EngineConfig{})
 		defer engine.Close()
 
-		scheme := newMockSchemeWithFactories(nil, func(_ MessageID, _ *testPreamble) (Strategy[*testChunk, *testRouting], error) {
+		scheme := newMockSchemeWithFactories(nil, func(_ MessageID, _ []byte) (Strategy[*testChunk, *testRouting], error) {
 			return newDecodeOnTakeStrategy(), nil
 		})
-		channel, err := AttachChannel[*testChunk, *testRouting, *testPreamble](engine, "test-channel", scheme)
+		channel, err := AttachChannel[*testChunk, *testRouting](engine, "test-channel", scheme)
 		if err != nil {
 			t.Fatalf("AttachChannel failed: %v", err)
 		}
@@ -68,18 +68,18 @@ func TestChannelReceive(t *testing.T) {
 func TestChannelExpireDue(t *testing.T) {
 	tests := []struct {
 		name   string
-		setup  func(*Channel[*testChunk, *testRouting, *testPreamble]) *recordingReceiveStream
-		verify func(*testing.T, *Channel[*testChunk, *testRouting, *testPreamble], *recordingReceiveStream)
+		setup  func(*Channel[*testChunk, *testRouting]) *recordingReceiveStream
+		verify func(*testing.T, *Channel[*testChunk, *testRouting], *recordingReceiveStream)
 	}{
 		{
 			name: "backdated session is disposed",
-			setup: func(channel *Channel[*testChunk, *testRouting, *testPreamble]) *recordingReceiveStream {
+			setup: func(channel *Channel[*testChunk, *testRouting]) *recordingReceiveStream {
 				sess := channel.newSession("msg1", []byte("mock-header"), false, newMockStrategy())
 				sess.createdAt = time.Now().Add(-(activeSessionTTL + time.Second))
 				channel.sessions["msg1"] = sess
 				return nil
 			},
-			verify: func(t *testing.T, channel *Channel[*testChunk, *testRouting, *testPreamble], _ *recordingReceiveStream) {
+			verify: func(t *testing.T, channel *Channel[*testChunk, *testRouting], _ *recordingReceiveStream) {
 				if _, ok := channel.sessions["msg1"]; ok {
 					t.Fatal("stale session should have been disposed")
 				}
@@ -87,12 +87,12 @@ func TestChannelExpireDue(t *testing.T) {
 		},
 		{
 			name: "backdated parked group is dropped and streams cancelled",
-			setup: func(channel *Channel[*testChunk, *testRouting, *testPreamble]) *recordingReceiveStream {
+			setup: func(channel *Channel[*testChunk, *testRouting]) *recordingReceiveStream {
 				stream := &recordingReceiveStream{}
 				channel.parked["msg2"] = &parkedGroup{at: time.Now().Add(-(activeSessionTTL + time.Second)), streams: []channelChunkStream{{peerID: "peer1", stream: stream}}}
 				return stream
 			},
-			verify: func(t *testing.T, channel *Channel[*testChunk, *testRouting, *testPreamble], stream *recordingReceiveStream) {
+			verify: func(t *testing.T, channel *Channel[*testChunk, *testRouting], stream *recordingReceiveStream) {
 				if _, ok := channel.parked["msg2"]; ok {
 					t.Fatal("parked chunk group should have been removed")
 				}
@@ -122,7 +122,7 @@ func TestChannel_SessionExpiryTimerDisposesSession(t *testing.T) {
 		engine := NewEngine(EngineConfig{Observer: observer})
 		defer engine.Close()
 
-		channel, err := AttachChannel[*testChunk, *testRouting, *testPreamble](engine, "test-channel", newMockScheme())
+		channel, err := AttachChannel[*testChunk, *testRouting](engine, "test-channel", newMockScheme())
 		if err != nil {
 			t.Fatalf("AttachChannel failed: %v", err)
 		}
@@ -253,8 +253,8 @@ func TestChannelRoutesChunkWhileSessionOpenStalled(t *testing.T) {
 	_ = raw.out.Close()
 	inbox <- channelChunkStream{peerID: p.id, frame: &bcastpb.Chunk_Header{ObjectId: "message-0", ChunkId: []byte("id"), DataLength: 4}, stream: stream}
 	event := capacityTake(t, readInbox)
-	data, ok := event.(channelChunkData)
-	if !ok || string(data.payload) != "data" {
+	data, ok := event.(channelChunkReadDone[*testChunk])
+	if !ok || !data.ok || string(data.payload) != "data" {
 		t.Fatalf("chunk = %#v", event)
 	}
 	cancel()
@@ -268,7 +268,7 @@ func TestChannelRoutesChunkWhileSessionOpenStalled(t *testing.T) {
 
 func TestChannelRejectsFullParkedChunkQueueAsUnspecified(t *testing.T) {
 	const messageID MessageID = "msg-full"
-	channel := &Channel[*testChunk, *testRouting, *testPreamble]{
+	channel := &Channel[*testChunk, *testRouting]{
 		parked: map[MessageID]*parkedGroup{
 			messageID: {streams: make([]channelChunkStream, maxParkedChunks)},
 		},
@@ -290,8 +290,7 @@ func TestChunkStreamsCancelledOnPeerUnbind(t *testing.T) {
 	tr.parked = make(map[MessageID]*parkedGroup)
 	tr.sessions = make(map[MessageID]*session[*testChunk, *testRouting])
 	sess := tr.newSession("queued", nil, false, newMockStrategy())
-	sess.readSem = make(chan struct{}, 1)
-	sess.readSem <- struct{}{}
+	sess.activeReads = maxConcurrentReads
 	tr.sessions["queued"] = sess
 	defer sess.Close()
 	f := newOutcomeFixture(t)

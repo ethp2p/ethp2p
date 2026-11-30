@@ -60,14 +60,13 @@ func TestHandshakeOver16KiBIsAccepted(t *testing.T) {
 func TestOpeningsBeforeHandshakeAreProcessedAfterIt(t *testing.T) {
 	relay := make(chan []byte, 1)
 	r := newRawBroadcastPeer(t, func(e *Engine) {
-		if _, err := AttachChannel(e, "c", Scheme[*testChunk, *testRouting, *testPreamble]{
-			NewRelay: func(_ MessageID, p *testPreamble) (Strategy[*testChunk, *testRouting], error) {
-				relay <- []byte(*p)
+		if _, err := AttachChannel(e, "c", Scheme[*testChunk, *testRouting]{
+			NewRelay: func(_ MessageID, p []byte) (Strategy[*testChunk, *testRouting], error) {
+				relay <- append([]byte(nil), p...)
 				return newMockStrategy(), nil
 			},
 			NewCI: func() *testChunk { return &testChunk{} },
 			NewR:  func() *testRouting { return &testRouting{} },
-			NewP:  func() *testPreamble { return &testPreamble{} },
 		}); err != nil {
 			t.Fatal(err)
 		}

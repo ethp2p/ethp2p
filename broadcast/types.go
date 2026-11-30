@@ -29,7 +29,7 @@ func (d *DedupCancel) Cancel() {
 //
 // Generic code cannot construct new instances from a type parameter alone (the
 // zero value of pointer types is nil), so Scheme provides factory functions
-// (NewCI, NewR, NewP) for allocation in generic contexts.
+// (NewCI, NewR) for allocation in generic contexts.
 type Wire interface {
 	Marshal() ([]byte, error)
 	Unmarshal([]byte) error
@@ -277,12 +277,12 @@ type Strategy[CI ChunkIdent, R Wire] interface {
 }
 
 // Scheme is a per-channel factory for creating Strategy instances.
-type Scheme[CI ChunkIdent, R Wire, P Wire] struct {
-	NewOrigin func(MessageID, []byte) (Strategy[CI, R], P, error)
-	NewRelay  func(MessageID, P) (Strategy[CI, R], error)
+// Preambles are serialized by NewOrigin and decoded by NewRelay as raw bytes.
+type Scheme[CI ChunkIdent, R Wire] struct {
+	NewOrigin func(MessageID, []byte) (Strategy[CI, R], []byte, error)
+	NewRelay  func(MessageID, []byte) (Strategy[CI, R], error)
 	NewCI     func() CI
 	NewR      func() R
-	NewP      func() P
 }
 
 // ChunkDispatch directs a chunk to a specific peer. The session
