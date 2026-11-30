@@ -14,6 +14,7 @@ import (
 	"github.com/ethp2p/ethp2p/transport/transporttest"
 	"github.com/ethp2p/ethp2p/wire"
 	"github.com/libp2p/go-libp2p/p2p/transport/quicreuse"
+	"github.com/quic-go/quic-go"
 )
 
 // Test protocols; the raw endpoint in testPair.connect announces all three.
@@ -150,7 +151,7 @@ func awaitPeer(t *testing.T, r *Registration) *Peer {
 	return peer
 }
 
-func awaitUniStream(t *testing.T, p *Peer) ReceiveStream {
+func awaitUniStream(t *testing.T, p *Peer) *quic.ReceiveStream {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), testTimeout)
 	defer cancel()
@@ -161,7 +162,7 @@ func awaitUniStream(t *testing.T, p *Peer) ReceiveStream {
 	return s
 }
 
-func awaitBidiStream(t *testing.T, p *Peer) Stream {
+func awaitBidiStream(t *testing.T, p *Peer) *quic.Stream {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), testTimeout)
 	defer cancel()

@@ -243,7 +243,7 @@ func TestStatsTotalsPreserveClosedTraffic(t *testing.T) {
 		t.Fatal(err)
 	}
 	in := awaitUniStream(t, rp)
-	in.CancelRead(wire.Unspecified)
+	CancelRead(in, wire.Unspecified)
 
 	activeStats := left.Stats()
 	if len(activeStats.Connections) != 1 {

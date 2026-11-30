@@ -122,9 +122,8 @@ func TestPeerCloseKeepsOtherProtocol(t *testing.T) {
 	}
 	_ = closed.SetReadDeadline(time.Now().Add(testTimeout))
 	_, err = closed.Read(make([]byte, 1))
-	reset, ok := errors.AsType[*quic.StreamError](err)
-	if !ok || uint64(reset.ErrorCode) != wire.UnsupportedProtocol.Wire() {
-		t.Fatalf("closed handle read = %v, want wire %d", err, wire.UnsupportedProtocol.Wire())
+	if code, ok := ResetCode(err); !ok || code != wire.UnsupportedProtocol {
+		t.Fatalf("closed handle read = (%s, %v; %v), want %s", code, ok, err, wire.UnsupportedProtocol)
 	}
 
 	// The remote handle does not end: no stack message announces local closure.

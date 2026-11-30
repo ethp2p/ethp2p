@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"sync"
 	"time"
@@ -17,6 +18,39 @@ import (
 	"github.com/ethp2p/ethp2p/wire"
 	"github.com/quic-go/quic-go"
 )
+
+// CancelRead aborts the receive side of s with code.
+func CancelRead(s interface{ CancelRead(quic.StreamErrorCode) }, code wire.Code) {
+	s.CancelRead(quic.StreamErrorCode(code.Wire()))
+}
+
+// CancelWrite aborts the send side of s with code.
+func CancelWrite(s interface{ CancelWrite(quic.StreamErrorCode) }, code wire.Code) {
+	s.CancelWrite(quic.StreamErrorCode(code.Wire()))
+}
+
+// ResetCode extracts the wire code from a QUIC stream reset error.
+func ResetCode(err error) (wire.Code, bool) {
+	se, ok := errors.AsType[*quic.StreamError](err)
+	if !ok {
+		return wire.Unspecified, false
+	}
+	return wire.ParseCode(uint64(se.ErrorCode)), true
+}
+
+func cancelBidi(s *quic.Stream, code wire.Code) {
+	CancelRead(s, code)
+	CancelWrite(s, code)
+}
+
+func resetStreams(uni []*quic.ReceiveStream, bidi []*quic.Stream, code wire.Code) {
+	for _, s := range uni {
+		CancelRead(s, code)
+	}
+	for _, s := range bidi {
+		cancelBidi(s, code)
+	}
+}
 
 // Registration is Level 2 of the three-level Go stdlib Accept model ([Stack] ->
 // [Registration] -> [Peer]), analogous to net.Listener for one protocol's
@@ -115,14 +149,13 @@ func (p *Peer) Record() *enr.Record { return p.pc.record.Load() }
 // (or local close code) as its cause.
 func (p *Peer) Context() context.Context { return p.ctx }
 
-func acceptPeerStream[Raw, Out any](
+func acceptPeerStream[S any](
 	ctx context.Context,
 	p *Peer,
-	q *queue.Queue[Raw],
-	cancel func(Raw),
-	wrap func(Raw) Out,
-) (Out, error) {
-	var zero Out
+	q *queue.Queue[S],
+	cancel func(S),
+) (S, error) {
+	var zero S
 	if p.ctx.Err() != nil {
 		return zero, context.Cause(p.ctx)
 	}
@@ -142,33 +175,31 @@ func acceptPeerStream[Raw, Out any](
 		cancel(s)
 		return zero, context.Cause(p.ctx)
 	}
-	return wrap(s), nil
+	return s, nil
 }
 
 // AcceptUniStream blocks until the next inbound unidirectional stream routed to
 // this protocol is available, the handle closes (returning its close cause,
 // e.g. [*transport.ConnClosedError]), or ctx ends.
-func (p *Peer) AcceptUniStream(ctx context.Context) (ReceiveStream, error) {
+func (p *Peer) AcceptUniStream(ctx context.Context) (*quic.ReceiveStream, error) {
 	return acceptPeerStream(ctx, p, p.uniQ, func(s *quic.ReceiveStream) {
-		s.CancelRead(streamCode(wire.Closing))
-	}, func(s *quic.ReceiveStream) ReceiveStream {
-		return wrapRecvStream(s)
+		CancelRead(s, wire.Closing)
 	})
 }
 
 // AcceptStream blocks until the next inbound bidirectional stream routed to
 // this protocol is available, the handle closes (returning its close cause,
 // e.g. [*transport.ConnClosedError]), or ctx ends.
-func (p *Peer) AcceptStream(ctx context.Context) (Stream, error) {
+func (p *Peer) AcceptStream(ctx context.Context) (*quic.Stream, error) {
 	return acceptPeerStream(ctx, p, p.bidiQ, func(s *quic.Stream) {
-		cancelReceived(s, wire.Closing)
-	}, wrapBidiStream)
+		cancelBidi(s, wire.Closing)
+	})
 }
 
 // OpenUniStream opens a unidirectional stream for the handle's protocol and
 // writes its stream header. On success, the caller owns the stream and must
-// close or cancel it.
-func (p *Peer) OpenUniStream(ctx context.Context) (SendStream, error) {
+// close or cancel it with [CancelWrite].
+func (p *Peer) OpenUniStream(ctx context.Context) (*quic.SendStream, error) {
 	if p.ctx.Err() != nil {
 		return nil, context.Cause(p.ctx)
 	}
@@ -181,16 +212,16 @@ func (p *Peer) OpenUniStream(ctx context.Context) (SendStream, error) {
 		}
 		return nil, err
 	}
-	wrapped := wrapSendStream(raw)
-	if err := p.writeStreamHeader(bound, wrapped, raw); err != nil {
+	err = p.writeStreamHeader(bound, raw.SetWriteDeadline, func(c wire.Code) { CancelWrite(raw, c) }, raw)
+	if err != nil {
 		return nil, err
 	}
-	return wrapped, nil
+	return raw, nil
 }
 
 // OpenStream opens a bidirectional stream like OpenUniStream. On success, the
-// caller owns the stream and must close or cancel each side with a code.
-func (p *Peer) OpenStream(ctx context.Context) (Stream, error) {
+// caller owns the stream and must close or cancel each side.
+func (p *Peer) OpenStream(ctx context.Context) (*quic.Stream, error) {
 	if p.ctx.Err() != nil {
 		return nil, context.Cause(p.ctx)
 	}
@@ -203,25 +234,27 @@ func (p *Peer) OpenStream(ctx context.Context) (Stream, error) {
 		}
 		return nil, err
 	}
-	if err := p.writeStreamHeader(bound, streamWriteCanceller{raw}, raw); err != nil {
+	err = p.writeStreamHeader(bound, raw.SetWriteDeadline, func(c wire.Code) { cancelBidi(raw, c) }, raw)
+	if err != nil {
 		return nil, err
 	}
-	return wrapBidiStream(raw), nil
+	return raw, nil
 }
 
-type headerWriter interface {
-	Write([]byte) (int, error)
-}
-
-func (p *Peer) writeStreamHeader(bound context.Context, wc streamio.WriteCanceller, w headerWriter) error {
-	err := streamio.WithWrite(bound, wc, 0, func(cause error) wire.Code {
-		return wire.TimeoutOr(cause, wire.Unspecified)
+func (p *Peer) writeStreamHeader(
+	bound context.Context,
+	setDeadline func(time.Time) error,
+	cancelStream func(wire.Code),
+	w io.Writer,
+) error {
+	err := streamio.Do(bound, 0, setDeadline, func(cause error) {
+		cancelStream(wire.TimeoutOr(cause, wire.Unspecified))
 	}, func() error {
 		return wire.WriteHeader(w, p.protocol.id)
 	})
 	if err != nil {
 		if bound.Err() == nil {
-			wc.CancelWrite(wire.TimeoutOr(err, wire.Unspecified))
+			cancelStream(wire.TimeoutOr(err, wire.Unspecified))
 		}
 		if p.ctx.Err() != nil {
 			return context.Cause(p.ctx)
@@ -229,35 +262,20 @@ func (p *Peer) writeStreamHeader(bound context.Context, wc streamio.WriteCancell
 		return err
 	}
 	if p.ctx.Err() != nil {
-		wc.CancelWrite(wire.Unspecified)
+		cancelStream(wire.Unspecified)
 		return context.Cause(p.ctx)
 	}
 	return nil
 }
 
-type streamWriteCanceller struct{ s *quic.Stream }
-
-func (c streamWriteCanceller) SetWriteDeadline(t time.Time) error {
-	return c.s.SetWriteDeadline(t)
-}
-
-func (c streamWriteCanceller) CancelWrite(code wire.Code) {
-	cancelReceived(c.s, code)
-}
-
-func (p *Peer) teardown(code wire.Code, remote bool, resetCode wire.Code) bool {
-	var ran bool
+func (p *Peer) closeState(code wire.Code, remote bool) (ran bool, uni []*quic.ReceiveStream, bidi []*quic.Stream) {
 	p.closeOnce.Do(func() {
 		ran = true
 		p.cancel(&transport.ConnClosedError{Code: code, Remote: remote})
-		for _, s := range p.uniQ.Close() {
-			s.CancelRead(streamCode(resetCode))
-		}
-		for _, s := range p.bidiQ.Close() {
-			cancelReceived(s, resetCode)
-		}
+		uni = p.uniQ.Close()
+		bidi = p.bidiQ.Close()
 	})
-	return ran
+	return ran, uni, bidi
 }
 
 // Close ends this handle: queued streams are reset with
@@ -265,9 +283,12 @@ func (p *Peer) teardown(code wire.Code, remote bool, resetCode wire.Code) bool {
 // keep using the connection. When no protocol holds the connection, the stack
 // closes it with wire.NoSharedProtocols. Idempotent.
 func (p *Peer) Close(code wire.Code) {
-	if p.teardown(code, false, wire.UnsupportedProtocol) {
-		if p.pc.active.Add(-1) == 0 {
-			p.pc.stack.evictAndTeardown(p.pc, wire.NoSharedProtocols, true)
-		}
+	ran, uni, bidi := p.closeState(code, false)
+	if !ran {
+		return
+	}
+	resetStreams(uni, bidi, wire.UnsupportedProtocol)
+	if p.pc.active.Add(-1) == 0 {
+		p.pc.stack.evictAndTeardown(p.pc, wire.NoSharedProtocols, true)
 	}
 }

@@ -138,7 +138,7 @@ func TestConnectRecordsAndSnapshot(t *testing.T) {
 	_, _ = out.Write([]byte("traffic"))
 	_ = out.Close()
 	s := awaitUniStream(t, rp)
-	s.CancelRead(wire.Refused)
+	CancelRead(s, wire.Refused)
 	sent, received := left.Stats().Totals()
 	if sent == 0 || received == 0 {
 		t.Fatalf("traffic %d %d", sent, received)
@@ -235,32 +235,28 @@ func blackholeRecord(t *testing.T, e *transporttest.Endpoint) *enr.Record {
 	return rec
 }
 
-// Disconnect while the dial is still connecting, before any handshake, ends
-// Dial with ErrDisconnected at once rather than when the dial times out.
-func TestDisconnectAbandonsDialInFlight(t *testing.T) {
+// Cancelling Dial's context while connecting leaves no connection behind.
+func TestDialContextCancellationAbortsDial(t *testing.T) {
 	a, b := transporttest.NewEndpoint(t), transporttest.NewEndpoint(t)
 	left := newTestStack(t, a)
 	registerTestProtocol(t, left, 1)
 	startTestStack(t, left)
-	id := b.Endpoint.PeerID()
 	hole := blackholeRecord(t, b)
+	dialCtx, cancel := context.WithCancel(t.Context())
 	errs := make(chan error, 1)
-	go func() { errs <- left.Dial(t.Context(), hole) }()
-	waitFor(t, func() bool {
-		left.mu.Lock()
-		defer left.mu.Unlock()
-		return len(left.handshaking[id]) > 0
-	})
-	if err := left.Disconnect(id); err != nil {
-		t.Fatal(err)
-	}
+	go func() { errs <- left.Dial(dialCtx, hole) }()
+	time.Sleep(20 * time.Millisecond)
+	cancel()
 	select {
 	case err := <-errs:
-		if !errors.Is(err, ErrDisconnected) {
-			t.Fatalf("Dial = %v, want ErrDisconnected", err)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Dial = %v, want context.Canceled", err)
 		}
 	case <-time.After(time.Second):
-		t.Fatal("Dial still dialing after Disconnect")
+		t.Fatal("Dial still dialing after context cancellation")
+	}
+	if infos := left.Stats().Connections; len(infos) != 0 {
+		t.Fatalf("cancelled dial admitted: %+v", infos)
 	}
 }
 
@@ -287,16 +283,16 @@ func TestSimultaneousConnectConverges(t *testing.T) {
 	})
 }
 
-// Disconnect during a dial whose handshake is still waiting on the peer ends
-// Dial with ErrDisconnected and leaves no connection behind.
-func TestDisconnectAbandonsDial(t *testing.T) {
+// Cancelling Dial's context mid-HELLO stops Dial and leaves no connection behind.
+func TestDialContextCancellationDuringHandshake(t *testing.T) {
 	a, b := transporttest.NewEndpoint(t), transporttest.NewEndpoint(t)
 	left := newTestStack(t, a)
 	registerTestProtocol(t, left, 1)
 	startTestStack(t, left)
 	// b runs no stack, so left's handshake waits for a HELLO that never comes.
+	dialCtx, cancelDial := context.WithCancel(t.Context())
 	errs := make(chan error, 1)
-	go func() { errs <- left.Dial(t.Context(), b.Record(t, 1)) }()
+	go func() { errs <- left.Dial(dialCtx, b.Record(t, 1)) }()
 	ctx, cancel := context.WithTimeout(t.Context(), testTimeout)
 	defer cancel()
 	conn, err := b.Eth.Accept(ctx)
@@ -311,18 +307,17 @@ func TestDisconnectAbandonsDial(t *testing.T) {
 	if _, err := control.ReadHello(in); err != nil {
 		t.Fatal(err)
 	}
-	if err := left.Disconnect(b.Endpoint.PeerID()); err != nil {
-		t.Fatal(err)
-	}
-	if err := <-errs; !errors.Is(err, ErrDisconnected) {
-		t.Fatalf("Dial = %v, want ErrDisconnected", err)
+	cancelDial()
+	if err := <-errs; !errors.Is(err, context.Canceled) {
+		t.Fatalf("Dial = %v, want context.Canceled", err)
 	}
 	if infos := left.Stats().Connections; len(infos) != 0 {
 		t.Fatalf("abandoned dial admitted: %+v", infos)
 	}
 }
 
-func TestDisconnectBeforeAdmission(t *testing.T) {
+// Disconnect applies only to admitted peers; Stack.Close aborts undecided PendingConns.
+func TestStackCloseAbortsPendingAndDisconnectRequiresAdmitted(t *testing.T) {
 	a, b := transporttest.NewEndpoint(t), transporttest.NewEndpoint(t)
 	keepLibp2p(t, a)
 	keepLibp2p(t, b)
@@ -337,7 +332,6 @@ func TestDisconnectBeforeAdmission(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), testTimeout)
 	defer cancel()
 
-	// right dials left; left runs Accept directly so we hold PendingConn before Admit.
 	dialErr := make(chan error, 1)
 	go func() { dialErr <- right.Dial(ctx, a.Record(t, 1)) }()
 	pending, err := left.Accept(ctx)
@@ -348,26 +342,28 @@ func TestDisconnectBeforeAdmission(t *testing.T) {
 		t.Fatalf("right Dial: %v", err)
 	}
 	rightPeer := awaitPeer(t, rightProt)
-	id := b.Endpoint.PeerID()
-	if err := left.Disconnect(id); err != nil {
+	// Disconnect for an unknown or merely pending peer is a no-op.
+	if err := left.Disconnect("unknown"); err != nil {
 		t.Fatal(err)
 	}
-	if err := pending.Admit(); !errors.Is(err, ErrDisconnected) {
-		t.Fatalf("Admit after Disconnect = %v, want ErrDisconnected", err)
+	if err := left.Disconnect(b.Endpoint.PeerID()); err != nil {
+		t.Fatal(err)
+	}
+	if err := left.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := pending.Admit(); !errors.Is(err, ErrStackClosed) {
+		t.Fatalf("Admit after Close = %v, want ErrStackClosed", err)
 	}
 	awaitPeerDown(t, rightPeer, wire.Closing)
 	if infos := left.Stats().Connections; len(infos) != 0 {
 		t.Fatalf("stale admission committed: %+v", infos)
 	}
 	assertNoPeer(t, prot)
-	if err := left.Disconnect("unknown"); err != nil {
-		t.Fatal(err)
-	}
 }
 
-// An inbound connection still in its handshake belongs to Disconnect: it is
-// released with Closing, and a HELLO sent afterwards admits nothing.
-func TestDisconnectCancelsPendingInbound(t *testing.T) {
+// Stack.Close aborts an inbound connection still waiting in control.Handshake.
+func TestStackCloseCancelsPendingInboundHandshake(t *testing.T) {
 	a, b := transporttest.NewEndpoint(t), transporttest.NewEndpoint(t)
 	// Retain libp2p so the physical connection stays open until GOAWAY is read.
 	keepLibp2p(t, a)
@@ -381,7 +377,6 @@ func TestDisconnectCancelsPendingInbound(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// left's HELLO arrives once the handshake has begun.
 	in, err := conn.AcceptUniStream(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -389,20 +384,12 @@ func TestDisconnectCancelsPendingInbound(t *testing.T) {
 	if _, err := control.ReadHello(in); err != nil {
 		t.Fatal(err)
 	}
-	if err := left.Disconnect(b.Endpoint.PeerID()); err != nil {
+	if err := left.Close(); err != nil {
 		t.Fatal(err)
-	}
-	// The late HELLO either fails to write or is ignored.
-	hello, err := control.HelloBytes([]wire.Protocol{1}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if out, err := conn.OpenUniStream(ctx); err == nil {
-		_, _ = out.Write(hello)
 	}
 	assertRawGoAway(t, in, wire.Closing)
 	if infos := left.Stats().Connections; len(infos) != 0 {
-		t.Fatalf("disconnected peer admitted: %+v", infos)
+		t.Fatalf("closed stack admitted peer: %+v", infos)
 	}
 	assertNoPeer(t, prot)
 }

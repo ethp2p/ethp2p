@@ -388,7 +388,7 @@ func TestControlHelloWriteFailureClosesConnection(t *testing.T) {
 	// while the peer's one-byte window stays exhausted. STOP_SENDING must
 	// therefore fail the pending write and release the connection before its deadline.
 	p := startRawControlPeerWith(t, true, &quic.Config{InitialStreamReceiveWindow: 1, MaxStreamReceiveWindow: 1}, false, 1023)
-	p.stackControl.CancelRead(streamCode(wire.Refused))
+	CancelRead(p.stackControl, wire.Refused)
 	assertRawReadCancel(t, p.out, wire.Closing)
 	p.assertNoEvent(t)
 }

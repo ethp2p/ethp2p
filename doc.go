@@ -1,7 +1,7 @@
 // Package ethp2p runs ethp2p protocols over an authenticated QUIC transport:
 // it registers protocols, exchanges control handshakes, routes incoming stream
-// headers, and delivers peers and streams using Go's standard blocking Accept
-// idiom at every boundary.
+// headers, and delivers peers and raw QUIC streams using Go's standard blocking
+// Accept idiom at every boundary.
 //
 // # Three-level Go stdlib Accept model
 //
@@ -19,14 +19,14 @@
 //     protocol. [Registration.AcceptPeer] delivers shared [*Peer] handles,
 //     skipping peers that dropped before acceptance.
 //   - Level 3 — [Peer] (like quic.Conn scoped to one protocol):
-//     [Peer.AcceptUniStream] and [Peer.AcceptStream] deliver inbound streams
-//     whose headers matched the protocol; [Peer.OpenUniStream] and
-//     [Peer.OpenStream] open streams and write headers; [Peer.Close] stops
-//     serving that protocol to the peer.
+//     [Peer.AcceptUniStream] and [Peer.AcceptStream] deliver inbound QUIC
+//     streams whose headers matched the protocol; [Peer.OpenUniStream] and
+//     [Peer.OpenStream] open QUIC streams and write headers; [Peer.Close]
+//     stops serving that protocol to the peer.
 //
 // The core [Stack] is passive: it spawns no accept loop and performs no
 // autonomous dialing or retries. The application drives admission and dial
-// policy directly (or uses opt-in utilities like Serve and Dialer).
+// policy directly (or uses [Serve]).
 //
 // The underlying connection layer (QUIC, TLS, optional libp2p coexistence) lives
 // in package transport.
@@ -58,13 +58,13 @@
 // Start builds the HELLO every connection sends from the sorted numbers of all
 // registered protocols plus the local ENR; it may be called once.
 //
-// [Stack.Close] aborts in-flight handshakes and pending connections, closes
-// every admitted connection with wire.Closing, closes all [Registration] peer
-// queues, and waits for every stack goroutine. It returns after every
-// connection the stack admitted has been released, and never closes the
-// endpoint or the socket. Shut down in this order: cancel application loops
-// (Accept / Serve / protocol workers), Stack.Close, any libp2p host, the
-// transport endpoint, and the packet connection.
+// [Stack.Close] aborts undecided pending connections, closes every admitted
+// connection with wire.Closing, closes all [Registration] peer queues, and
+// waits for every stack goroutine. It returns after every connection the stack
+// admitted has been released, and never closes the endpoint or the socket.
+// Shut down in this order: cancel application loops (Accept / Serve / protocol
+// workers), Stack.Close, any libp2p host, the transport endpoint, and the
+// packet connection.
 //
 // # Connecting and admission
 //
@@ -74,19 +74,18 @@
 // returns nil when the peer has an active connection at the end, including one
 // that beat the attempt under the duplicate rule. A peer that speaks only
 // libp2p yields transport.ErrDialLegacyPeer and stops trying remaining
-// endpoints. Otherwise Dial returns the joined dial and rejection errors, or
-// [ErrDisconnected] if [Stack.Disconnect] abandoned the attempt.
+// endpoints. Otherwise Dial returns the joined dial and rejection errors.
 //
 // Dialed and accepted connections pass the same phases in order: QUIC/TLS
 // handshake, control HELLO exchange (within HELLO_TIMEOUT), record identity
-// check, at least one shared protocol besides control, open stack, non-aborted
-// attempt, and the duplicate rule. Inbound connections return [*PendingConn]
-// right after protocol validation so the application can inspect PeerID,
-// Record, and shared Protocols before admitting.
+// check, at least one shared protocol besides control, open stack, and the
+// duplicate rule. Inbound connections return [*PendingConn] right after
+// protocol validation so the application can inspect PeerID, Record, and shared
+// Protocols before admitting.
 //
-// [Stack.Disconnect] aborts any in-flight handshake or pending connection for
-// the peer, closes its admitted connection with wire.Closing, and returns once
-// the connection is released. It is not a ban: the peer can reconnect later.
+// [Stack.Disconnect] closes any admitted connection for the peer with
+// wire.Closing and returns once it is released. It is a no-op for unknown or
+// non-admitted peers, and is not a ban: the peer can reconnect later.
 //
 // # Peer handles and streams
 //
@@ -98,9 +97,8 @@
 // closes the connection with wire.NoSharedProtocols once no protocol holds it.
 // Streams already accepted stay the caller's.
 //
-// Streams never cancel themselves. Read, Write, and Close return their error
-// and leave every side open, so a timed-out stream can have its deadline
-// extended and be used again. The caller must close or cancel each side it
-// abandons, including after decode and I/O errors. Read returns a peer's reset
-// as a [ResetError]; Write returns the transport's error unchanged.
+// Returned streams are raw *quic.SendStream, *quic.ReceiveStream, and
+// *quic.Stream values; Read, Write, and Close never cancel a side on their own.
+// Use [CancelRead], [CancelWrite], and [ResetCode] to map between [wire.Code]
+// and QUIC stream error codes.
 package ethp2p

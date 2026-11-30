@@ -25,9 +25,15 @@ const (
 	bidiDir = 1
 )
 
+type receivedStream interface {
+	Read([]byte) (int, error)
+	CancelRead(quic.StreamErrorCode)
+	SetReadDeadline(time.Time) error
+}
+
 // peerConn is a single-use linear connection object (new -> admitted -> closed).
 // Connections are never hot-swapped or reused across reconnects: replacement
-// tears down old's handles strictly before publishing new's handles.
+// closes old handles strictly before publishing new handles under Stack.mu.
 type peerConn struct {
 	id       ConnID
 	peerID   identity.PeerID
@@ -65,67 +71,76 @@ func (pc *peerConn) updateRecord(rec *enr.Record) {
 	}
 }
 
+func (pc *peerConn) closeHandlesLocked(code wire.Code, remote bool) (uni []*quic.ReceiveStream, bidi []*quic.Stream) {
+	pc.cancel()
+	for _, peer := range pc.handles {
+		if ran, u, b := peer.closeState(code, remote); ran {
+			uni = append(uni, u...)
+			bidi = append(bidi, b...)
+		}
+	}
+	return uni, bidi
+}
+
 func (s *Stack) admit(
-	hs *handshake,
+	pending *PendingConn,
+	id identity.PeerID,
 	ctl *control.Session,
 	helloRec *enr.Record,
 	shared []*Registration,
 	dialRec *enr.Record,
 ) error {
-	id := hs.id
 	conn := ctl.Conn()
 
-	unlock := s.lockPeer(id)
-	defer unlock()
-
 	s.mu.Lock()
-	s.removeHandshakeLocked(hs)
-	aborted := hs.aborted
-	hs.ctl = nil
+	if pending != nil {
+		if _, ok := s.pending[pending]; !ok {
+			closed := s.state == stateClosed
+			s.mu.Unlock()
+			if closed {
+				return ErrStackClosed
+			}
+			return errors.New("pending connection already decided")
+		}
+		delete(s.pending, pending)
+	}
 	if s.state == stateClosed {
 		s.mu.Unlock()
-		if !aborted {
-			ctl.Close(wire.Closing, true)
-		}
+		ctl.Close(wire.Closing, true)
 		return ErrStackClosed
-	}
-	if aborted {
-		s.mu.Unlock()
-		return ErrDisconnected
 	}
 
 	old := s.peers[id]
+	var (
+		prevRec  *enr.Record
+		oldUni   []*quic.ReceiveStream
+		oldBidi  []*quic.Stream
+		replaced *peerConn
+	)
 	if old != nil {
-		if old.outbound != conn.Outbound() {
+		if old.outbound != conn.Outbound() && conn.Outbound() != (s.transport.PeerID() < id) {
 			// Opposite directions: keep the connection dialed by the lower peer ID.
-			wantOutbound := s.transport.PeerID() < id
-			if conn.Outbound() != wantOutbound {
-				old.updateRecord(dialRec)
-				old.updateRecord(helloRec)
-				s.mu.Unlock()
-				s.reject(ctl, wire.Duplicate)
-				return nil
-			}
+			old.updateRecord(dialRec)
+			old.updateRecord(helloRec)
+			s.mu.Unlock()
+			s.reject(ctl, wire.Duplicate)
+			return nil
 		}
+		sent, recv := old.conn.ConnectionStats()
+		s.sent += sent
+		s.received += recv
 		delete(s.peers, id)
-		s.closingConns[old.conn] = struct{}{}
-		s.wg.Add(1)
-	}
-	s.mu.Unlock()
-
-	var prevRec *enr.Record
-	if old != nil {
 		prevRec = old.record.Load()
-		// Close all handles on old strictly before publishing new to Registrations.
-		old.teardownHandles(wire.Duplicate, false, wire.Closing)
-		go func() {
-			defer s.wg.Done()
-			s.finishCloseConn(old, wire.Duplicate, true, nil)
-		}()
+		// Close old's handles strictly before pushing new's to Registrations.
+		oldUni, oldBidi = old.closeHandlesLocked(wire.Duplicate, false)
+		replaced = old
+		s.wg.Add(1)
 	}
 
 	connCtx, connCancel := context.WithCancel(context.Background())
+	s.nextID++
 	pc := &peerConn{
+		id:       s.nextID,
 		peerID:   id,
 		outbound: conn.Outbound(),
 		since:    time.Now(),
@@ -160,28 +175,6 @@ func (s *Stack) admit(
 	}
 	pc.active.Store(int32(len(pc.handles)))
 
-	s.mu.Lock()
-	if s.state == stateClosed || hs.aborted {
-		abortedNow := hs.aborted
-		closedNow := s.state == stateClosed
-		s.mu.Unlock()
-		connCancel()
-		pc.teardownHandles(wire.Closing, false, wire.Closing)
-		if !abortedNow {
-			if closedNow {
-				ctl.Close(wire.Closing, true)
-			} else {
-				s.reject(ctl, wire.Closing)
-			}
-		}
-		if closedNow {
-			return ErrStackClosed
-		}
-		return ErrDisconnected
-	}
-
-	s.nextID++
-	pc.id = s.nextID
 	s.peers[id] = pc
 	s.wg.Go(pc.watchGoAway)
 	s.wg.Go(pc.watchConnClose)
@@ -195,61 +188,41 @@ func (s *Stack) admit(
 			return p.bidiQ.Push(st)
 		})
 	})
-	s.mu.Unlock()
-
-	// Publish to registrations while still holding peerGate so no replacement
-	// teardown or subsequent peer can interleave out of order.
 	for _, peer := range pc.handles {
 		if !peer.protocol.peers.Push(peer) {
-			peer.teardown(wire.Closing, false, wire.Closing)
+			// Defensive: Registrations only close during Stack.Close, which is guarded above.
+			_, u, b := peer.closeState(wire.Closing, false)
+			oldUni = append(oldUni, u...)
+			oldBidi = append(oldBidi, b...)
 		}
+	}
+	s.mu.Unlock()
+
+	resetStreams(oldUni, oldBidi, wire.Closing)
+	if replaced != nil {
+		go func() {
+			defer s.wg.Done()
+			replaced.ctl.Close(wire.Duplicate, true)
+		}()
 	}
 	return nil
 }
 
-func (pc *peerConn) teardownHandles(code wire.Code, remote bool, resetCode wire.Code) {
-	pc.cancel()
-	for _, peer := range pc.handles {
-		peer.teardown(code, remote, resetCode)
-	}
-}
-
 func (s *Stack) evictAndTeardown(pc *peerConn, code wire.Code, goAway bool) {
-	unlock := s.lockPeer(pc.peerID)
-
 	s.mu.Lock()
 	if s.state == stateClosed || s.peers[pc.peerID] != pc {
 		s.mu.Unlock()
-		unlock()
 		return
 	}
+	sent, recv := pc.conn.ConnectionStats()
+	s.sent += sent
+	s.received += recv
 	delete(s.peers, pc.peerID)
-	s.closingConns[pc.conn] = struct{}{}
-	s.wg.Add(1)
+	uni, bidi := pc.closeHandlesLocked(code, !goAway)
+	s.wg.Go(func() { pc.ctl.Close(code, goAway) })
 	s.mu.Unlock()
 
-	pc.teardownHandles(code, !goAway, wire.Closing)
-	unlock()
-
-	go func() {
-		defer s.wg.Done()
-		s.finishCloseConn(pc, code, goAway, nil)
-	}()
-}
-
-func (s *Stack) finishCloseConn(pc *peerConn, code wire.Code, goAway bool, done chan<- struct{}) {
-	pc.ctl.Close(code, goAway)
-	s.mu.Lock()
-	if _, ok := s.closingConns[pc.conn]; ok {
-		sent, received := pc.conn.ConnectionStats()
-		s.sent += sent
-		s.received += received
-		delete(s.closingConns, pc.conn)
-	}
-	s.mu.Unlock()
-	if done != nil {
-		close(done)
-	}
+	resetStreams(uni, bidi, wire.Closing)
 }
 
 func (pc *peerConn) watchGoAway() {
@@ -328,16 +301,6 @@ func (pc *peerConn) handleStreamHeader(s receivedStream, deliver func(*Peer) boo
 	}
 }
 
-type receivedStreamCanceller struct{ s receivedStream }
-
-func (c receivedStreamCanceller) SetReadDeadline(t time.Time) error {
-	return c.s.SetReadDeadline(t)
-}
-
-func (c receivedStreamCanceller) CancelRead(code wire.Code) {
-	cancelReceived(c.s, code)
-}
-
 // readHeader reads a stream header within timeout (CLASSIFY_TIMEOUT). On
 // failure it cancels the stream with Timeout if the read deadline passed, else
 // BadHeader; a peer's reset of a bidirectional stream resets its write side
@@ -345,8 +308,8 @@ func (c receivedStreamCanceller) CancelRead(code wire.Code) {
 // cancels a read in progress with Closing and reports ctx's error.
 func readHeader(ctx context.Context, timeout time.Duration, s receivedStream) (wire.Protocol, error) {
 	var sel wire.Protocol
-	err := streamio.WithRead(ctx, receivedStreamCanceller{s}, timeout, func(error) wire.Code {
-		return wire.Closing
+	err := streamio.Do(ctx, timeout, s.SetReadDeadline, func(error) {
+		cancelReceived(s, wire.Closing)
 	}, func() error {
 		var err error
 		sel, err = wire.ReadHeader(s)
@@ -361,7 +324,7 @@ func readHeader(ctx context.Context, timeout time.Duration, s receivedStream) (w
 		case transport.ConnectionClosed(err):
 		case reset:
 			if bi, ok := s.(*quic.Stream); ok {
-				bi.CancelWrite(streamCode(wire.Unspecified))
+				CancelWrite(bi, wire.Unspecified)
 			}
 		default:
 			cancelReceived(s, wire.TimeoutOr(err, wire.BadHeader))
@@ -371,8 +334,8 @@ func readHeader(ctx context.Context, timeout time.Duration, s receivedStream) (w
 }
 
 func cancelReceived(s receivedStream, code wire.Code) {
-	s.CancelRead(streamCode(code))
+	CancelRead(s, code)
 	if bi, ok := s.(*quic.Stream); ok {
-		bi.CancelWrite(streamCode(code))
+		CancelWrite(bi, code)
 	}
 }
