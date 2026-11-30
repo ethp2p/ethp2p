@@ -10,7 +10,7 @@ uv = "0.9.20"
 
 [tasks.build]
 description = "Regenerate protobufs and build all Go packages"
-run = ["buf generate", "go build ./..."]
+run = ["buf generate", "go build ./...", "sh -c 'cd sim && go build ./...'"]
 
 [tasks.proto]
 description = "Regenerate protobufs only"
@@ -41,7 +41,8 @@ run = 'uv run --project sim/cli simctl topology -n "${usage_n?}" -d "${usage_d?}
 
 [tasks.test-simnet]
 description = "Run simnet tests"
-run = "go test ./sim/... -v"
+dir = "sim"
+run = "go test ./... -v"
 
 [tasks.shadow]
 description = "Run a Shadow simulation"
@@ -50,7 +51,8 @@ run = 'uv run --project sim/cli simctl run "${usage_config?}" --mode=shadow'
 
 [tasks.build-simnode]
 description = "Build the simnode binary"
-run = "go build -o sim/simcfg/simnode/simnode ./sim/simcfg/simnode"
+dir = "sim"
+run = "go build -o cmd/shadow/shadow ./cmd/shadow"
 
 [tasks.init-config]
 description = "Generate default config"
@@ -64,4 +66,4 @@ run = "jupyter notebook broadcast-analysis.ipynb"
 
 [tasks.clean]
 description = "Clean generated files"
-run = "rm -rf runs/ topology.json config.yaml sim/simcfg/simnode/simnode"
+run = "rm -rf runs/ topology.json config.yaml sim/cmd/shadow/shadow"
