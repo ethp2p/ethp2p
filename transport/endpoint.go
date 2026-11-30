@@ -16,18 +16,13 @@ import (
 )
 
 const (
-	// maxStreamsPendingClassify is MAX_STREAMS_PENDING_CLASSIFY: the
-	// bidirectional streams classified at once on one connection.
-	maxStreamsPendingClassify = 4
 	// maxConnsPendingDelivery bounds each side's queue of views awaiting
 	// accept, against an application that stops accepting.
 	maxConnsPendingDelivery = 16
+	// defaultClassifyTimeout bounds the wait for a bidirectional stream's first
+	// byte when dual-protocol libp2p sharing is enabled.
+	defaultClassifyTimeout = 5 * time.Second
 )
-
-// defaultClassifyTimeout bounds the wait for a bidirectional stream's first
-// byte. It is the classify timeout every Config starts from; see
-// defaultConfig.
-const defaultClassifyTimeout = 5 * time.Second
 
 type side uint32
 
@@ -47,16 +42,8 @@ type Endpoint struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	libQ chan quicreuse.QUICConn
 	ethQ chan *Conn
-
-	// libMu serializes libp2p offers with listener detachment during the
-	// shutdown sequence, so no view can be queued after Close drains libQ.
-	// libListener is the listener handed out by the first
-	// Libp2pTransport.Listen; libDone closes on detachment.
-	libMu       sync.Mutex
-	libListener *libp2pListener
-	libDone     chan struct{}
+	lib  *libp2pState // nil unless Endpoint.Libp2p was wired before Start
 
 	// startMu guards wired and started.
 	// Libp2p() is strictly opt-in before Start(); Ethp2p() may be wired alone
@@ -66,14 +53,14 @@ type Endpoint struct {
 	started bool
 
 	// stopped is set by shutdown before ctx is cancelled. wgMu serializes
-	// background wg.Go spawns (such as rejectUniAfterClose) with shutdown's
-	// wg.Wait() so no goroutine can be added after Wait begins.
+	// background wg.Go spawns with shutdown's wg.Wait() so no goroutine can
+	// be added after Wait begins.
 	stopped atomic.Bool
 	wgMu    sync.RWMutex
 
 	classifyTimeout time.Duration
-	// wg tracks the accept loop and all dispatcher and classifier
-	// goroutines. Shutdown joins them after raw.Close.
+	// wg tracks the accept loop and any dual-view classifier goroutines.
+	// Shutdown joins them after raw.Close.
 	wg sync.WaitGroup
 }
 
@@ -108,9 +95,7 @@ func NewEndpoint(key *identity.PrivKey, packetConn net.PacketConn, config Config
 		ctx:             ctx,
 		classifyTimeout: config.classifyTimeout,
 		cancel:          cancel,
-		libQ:            make(chan quicreuse.QUICConn, maxConnsPendingDelivery),
 		ethQ:            make(chan *Conn, maxConnsPendingDelivery),
-		libDone:         make(chan struct{}),
 	}
 
 	// ConnContext installs the per-connection identity slot that the verify
@@ -133,6 +118,9 @@ func (t *Endpoint) Libp2p() quicreuse.QUICTransport {
 	}
 	if !t.started {
 		t.wired |= sideLibp2p
+		if t.lib == nil {
+			t.lib = newLibp2pState()
+		}
 	}
 	return &Libp2pTransport{t}
 }
@@ -217,62 +205,6 @@ func (t *Endpoint) offerEthp2p(c *Conn) {
 	}
 }
 
-// offerLibp2p hands a libp2p view, or a legacy libp2p-only connection, to
-// libQ. It releases the connection instead when libp2p has detached, or
-// libQ is full.
-func (t *Endpoint) offerLibp2p(c quicreuse.QUICConn) {
-	t.libMu.Lock()
-	queued, code, reason := false, appNoError, "unclaimed"
-	if !t.libDetached() {
-		select {
-		case t.libQ <- c:
-			queued = true
-		default:
-			code, reason = appFailure, "delivery queue full"
-		}
-	}
-	t.libMu.Unlock()
-	if !queued {
-		_ = c.CloseWithError(code, reason)
-	}
-}
-
-// detachLibp2p stops delivery to libp2p and releases the views it never
-// accepted. It is idempotent and leaves ethp2p running.
-func (t *Endpoint) detachLibp2p() {
-	t.libMu.Lock()
-	if t.libDetached() {
-		t.libMu.Unlock()
-		return
-	}
-	close(t.libDone)
-	var queued []quicreuse.QUICConn
-drain:
-	for {
-		select {
-		case c := <-t.libQ:
-			queued = append(queued, c)
-		default:
-			break drain
-		}
-	}
-	t.libMu.Unlock()
-	for _, c := range queued {
-		_ = c.CloseWithError(quic.ApplicationErrorCode(wire.Closing.Wire()), "listener closed")
-	}
-}
-
-// libDetached reports whether libp2p has detached: libDone, closed by
-// detachLibp2p, is the state.
-func (t *Endpoint) libDetached() bool {
-	select {
-	case <-t.libDone:
-		return true
-	default:
-		return false
-	}
-}
-
 func (t *Endpoint) acceptLoop(ln *quic.Listener, ethEnabled, libEnabled bool) {
 	for {
 		raw, err := ln.Accept(t.ctx)
@@ -288,7 +220,7 @@ func (t *Endpoint) acceptLoop(ln *quic.Listener, ethEnabled, libEnabled bool) {
 				continue
 			}
 			// peer is legacy: the libp2p view is the whole connection
-			t.offerLibp2p(raw)
+			t.lib.offer(raw)
 		case AlpnEthp2p:
 			if !ethEnabled {
 				_ = raw.CloseWithError(appFailure, "ethp2p not enabled")
@@ -299,7 +231,7 @@ func (t *Endpoint) acceptLoop(ln *quic.Listener, ethEnabled, libEnabled bool) {
 				// Offer libp2p first: when ethp2p delivery is detached, the
 				// ethp2p release below is the last one, so the raw close carries
 				// Closing and the dialer observes a ConnClosedError with that code.
-				t.offerLibp2p(conn.libp2p())
+				t.lib.offer(newLibp2pConn(conn))
 			}
 			t.offerEthp2p(conn)
 			conn.startDispatchers()

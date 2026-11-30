@@ -30,7 +30,7 @@ func PendingEthp2p(t *Endpoint) int { return len(t.ethQ) }
 // QueuedLibp2pStreams reports the classified streams a shared connection's
 // libp2p view holds for AcceptStream.
 func QueuedLibp2pStreams(conn quicreuse.QUICConn) int {
-	return (*Conn)(conn.(*libp2pConn)).libp2pStreams.Len()
+	return (*Conn)(conn.(*libp2pConn)).dual.libp2pStreams.Len()
 }
 
 // AssertEthp2pViewClosed checks the released ethp2p sibling of a libp2p view.
@@ -38,7 +38,7 @@ func QueuedLibp2pStreams(conn quicreuse.QUICConn) int {
 // external tests inspect its cause through the surviving sibling here.
 func AssertEthp2pViewClosed(t *testing.T, conn quicreuse.QUICConn, code wire.Code, remote bool) {
 	t.Helper()
-	ctx := (*Conn)(conn.(*libp2pConn)).ethp2pCtx
+	ctx := (*Conn)(conn.(*libp2pConn)).ctx
 	select {
 	case <-ctx.Done():
 	case <-time.After(2 * time.Second):

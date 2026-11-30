@@ -141,7 +141,7 @@ func TestPendingClassifyBound(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	waitQueued(t, pair.serverEth.ethp2pBidi, 2)
+	waitQueued(t, pair.serverEth.dual.ethp2pBidi, 2)
 	for _, want := range []byte{0, byte(last)} {
 		in := nextStream(t, pair.serverEth)
 		var head [2]byte
@@ -181,7 +181,7 @@ func TestClassifiedStreamsWaitWithoutOverload(t *testing.T) {
 		}
 		// Wait for each queue to retain the stream before opening the next
 		// pair, so the reads below exercise transport's queued backpressure.
-		waitQueued(t, server.ethp2pBidi, i+1)
+		waitQueued(t, server.dual.ethp2pBidi, i+1)
 		uni, err := pair.clientEth.OpenUniStream(ctx)
 		if err != nil {
 			t.Fatal(err)
@@ -286,14 +286,14 @@ func TestClosedEthp2pViewResetsQueuedAndNewStreams(t *testing.T) {
 	if _, err := uni.Write([]byte{1}); err != nil {
 		t.Fatal(err)
 	}
-	waitQueued(t, pair.serverEth.ethp2pBidi, 1)
+	waitQueued(t, pair.serverEth.dual.ethp2pBidi, 1)
 	pair.serverEth.Close()
 	select {
 	case <-pair.serverEth.Context().Done():
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	assertEthViewCause(t, context.Cause(pair.serverEth.ethp2pCtx), wire.Closing, false)
+	assertEthViewCause(t, context.Cause(pair.serverEth.ctx), wire.Closing, false)
 	var one [1]byte
 	_, err = bi.Read(one[:])
 	reset, ok := errors.AsType[*quic.StreamError](err)
@@ -348,7 +348,7 @@ func TestAcceptStreamAfterPeerClosesConnection(t *testing.T) {
 	if _, err := uni.Write([]byte{1}); err != nil {
 		t.Fatal(err)
 	}
-	waitQueued(t, pair.serverEth.ethp2pBidi, 1)
+	waitQueued(t, pair.serverEth.dual.ethp2pBidi, 1)
 	if err := pair.clientEth.conn.CloseWithError(99, "raw close"); err != nil {
 		t.Fatal(err)
 	}

@@ -64,7 +64,7 @@ func (t *Ethp2pTransport) Dial(ctx context.Context, addr net.Addr, expect identi
 	alpn := raw.ConnectionState().TLS.NegotiatedProtocol
 	if alpn == AlpnLibp2p {
 		if libEnabled {
-			t.endpoint.offerLibp2p(raw)
+			t.endpoint.lib.offer(raw)
 		} else {
 			_ = raw.CloseWithError(appNoError, "legacy peer")
 		}
@@ -74,7 +74,7 @@ func (t *Ethp2pTransport) Dial(ctx context.Context, addr net.Addr, expect identi
 	conn := newConn(raw, t.endpoint, slot.pubKey.PeerID(), libEnabled)
 	conn.outbound = true
 	if libEnabled {
-		t.endpoint.offerLibp2p(conn.libp2p())
+		t.endpoint.lib.offer(newLibp2pConn(conn))
 		conn.startDispatchers()
 	}
 	return conn, nil
