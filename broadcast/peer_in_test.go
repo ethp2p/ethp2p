@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	ethp2p "github.com/ethp2p/ethp2p"
 	bcastpb "github.com/ethp2p/ethp2p/broadcast/pb"
@@ -59,7 +60,7 @@ func TestHandshakeOver16KiBIsAccepted(t *testing.T) {
 func TestOpeningsBeforeHandshakeAreProcessedAfterIt(t *testing.T) {
 	relay := make(chan []byte, 1)
 	r := newRawBroadcastPeer(t, func(e *Engine) {
-		AttachChannel(e, "c", Scheme[*testChunk, *testRouting, *testPreamble]{
+		if _, err := AttachChannel(e, "c", Scheme[*testChunk, *testRouting, *testPreamble]{
 			NewRelay: func(_ MessageID, p *testPreamble) (Strategy[*testChunk, *testRouting], error) {
 				relay <- []byte(*p)
 				return newMockStrategy(), nil
@@ -67,7 +68,9 @@ func TestOpeningsBeforeHandshakeAreProcessedAfterIt(t *testing.T) {
 			NewCI: func() *testChunk { return &testChunk{} },
 			NewR:  func() *testRouting { return &testRouting{} },
 			NewP:  func() *testPreamble { return &testPreamble{} },
-		})
+		}); err != nil {
+			t.Fatal(err)
+		}
 	})
 	chunkID, err := testChunk{Data: []byte("id")}.Marshal()
 	if err != nil {
@@ -127,25 +130,44 @@ func TestAcceptSessionRejectsFullHandlerBudgetAsUnspecified(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		peer := &PeerConn{ctx: ctx, sessionSem: make(chan struct{}, 1)}
-		peer.sessionSem <- struct{}{}
+		p := newPeerConn(&Engine{ctx: ctx}, ctx, "peer", nil)
+		st := newPeerLoopState(p.ctx)
+		st.handshook = true
+		st.activeSessions = streamQueueCap
+
+		loopDone := make(chan struct{})
+		go func() {
+			defer close(loopDone)
+			timer := time.NewTimer(time.Hour)
+			defer timer.Stop()
+			timer.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case evt := <-p.events:
+					p.handleEvent(st, evt, func() {}, timer)
+				}
+			}
+		}()
 
 		stream := &recordingReceiveStream{}
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			peer.acceptSession(stream, &bcastpb.Sess_Open{})
+			p.admitOpening(opening{stream: stream, open: &bcastpb.Sess_Open{}})
 		}()
 		// Wait returns once every goroutine in the bubble is blocked, so an
-		// acceptSession that queues for a slot leaves done open.
+		// admitOpening that queues for a handler slot leaves done open.
 		synctest.Wait()
 		select {
 		case <-done:
 		default:
-			t.Error("acceptSession waited for a handler slot")
-			cancel()
-			<-done
+			t.Error("admitOpening waited for a handler slot")
 		}
+		cancel()
+		<-loopDone
+		<-done
 		requireCode(t, stream.CancelReadCodes(), 0)
 	})
 }
@@ -157,13 +179,13 @@ func TestFramesAfterOpeningMessage(t *testing.T) {
 	ctrlReader := func(t *testing.T, in ethp2p.ReceiveStream) {
 		ctx, cancel := context.WithCancelCause(t.Context())
 		defer cancel(nil)
-		(&PeerConn{ctx: ctx, cancel: cancel, ctrlIn: in}).runCtrlReader()
+		(&PeerConn{ctx: ctx, cancel: cancel}).runCtrlReader(in)
 		if err := context.Cause(ctx); !errors.Is(err, ErrPeerViolation) {
 			t.Fatalf("binding cause = %v, want ErrPeerViolation", err)
 		}
 	}
 	session := func(t *testing.T, in ethp2p.ReceiveStream) {
-		(&PeerConn{ctx: t.Context()}).runInboundSession(in, &bcastpb.Sess_Open{Channel: "c", ObjectId: "m"})
+		(&PeerConn{ctx: t.Context(), events: make(chan peerEvent, 1)}).runInboundSession(in, &bcastpb.Sess_Open{Channel: "c", ObjectId: "m"})
 	}
 	tests := []struct {
 		name   string

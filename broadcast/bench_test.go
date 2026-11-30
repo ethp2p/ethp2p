@@ -15,10 +15,6 @@ import (
 
 // BenchmarkSessionDispatchFanout measures the throughput of the session
 // dispatch path: drainPolls -> sendChunk -> PeerConn slot enqueue.
-//
-// Each iteration adds one chunk to the strategy's poll queue and calls
-// drainPolls, then processes completions from every peer. The benchmark owns
-// session state, matching the production channel's single-goroutine ownership.
 func BenchmarkSessionDispatchFanout(b *testing.B) {
 	for _, numPeers := range []int{1, 10, 50} {
 		b.Run(fmt.Sprintf("peers=%d", numPeers), func(b *testing.B) {
@@ -27,8 +23,8 @@ func BenchmarkSessionDispatchFanout(b *testing.B) {
 	}
 }
 
-// BenchmarkOutboundLoopChunkThroughput measures the raw throughput of
-// PeerConn's outbound loop processing chunk send events via chunk slots.
+// BenchmarkOutboundLoopChunkThroughput measures the throughput of PeerConn's
+// actor loop scheduling and writing chunks via runChunkWriter.
 func BenchmarkOutboundLoopChunkThroughput(b *testing.B) {
 	ctx, cancel := context.WithCancelCause(b.Context())
 	defer cancel(nil)
@@ -36,18 +32,16 @@ func BenchmarkOutboundLoopChunkThroughput(b *testing.B) {
 	streams := &blackholeOpener{}
 	bcastOut := &blackholeStream{}
 	p := &PeerConn{
-		engine:    &Engine{},
-		id:        "bench-peer",
-		handle:    streams,
-		ctrlOut:   bcastOut,
-		ctrlState: newCtrlOutState(),
-		unread:    newFIFO[ethp2p.ReceiveStream](),
-		wakeCh:    make(chan struct{}, 1),
-		ctx:       ctx,
-		cancel:    cancel,
+		engine: &Engine{},
+		id:     "bench-peer",
+		handle: streams,
+		cmds:   make(chan peerCmd, peerInboxCap),
+		events: make(chan peerEvent, peerInboxCap),
+		ctx:    ctx,
+		cancel: cancel,
+		done:   make(chan struct{}),
 	}
 
-	// Result sink: channel drained in background.
 	var processed atomic.Int64
 	resultCh := make(chan channelEvent, 1024)
 	go func() {
@@ -56,53 +50,53 @@ func BenchmarkOutboundLoopChunkThroughput(b *testing.B) {
 		}
 	}()
 
-	slotCh := make(chan slotUpdate, slotUpdateCap)
+	st := newPeerLoopState(ctx)
+	st.handshook = true
+	st.loopsStarted = true
+	st.ctrlOut = bcastOut
+	p.wg.Go(func() { p.runCtrlWriter(bcastOut, st.ctrlTx) })
+	p.wg.Go(func() { p.runChunkWriter(st.chunkTx) })
 	done := make(chan struct{})
 	go func() {
-		p.runCtrlLoop(slotCh)
-	}()
-	go func() {
-		p.runDataLoop(slotCh)
-		close(done)
+		defer close(done)
+		timer := time.NewTimer(time.Hour)
+		defer timer.Stop()
+		timer.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				p.wg.Wait()
+				return
+			case cmd := <-p.cmds:
+				p.handleCmd(st, cmd)
+			case evt := <-p.events:
+				p.handleEvent(st, evt, func() {}, timer)
+			}
+		}
 	}()
 
-	// Register a session with a chunk slot so the outbound loop picks it up.
-	chunkOutbox := make(chan peerSendChunk, 2)
-	p.ctrlState.openSession(peerOpenSession{
-		channelID:   "bench-channel",
-		messageID:   "bench-msg",
-		chunkOutbox: chunkOutbox,
-	})
-	// Wait for the control event to be processed.
-	spinUntil(func() bool {
-		p.ctrlState.mu.Lock()
-		defer p.ctrlState.mu.Unlock()
-		out := p.ctrlState.sessions[sessionKey{channelID: "bench-channel", messageID: "bench-msg"}]
-		return out != nil && out.open && out.pendingOpen == nil
+	p.openSession(ctx.Done(), peerOpenSession{
+		channelID: "bench-channel",
+		messageID: "bench-msg",
 	})
 
 	b.ResetTimer()
 	b.ReportAllocs()
 
 	sessionDone := make(chan struct{})
-	// The completion drain below is timed too; b.Loop would stop timing first.
 	for i := range b.N {
-		chunkOutbox <- peerSendChunk{
+		p.sendChunk(ctx.Done(), peerSendChunk{
 			ctx:         ctx,
 			peerID:      "bench-peer",
 			channelID:   "bench-channel",
-			messageID:   MessageID(fmt.Sprintf("msg-%d", i)),
+			messageID:   "bench-msg",
+			handle:      ChunkHandle(i),
 			payload:     []byte("bench-payload"),
 			resultCh:    resultCh,
 			sessionDone: sessionDone,
-		}
-		select {
-		case p.wakeCh <- struct{}{}:
-		default:
-		}
+		})
 	}
 
-	// Wait for all chunks to be processed.
 	spinUntil(func() bool {
 		return processed.Load() >= int64(b.N)
 	})
@@ -113,7 +107,6 @@ func BenchmarkOutboundLoopChunkThroughput(b *testing.B) {
 	close(resultCh)
 }
 
-// dispatchStrategy returns chunks from a pre-filled benchmark poll queue.
 type dispatchStrategy struct {
 	pollQueue []ChunkDispatch[*testChunk]
 }
@@ -168,7 +161,14 @@ func (*blackholeOpener) OpenUniStream(context.Context) (ethp2p.SendStream, error
 	return &blackholeStream{}, nil
 }
 
+func (*blackholeOpener) AcceptUniStream(ctx context.Context) (ethp2p.ReceiveStream, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
 func (*blackholeOpener) Close(wire.Code) {}
+
+func (*blackholeOpener) Context() context.Context { return context.Background() }
 
 type blackholeStream struct{}
 
@@ -207,40 +207,23 @@ func benchmarkSessionDispatchFanout(b *testing.B, numPeers int) {
 		peerIDs[i] = pid
 		peer := testPeer(pid)
 		s.handlePeerAttached(peer)
-		// Drain pending opens and chunk slots, send completions back.
 		go func(p *PeerConn) {
 			for {
 				select {
-				case <-p.ctrlState.ready:
-					for {
-						ctrl, ok := p.ctrlState.next()
-						if !ok {
-							break
-						}
-						e, ok := ctrl.(peerOpenSession)
-						if !ok {
-							continue
-						}
-						go func() {
-							for {
-								select {
-								case chunk := <-e.chunkOutbox:
-									select {
-									case chunk.resultCh <- channelChunkSent{
-										messageID: chunk.messageID,
-										peerID:    chunk.peerID,
-										handle:    chunk.handle,
-										err:       nil,
-										size:      len(chunk.payload),
-									}:
-									case <-ctx.Done():
-										return
-									}
-								case <-ctx.Done():
-									return
-								}
-							}
-						}()
+				case cmd := <-p.cmds:
+					sc, ok := cmd.(cmdSendChunk)
+					if !ok {
+						continue
+					}
+					select {
+					case sc.chunk.resultCh <- channelChunkSent{
+						messageID: sc.chunk.messageID,
+						peerID:    sc.chunk.peerID,
+						handle:    sc.chunk.handle,
+						size:      len(sc.chunk.payload),
+					}:
+					case <-ctx.Done():
+						return
 					}
 				case <-ctx.Done():
 					return
@@ -252,7 +235,6 @@ func benchmarkSessionDispatchFanout(b *testing.B, numPeers int) {
 	b.ReportAllocs()
 
 	for i := 0; b.Loop(); i++ {
-		// Enqueue a dispatch for each peer.
 		for _, pid := range peerIDs {
 			strat.pollQueue = append(strat.pollQueue, ChunkDispatch[*testChunk]{
 				Peer:    pid,
@@ -272,7 +254,6 @@ func benchmarkSessionDispatchFanout(b *testing.B, numPeers int) {
 	}
 }
 
-// spinUntil busy-waits for the condition, yielding the processor between checks.
 func spinUntil(cond func() bool) {
 	for !cond() {
 		runtime.Gosched()

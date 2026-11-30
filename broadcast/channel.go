@@ -51,14 +51,13 @@ type Channel[CI ChunkIdent, R Wire, P Wire] struct {
 	done   chan struct{}
 }
 
-// AttachChannel creates a new Channel for the given channel ID and scheme.
-// The channel event loop starts immediately. If the engine rejects the channel
-// (e.g. duplicate ID), it cancels the channel's context and notifies the
-// observer via OnChannelAttached with an error.
+// AttachChannel creates a new Channel for the given channel ID and scheme,
+// registers it synchronously with e, and starts its event loop only if the
+// registration succeeds.
 //
 // This is a package-level generic function because Go does not allow
 // generic methods on non-generic types.
-func AttachChannel[CI ChunkIdent, R Wire, P Wire](e *Engine, id ChannelID, scheme Scheme[CI, R, P]) *Channel[CI, R, P] {
+func AttachChannel[CI ChunkIdent, R Wire, P Wire](e *Engine, id ChannelID, scheme Scheme[CI, R, P]) (*Channel[CI, R, P], error) {
 	ctx, cancel := context.WithCancel(e.ctx)
 
 	tr := &Channel[CI, R, P]{
@@ -74,27 +73,50 @@ func AttachChannel[CI ChunkIdent, R Wire, P Wire](e *Engine, id ChannelID, schem
 		done:     make(chan struct{}),
 	}
 
-	go tr.run()
-
 	h := &channelHandle{inbox: tr.inbox, ctx: ctx, done: tr.done}
-	e.post(nil, func() { e.addChannel(id, h, cancel) })
-
-	return tr
+	reply := make(chan error, 1)
+	if !e.sendCmd(nil, cmdAttachChannel{
+		id:     id,
+		handle: h,
+		start:  func() { go tr.run() },
+		reply:  reply,
+	}) {
+		cancel()
+		return nil, ErrEngineClosed
+	}
+	select {
+	case err := <-reply:
+		if err != nil {
+			cancel()
+			return nil, err
+		}
+		return tr, nil
+	case <-e.ctx.Done():
+		cancel()
+		return nil, ErrEngineClosed
+	}
 }
 
 // Subscribe sets the delivery channel for decoded messages. The caller
 // creates the channel; Channel takes ownership and closes it on Stop.
 // The channel must be buffered; deliverMessage drops messages non-blockingly
-// when the channel is full. Subscribe must be called before peers connect.
+// when the channel is full.
 func (tr *Channel[CI, R, P]) Subscribe(ch chan FullMessage) error {
-	if tr.subCh != nil {
-		return ErrAlreadySubscribed
-	}
 	if cap(ch) == 0 {
 		return ErrUnbufferedSubscription
 	}
-	tr.subCh = ch
-	return nil
+	errCh := make(chan error, 1)
+	select {
+	case tr.inbox <- channelSubscribe{ch: ch, errCh: errCh}:
+	case <-tr.ctx.Done():
+		return ErrEngineClosed
+	}
+	select {
+	case err := <-errCh:
+		return err
+	case <-tr.ctx.Done():
+		return ErrEngineClosed
+	}
 }
 
 func (tr *Channel[CI, R, P]) newSession(
@@ -213,6 +235,13 @@ func (tr *Channel[CI, R, P]) run() {
 
 func (tr *Channel[CI, R, P]) handle(evt channelEvent) {
 	switch e := evt.(type) {
+	case channelSubscribe:
+		if tr.subCh != nil {
+			e.errCh <- ErrAlreadySubscribed
+			return
+		}
+		tr.subCh = e.ch
+		e.errCh <- nil
 	case channelExpiry:
 		tr.expireDue()
 	case channelReadDone:

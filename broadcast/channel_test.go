@@ -19,13 +19,15 @@ import (
 func TestChannelReceive(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		engine := NewEngine(EngineConfig{})
-		engine.Start()
 		defer engine.Close()
 
 		scheme := newMockSchemeWithFactories(nil, func(_ MessageID, _ *testPreamble) (Strategy[*testChunk, *testRouting], error) {
 			return newDecodeOnTakeStrategy(), nil
 		})
-		channel := AttachChannel[*testChunk, *testRouting, *testPreamble](engine, "test-channel", scheme)
+		channel, err := AttachChannel[*testChunk, *testRouting, *testPreamble](engine, "test-channel", scheme)
+		if err != nil {
+			t.Fatalf("AttachChannel failed: %v", err)
+		}
 		defer channel.Stop()
 
 		ch := make(chan FullMessage, 128)
@@ -118,10 +120,12 @@ func TestChannel_SessionExpiryTimerDisposesSession(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		observer := &sessionDisposedObserver{disposed: make(chan sessionDisposedEvent, 1)}
 		engine := NewEngine(EngineConfig{Observer: observer})
-		engine.Start()
 		defer engine.Close()
 
-		channel := AttachChannel[*testChunk, *testRouting, *testPreamble](engine, "test-channel", newMockScheme())
+		channel, err := AttachChannel[*testChunk, *testRouting, *testPreamble](engine, "test-channel", newMockScheme())
+		if err != nil {
+			t.Fatalf("AttachChannel failed: %v", err)
+		}
 		defer channel.Stop()
 
 		channel.inbox <- channelSessionOpen{peerID: "peer1", msg: &bcastpb.Sess_Open{ObjectId: "msg1"}, preamble: []byte("mock-header")}
@@ -207,17 +211,18 @@ func TestPeerSessionEndDisposesIdleRelayWithoutTTL(t *testing.T) {
 	})
 }
 
-// A session open stalled in the control loop must not stop the channel actor
+// A session open stalled in the control writer must not stop the channel actor
 // routing an independent chunk for an existing session.
 func TestChannelRoutesChunkWhileSessionOpenStalled(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	p := testPeer("peer")
-	defer p.cancel(nil)
+	defer p.Close()
 	opener := &stalledSessionOpener{entered: make(chan struct{})}
 	p.handle = opener
-	ctrlDone := make(chan struct{})
-	go func() { defer close(ctrlDone); p.runCtrlLoop(make(chan slotUpdate, 1)) }()
+	ctrlOut, _ := newTestBcastStreams(p.ctx)
+	peerDone := startActorWriters(t, p, ctrlOut)
+
 	inbox := make(chan channelEvent, 64)
 	tr := newTestChannel(inbox)
 	tr.ctx = ctx
@@ -245,12 +250,7 @@ func TestChannelRoutesChunkWhileSessionOpenStalled(t *testing.T) {
 	capacityTake(t, opener.entered)
 	f := newOutcomeFixture(t)
 	raw, stream := f.incoming(t, bytes.NewReader(frame.Append(nil, dataFrame, []byte("data"))))
-	// The reader waits for FIN after DATA, since DATA must be the last frame.
 	_ = raw.out.Close()
-	// Observe the routing result through the read-completion event before
-	// passing it back to the actor, without inspecting concurrent actor state.
-	// This session is selected before the actor starts handling the chunk.
-	// Other sessions never start readers in this test.
 	inbox <- channelChunkStream{peerID: p.id, frame: &bcastpb.Chunk_Header{ObjectId: "message-0", ChunkId: []byte("id"), DataLength: 4}, stream: stream}
 	event := capacityTake(t, readInbox)
 	data, ok := event.(channelChunkData)
@@ -258,9 +258,9 @@ func TestChannelRoutesChunkWhileSessionOpenStalled(t *testing.T) {
 		t.Fatalf("chunk = %#v", event)
 	}
 	cancel()
-	p.cancel(nil)
+	p.Close()
 	capacityTake(t, actorDone)
-	capacityTake(t, ctrlDone)
+	capacityTake(t, peerDone)
 	for _, s := range tr.sessions {
 		s.Close()
 	}
@@ -315,26 +315,24 @@ func TestChunkStreamsCancelledOnPeerUnbind(t *testing.T) {
 }
 
 // Stopping a channel cancels every chunk stream a peer routed to it, including
-// one whose send to the inbox lands after the channel's final drain (the late
-// send in routeChunk), without closing the peer. The schedule is not forced,
-// but removing that late check failed this test in 30 of 30 runs.
+// one whose send to the inbox lands after the channel's final drain, without
+// closing the peer.
 func TestStoppedChannelReleasesInbox(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	p := newPeerConn(&Engine{ctx: t.Context(), config: EngineConfig{}}, t.Context(), "peer", nil)
 	defer p.Close()
-	p.handshook = true
 	inbox := make(chan channelEvent, 4)
 	tr := newTestChannel(inbox)
 	tr.ctx = ctx
-	p.BindChannel("channel", &channelHandle{inbox: inbox, ctx: ctx})
+	ch := &channelHandle{inbox: inbox, ctx: ctx}
 	f := newOutcomeFixture(t)
 	for range 3 {
 		var payload bytes.Buffer
 		_ = writeFrame(&payload, headerFrame, &bcastpb.Chunk_Header{Channel: "channel", ObjectId: "m", DataLength: 1})
 		raw, in := f.incoming(t, &payload)
 		_ = raw.out.Close()
-		p.open(in)
+		p.routeChunk(ch, in, &bcastpb.Chunk_Header{Channel: "channel", ObjectId: "m", DataLength: 1})
 	}
 	// Race unread payload producers with termination while earlier completed
 	// headers remain buffered. The peer and QUIC connection stay alive.
@@ -342,12 +340,11 @@ func TestStoppedChannelReleasesInbox(t *testing.T) {
 	start := make(chan struct{})
 	var probes []*wireReceiveProbe
 	for range 32 {
-		var payload bytes.Buffer
-		_ = writeFrame(&payload, headerFrame, &bcastpb.Chunk_Header{Channel: "channel", ObjectId: "m", DataLength: 1})
-		payload.Write(frame.Append(nil, dataFrame, []byte{7}))
-		raw, in := f.incoming(t, &payload)
+		payload := frame.Append(nil, dataFrame, []byte{7})
+		raw, in := f.incoming(t, bytes.NewReader(payload))
 		probes = append(probes, raw)
-		producers.Go(func() { <-start; p.open(in) })
+		hdr := &bcastpb.Chunk_Header{Channel: "channel", ObjectId: "m", DataLength: 1}
+		producers.Go(func() { <-start; p.routeChunk(ch, in, hdr) })
 	}
 	close(start)
 	cancel()

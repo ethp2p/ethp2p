@@ -4,15 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
+	"slices"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	ethp2p "github.com/ethp2p/ethp2p"
 	bcastpb "github.com/ethp2p/ethp2p/broadcast/pb"
 	"github.com/ethp2p/ethp2p/identity"
-	"github.com/ethp2p/ethp2p/internal/ctxutil"
+	"github.com/ethp2p/ethp2p/internal/streamio"
 	"github.com/ethp2p/ethp2p/wire"
 )
 
@@ -25,87 +24,40 @@ const (
 	// openingTimeout bounds the read of one opening message, and of the
 	// PREAMBLE that follows OPEN.
 	openingTimeout = 5 * time.Second
+
+	peerInboxCap = 128
 )
 
 // peerHandle is the stack's handle for one binding (*ethp2p.Peer).
 type peerHandle interface {
 	OpenUniStream(context.Context) (ethp2p.SendStream, error)
+	AcceptUniStream(context.Context) (ethp2p.ReceiveStream, error)
 	Close(wire.Code)
+	Context() context.Context
 }
 
-// PeerConn holds the broadcast state for one connected remote peer.
-// The application owns the borrowed connection; PeerConn only owns streams
-// handed to this broadcast binding and never closes the connection itself.
+// PeerConn holds the broadcast state for one connected remote peer via a
+// single-ownership lockless actor (run). Mutable connection state lives inside
+// peerLoopState, owned exclusively by run(); edge I/O goroutines communicate via
+// typed events and escape cleanly when ctx ends.
 type PeerConn struct {
 	engine *Engine
-	// announced is the channel list our Hello carries. The engine sets it
-	// before Run starts and reads it when the handshake completes.
+	// announced is the channel list our Hello carries. Engine sets it before
+	// startOn, and run() reads it once on cmdHandshakeAck.
 	announced []ChannelID
 	id        identity.PeerID
 	handle    peerHandle
-	// subs is the remote's channel subscriptions: set by the handshake, then
-	// updated by its Subscribe and Unsubscribe. Owned by the engine actor.
+
+	// subs is the remote's channel subscriptions, owned exclusively by Engine.run.
 	subs map[ChannelID]struct{}
-	// goneReported is set once OnPeerGone reported this binding. Engine
-	// actor only: Run's exit and PeerDown both reach handlePeerGone.
-	goneReported bool
 
-	// unread holds streams whose opening message no opener has read yet.
-	// Each holds QUIC stream credit, which bounds the FIFO.
-	unread *fifo[ethp2p.ReceiveStream]
-	// handshakeIn carries the peer's control stream and its decoded
-	// HANDSHAKE. The opener that wins bcastTaken owns its one slot, so its
-	// send never blocks.
-	handshakeIn chan inboundHandshake
-	bcastTaken  atomic.Bool
-	// parkMu guards handshook and parked. Openings read before the handshake
-	// completes wait in parked; each holds an open stream, so QUIC stream
-	// credit bounds it. They are dispatched once handshakeDone closes.
-	parkMu    sync.Mutex
-	handshook bool
-	parked    []opening
-	// The engine closes handshakeDone once it has bound this peer's
-	// channels; Run starts the control loops only after that.
-	handshakeDone chan struct{}
-	// handlersMu guards closing: Run starts goroutines under it only while
-	// closing is false, and Close sets it, so every started goroutine's wg.Go
-	// happens-before Close's wg.Wait.
-	handlersMu sync.Mutex
-	closing    bool
+	cmds   chan peerCmd   // Engine & Channel -> PeerConn.run
+	events chan peerEvent // edge I/O goroutines -> PeerConn.run
 
-	// We use a CoW map because channel subscriptions change infrequently,
-	// and this approach skips a channel hop via the Engine and provides
-	// an O(1) lookup.
-	channelInboxes atomic.Pointer[map[ChannelID]*channelHandle]
-
-	// ctrlState coalesces desired outbound channel and session state until the
-	// control loop emits each transition.
-	ctrlState *ctrlOutState
-
-	// ctrlOut is our outbound control stream (we opened it, we write to it).
-	// ctrlIn is the peer's outbound control stream (they opened it, we read
-	// from it). Both set during handshake, then owned by the control loop and
-	// control reader respectively.
-	ctrlOut ethp2p.SendStream
-	ctrlIn  ethp2p.ReceiveStream
-
-	// wakeCh is a coalesce notification: sessions signal this channel
-	// (buffered 1) after depositing a chunk into their per-session slot.
-	// The outbound loop wakes and iterates all slots.
-	wakeCh chan struct{}
-
-	// sessionSem bounds inbound session readers, each of which keeps a slot
-	// for its stream's lifetime. Excess session streams are reset because
-	// their completion needs chunk streams.
-	sessionSem chan struct{}
-
-	ctx context.Context
-	// cancel ends the binding with a cause; the first cause wins. A nil
-	// cause (PeerDown, Close, engine shutdown) reports as no error.
+	ctx    context.Context
 	cancel context.CancelCauseFunc
+	done   chan struct{} // initialized by startOn; closed at exit of run()
 	wg     sync.WaitGroup
-
-	closeOnce sync.Once
 }
 
 // opening is an admitted stream with its decoded opening message: open for a
@@ -116,263 +68,583 @@ type opening struct {
 	header *bcastpb.Chunk_Header
 }
 
-type inboundHandshake struct {
+type earlyChunkRoute struct {
+	ch     *channelHandle
+	stream ethp2p.ReceiveStream
+	header *bcastpb.Chunk_Header
+}
+
+type sessionChunkQueue struct {
+	gen         uint64
+	streamReady bool
+	pending     []peerSendChunk
+}
+
+// peerLoopState is owned exclusively by PeerConn.run(): zero locks, zero atomics.
+type peerLoopState struct {
+	ctx                   context.Context
+	handshook             bool
+	inboundHSDone         bool
+	outboundHSDone        bool
+	handshakeSentToEngine bool
+	loopsStarted          bool
+
+	ctrlIn         ethp2p.ReceiveStream
+	ctrlOut        ethp2p.SendStream
+	remoteChannels []ChannelID
+
+	early          []opening
+	channels       map[ChannelID]*channelHandle
+	activeSessions int
+
+	ctrl     *ctrlOutState
+	ctrlBusy bool
+	ctrlTx   chan peerCtrlEvent // cap 1; written only when !ctrlBusy
+
+	chunkBusy     bool
+	chunkTx       chan peerSendChunk // cap 1; written only when !chunkBusy
+	chunkSessions map[sessionKey]*sessionChunkQueue
+	chunkOrder    []sessionKey
+	rrCursor      int
+	nextGen       uint64
+}
+
+func newPeerLoopState(ctx context.Context) *peerLoopState {
+	return &peerLoopState{
+		ctx:           ctx,
+		ctrl:          newCtrlOutState(),
+		ctrlTx:        make(chan peerCtrlEvent, 1),
+		chunkTx:       make(chan peerSendChunk, 1),
+		channels:      make(map[ChannelID]*channelHandle),
+		chunkSessions: make(map[sessionKey]*sessionChunkQueue),
+	}
+}
+
+type peerCmd interface {
+	peerCmd()
+}
+
+type cmdHandshakeAck struct {
+	channels      map[ChannelID]*channelHandle
+	localChannels []ChannelID
+}
+
+type cmdBindChannel struct {
+	id     ChannelID
+	handle *channelHandle
+}
+
+type cmdUnbindChannel struct {
+	id ChannelID
+}
+
+type cmdAnnounceChannel struct {
+	id      ChannelID
+	present bool
+}
+
+type cmdOpenSession struct {
+	open peerOpenSession
+}
+
+type cmdCloseSession struct {
+	key sessionKey
+}
+
+type cmdCloseSessionStream struct {
+	key sessionKey
+}
+
+type cmdSendRouting struct {
+	routing peerSendRouting
+}
+
+type cmdSendChunk struct {
+	chunk peerSendChunk
+}
+
+// cmdInspectHeldCount queries how many pre-handshake openings are parked.
+type cmdInspectHeldCount struct {
+	reply chan int
+}
+
+func (cmdHandshakeAck) peerCmd()       {}
+func (cmdBindChannel) peerCmd()        {}
+func (cmdUnbindChannel) peerCmd()      {}
+func (cmdAnnounceChannel) peerCmd()    {}
+func (cmdOpenSession) peerCmd()        {}
+func (cmdCloseSession) peerCmd()       {}
+func (cmdCloseSessionStream) peerCmd() {}
+func (cmdSendRouting) peerCmd()        {}
+func (cmdSendChunk) peerCmd()          {}
+func (cmdInspectHeldCount) peerCmd()   {}
+
+type peerEvent interface {
+	peerEvent()
+}
+
+type evInboundHandshake struct {
 	stream ethp2p.ReceiveStream
 	msg    *bcastpb.Bcast_Handshake
 }
 
+type evOutboundHandshake struct {
+	stream ethp2p.SendStream
+	err    error
+}
+
+type openDecision struct {
+	parked    bool
+	ch        *channelHandle
+	sessionOK bool
+}
+
+type evOpening struct {
+	op    opening
+	reply chan openDecision
+}
+
+type evLookupChannel struct {
+	id    ChannelID
+	reply chan *channelHandle
+}
+
+type evSessionReaderDone struct{}
+
+type evCtrlDone struct {
+	openedKey *sessionKey
+	openGen   uint64
+	ok        bool
+}
+
+type evChunkDone struct{}
+
+func (evInboundHandshake) peerEvent()  {}
+func (evOutboundHandshake) peerEvent() {}
+func (evOpening) peerEvent()           {}
+func (evLookupChannel) peerEvent()     {}
+func (evSessionReaderDone) peerEvent() {}
+func (evCtrlDone) peerEvent()          {}
+func (evChunkDone) peerEvent()         {}
+
 func newPeerConn(engine *Engine, bindCtx context.Context, id identity.PeerID, handle peerHandle) *PeerConn {
 	ctx, cancelContext := context.WithCancelCause(bindCtx)
-	stopEngineCancel := context.AfterFunc(engine.ctx, func() { cancelContext(nil) })
+	var stopEngineCancel func() bool
+	if engine != nil && engine.ctx != nil {
+		stopEngineCancel = context.AfterFunc(engine.ctx, func() { cancelContext(nil) })
+	}
 	cancel := func(cause error) {
-		stopEngineCancel()
+		if stopEngineCancel != nil {
+			stopEngineCancel()
+		}
 		cancelContext(cause)
 	}
-	p := &PeerConn{
-		id:            id,
-		handle:        handle,
-		ctrlState:     newCtrlOutState(),
-		wakeCh:        make(chan struct{}, 1),
-		sessionSem:    make(chan struct{}, streamQueueCap),
-		unread:        newFIFO[ethp2p.ReceiveStream](),
-		handshakeIn:   make(chan inboundHandshake, 1),
-		handshakeDone: make(chan struct{}),
-		engine:        engine,
-		ctx:           ctx,
-		cancel:        cancel,
+	return &PeerConn{
+		id:     id,
+		handle: handle,
+		cmds:   make(chan peerCmd, peerInboxCap),
+		events: make(chan peerEvent, peerInboxCap),
+		engine: engine,
+		ctx:    ctx,
+		cancel: cancel,
 	}
-	return p
 }
 
-func (p *PeerConn) channelInboxFor(channelID ChannelID) *channelHandle {
-	m := p.channelInboxes.Load()
-	if m == nil {
-		return nil
-	}
-	return (*m)[channelID]
+func (p *PeerConn) startOn(wg *sync.WaitGroup) {
+	p.done = make(chan struct{})
+	wg.Go(p.run)
 }
 
-// BindChannel registers a channel inbox channel using atomic copy-on-write
-// for lock-free reads on the dispatch hot path.
-func (p *PeerConn) BindChannel(channelID ChannelID, inbox *channelHandle) {
-	newMap := make(map[ChannelID]*channelHandle)
-	if old := p.channelInboxes.Load(); old != nil {
-		maps.Copy(newMap, *old)
+// Close cancels the peer connection binding and waits for its actor and edge
+// goroutines to exit (if started).
+func (p *PeerConn) Close() {
+	p.cancel(nil)
+	if p.done != nil {
+		<-p.done
 	}
-	newMap[channelID] = inbox
-	p.channelInboxes.Store(&newMap)
 }
 
-// UnbindChannel removes the channel inbox for the given channel using atomic
-// copy-on-write.
-func (p *PeerConn) UnbindChannel(channelID ChannelID) {
-	old := p.channelInboxes.Load()
-	if old == nil {
-		return
-	}
-	if _, ok := (*old)[channelID]; !ok {
-		return
-	}
-	newMap := maps.Clone(*old)
-	delete(newMap, channelID)
-	p.channelInboxes.Store(&newMap)
-}
-
-// Run drives the peer through its lifecycle: handshake, active, loops.
-// It blocks until the peer is closed or the context is cancelled.
-func (p *PeerConn) Run() {
-	controlLoopsStarted := false
-	defer func() {
-		p.stop()
-		p.wg.Wait()
-		// Handshake may have succeeded just as Close canceled the context,
-		// before the control loops could take ownership of these streams.
-		if !controlLoopsStarted && p.ctrlIn != nil {
-			p.ctrlIn.CancelRead(streamFailureCode(p.ctx.Err()))
-		}
-		if !controlLoopsStarted && p.ctrlOut != nil {
-			p.ctrlOut.CancelWrite(streamFailureCode(p.ctx.Err()))
-		}
-		p.engine.post(nil, func() { p.engine.handlePeerGone(p) })
-	}()
-
-	// Openers start before the handshake: the peer's HANDSHAKE is itself an
-	// opening message, and may arrive after its session and chunk streams.
-	if !p.startGoroutines(func() {
-		for range maxOpeningReads {
-			p.wg.Go(p.runOpener)
-		}
-	}) {
-		return
-	}
-	// A failed handshake ends the binding with its cause; handlePeerGone
-	// reports it and closes the binding, disposing its queued streams.
-	channels, err := p.handshake()
-	if err != nil {
-		p.cancel(fmt.Errorf("broadcast handshake: %w", err))
-		return
-	}
-	// Control loops start only after the engine has bound this peer's
-	// channels, so readers can route at once and the ctrl reader's events
-	// follow the handshake on the engine actor. Openings read earlier wait in
-	// parked; outbound control state waits for the control loop.
-	p.engine.post(nil, func() { p.engine.handlePeerHandshake(p, channels) })
+func (p *PeerConn) sendCmd(stop <-chan struct{}, cmd peerCmd) bool {
 	select {
-	case <-p.handshakeDone:
+	case p.cmds <- cmd:
+		return true
+	case <-stop:
+		return false
 	case <-p.ctx.Done():
-	}
-	controlLoopsStarted = p.startGoroutines(func() {
-		// The slot channel connects ctrl and data: ctrl notifies data when
-		// chunk slots appear or disappear.
-		slotCh := make(chan slotUpdate, slotUpdateCap)
-		p.wg.Go(func() { p.runCtrlLoop(slotCh) })
-		p.wg.Go(func() { p.runDataLoop(slotCh) })
-		p.wg.Go(p.runCtrlReader)
-		// Dispatching starts session readers with wg.Go, so it runs as a
-		// wg member.
-		p.wg.Go(p.dispatchParked)
-	})
-	if !controlLoopsStarted {
-		return
-	}
-	<-p.ctx.Done()
-}
-
-// startGoroutines runs start under handlersMu unless the binding has ended or
-// Close has begun, and reports whether it ran.
-func (p *PeerConn) startGoroutines(start func()) bool {
-	p.handlersMu.Lock()
-	defer p.handlersMu.Unlock()
-	if p.ctx.Err() != nil || p.closing {
 		return false
 	}
-	start()
-	return true
 }
 
-// enqueueStream hands an incoming stream to the openers. It runs on the
-// engine actor and never blocks.
-func (p *PeerConn) enqueueStream(stream ethp2p.ReceiveStream) {
-	if p.ctx.Err() != nil || !p.unread.push(stream) {
-		stream.CancelRead(wire.Unspecified)
-	}
-}
-
-// disposeQueuedStreams cancels every stream the binding still holds. Close
-// calls it after joining the openers, so nothing is added concurrently, and
-// the engine actor that enqueues streams is the one calling Close.
-func (p *PeerConn) disposeQueuedStreams() {
-	for _, stream := range p.unread.close() {
-		stream.CancelRead(wire.Unspecified)
-	}
-	p.parkMu.Lock()
-	parked := p.parked
-	p.parked = nil
-	p.parkMu.Unlock()
-	for _, o := range parked {
-		o.stream.CancelRead(wire.Unspecified)
-	}
+func (p *PeerConn) sendEvent(evt peerEvent) bool {
 	select {
-	case in := <-p.handshakeIn:
-		in.stream.CancelRead(wire.Unspecified)
-	default:
+	case p.events <- evt:
+		return true
+	case <-p.ctx.Done():
+		return false
 	}
 }
 
-// handshake performs a symmetric handshake: each side opens its outbound
-// control stream and writes its HANDSHAKE while an opener reads the peer's
-// HANDSHAKE from the inbound control stream. Session and chunk openings wait
-// in parked until this handshake completes.
-//
-// Using two unidirectional streams, one per direction, is deliberate: it
-// makes simultaneous open the normal case rather than a race to resolve.
-// Neither side needs a role (initiator or responder), so there is no
-// tie-breaking and no crossed-open state; each side writes on the stream it
-// opened and reads on the one it accepted. A single bidirectional stream
-// would require both sides to agree on who opens it.
-func (p *PeerConn) handshake() ([]ChannelID, error) {
-	ctx, cancel := context.WithTimeout(p.ctx, handshakeTimeout)
-	defer cancel()
+func (p *PeerConn) engineStop() <-chan struct{} {
+	if p.engine != nil && p.engine.ctx != nil {
+		return p.engine.ctx.Done()
+	}
+	return nil
+}
+
+func (p *PeerConn) bindChannel(id ChannelID, handle *channelHandle) {
+	p.sendCmd(p.engineStop(), cmdBindChannel{id: id, handle: handle})
+}
+
+func (p *PeerConn) unbindChannel(id ChannelID) {
+	p.sendCmd(p.engineStop(), cmdUnbindChannel{id: id})
+}
+
+func (p *PeerConn) announceChannel(id ChannelID, present bool) {
+	p.sendCmd(p.engineStop(), cmdAnnounceChannel{id: id, present: present})
+}
+
+func (p *PeerConn) openSession(stop <-chan struct{}, open peerOpenSession) {
+	p.sendCmd(stop, cmdOpenSession{open: open})
+}
+
+func (p *PeerConn) closeSession(stop <-chan struct{}, key sessionKey) {
+	p.sendCmd(stop, cmdCloseSession{key: key})
+}
+
+func (p *PeerConn) closeSessionStream(stop <-chan struct{}, key sessionKey) {
+	p.sendCmd(stop, cmdCloseSessionStream{key: key})
+}
+
+func (p *PeerConn) sendRouting(stop <-chan struct{}, routing peerSendRouting) bool {
+	return p.sendCmd(stop, cmdSendRouting{routing: routing})
+}
+
+func (p *PeerConn) sendChunk(stop <-chan struct{}, chunk peerSendChunk) bool {
+	return p.sendCmd(stop, cmdSendChunk{chunk: chunk})
+}
+
+// run drives the peer's lockless actor loop: handshake, active routing, and cleanup.
+func (p *PeerConn) run() {
+	st := newPeerLoopState(p.ctx)
+	hsCtx, hsCancel := context.WithCancel(p.ctx)
+	handshakeTimer := time.NewTimer(handshakeTimeout)
+
+	defer func() {
+		p.cancel(nil)
+		hsCancel()
+		handshakeTimer.Stop()
+		p.wg.Wait()
+
+		closeCode := streamFailureCode(p.ctx.Err())
+		for _, o := range st.early {
+			o.stream.CancelRead(closeCode)
+		}
+		if !st.loopsStarted {
+			if st.ctrlIn != nil {
+				st.ctrlIn.CancelRead(closeCode)
+			}
+			if st.ctrlOut != nil {
+				st.ctrlOut.CancelWrite(closeCode)
+			}
+		}
+
+		cause := context.Cause(p.ctx)
+		if errors.Is(cause, context.Canceled) {
+			cause = nil
+		}
+		if p.handle != nil {
+			p.handle.Close(wire.Unspecified)
+		}
+		if p.engine != nil && p.engine.cmds != nil {
+			p.engine.sendCmd(nil, cmdPeerGone{peer: p, cause: cause})
+		}
+		close(p.done)
+	}()
+
+	if p.ctx.Err() != nil {
+		return
+	}
+
+	p.wg.Go(p.runInboundAccept)
+	p.wg.Go(func() { p.writeHandshake(hsCtx) })
+
+	for {
+		var timerCh <-chan time.Time
+		if !st.handshakeSentToEngine {
+			timerCh = handshakeTimer.C
+		}
+		select {
+		case <-p.ctx.Done():
+			return
+		case <-timerCh:
+			hsCancel()
+			p.cancel(fmt.Errorf("broadcast handshake: %w", context.DeadlineExceeded))
+			return
+		case cmd := <-p.cmds:
+			p.handleCmd(st, cmd)
+		case evt := <-p.events:
+			p.handleEvent(st, evt, hsCancel, handshakeTimer)
+		}
+	}
+}
+
+func (p *PeerConn) handleCmd(st *peerLoopState, cmd peerCmd) {
+	switch c := cmd.(type) {
+	case cmdHandshakeAck:
+		if p.ctx.Err() != nil || st.loopsStarted {
+			return
+		}
+		st.handshook = true
+		for id, h := range c.channels {
+			st.channels[id] = h
+		}
+		st.ctrl.syncLocal(p.announced, c.localChannels)
+
+		ctrlIn, ctrlOut := st.ctrlIn, st.ctrlOut
+		st.loopsStarted = true
+		p.wg.Go(func() { p.runCtrlReader(ctrlIn) })
+		p.wg.Go(func() { p.runCtrlWriter(ctrlOut, st.ctrlTx) })
+		p.wg.Go(func() { p.runChunkWriter(st.chunkTx) })
+
+		early := st.early
+		st.early = nil
+		var earlyChunks []earlyChunkRoute
+		for _, o := range early {
+			if o.open != nil {
+				if st.activeSessions < streamQueueCap {
+					st.activeSessions++
+					stream, openMsg := o.stream, o.open
+					p.wg.Go(func() { p.runInboundSession(stream, openMsg) })
+				} else {
+					o.stream.CancelRead(wire.Unspecified)
+				}
+				continue
+			}
+			ch := st.channels[ChannelID(o.header.Channel)]
+			if ch == nil {
+				o.stream.CancelRead(wire.Refused)
+				continue
+			}
+			earlyChunks = append(earlyChunks, earlyChunkRoute{ch: ch, stream: o.stream, header: o.header})
+		}
+		if len(earlyChunks) > 0 {
+			p.wg.Go(func() { p.drainEarlyChunks(earlyChunks) })
+		}
+
+		p.maybeDispatchCtrl(st)
+		p.maybeDispatchChunk(st)
+
+	case cmdBindChannel:
+		st.channels[c.id] = c.handle
+
+	case cmdUnbindChannel:
+		delete(st.channels, c.id)
+
+	case cmdAnnounceChannel:
+		st.ctrl.announce(c.id, c.present)
+		p.maybeDispatchCtrl(st)
+
+	case cmdOpenSession:
+		key := sessionKey{channelID: c.open.channelID, messageID: c.open.messageID}
+		st.nextGen++
+		gen := st.nextGen
+		q, exists := st.chunkSessions[key]
+		if !exists {
+			q = &sessionChunkQueue{gen: gen}
+			st.chunkSessions[key] = q
+			st.chunkOrder = append(st.chunkOrder, key)
+		} else {
+			clear(q.pending)
+			q.pending = nil
+			q.streamReady = false
+			q.gen = gen
+		}
+		c.open.openGen = gen
+		st.ctrl.openSession(c.open)
+		p.maybeDispatchCtrl(st)
+
+	case cmdCloseSession:
+		st.ctrl.closeSession(c.key)
+		if q, ok := st.chunkSessions[c.key]; ok {
+			clear(q.pending)
+			delete(st.chunkSessions, c.key)
+			if idx := slices.Index(st.chunkOrder, c.key); idx >= 0 {
+				st.chunkOrder = slices.Delete(st.chunkOrder, idx, idx+1)
+				if len(st.chunkOrder) == 0 {
+					st.rrCursor = 0
+				} else if st.rrCursor > idx {
+					st.rrCursor--
+				} else {
+					st.rrCursor %= len(st.chunkOrder)
+				}
+			}
+		}
+		p.maybeDispatchCtrl(st)
+
+	case cmdCloseSessionStream:
+		st.ctrl.closeSessionStream(c.key)
+		p.maybeDispatchCtrl(st)
+
+	case cmdSendRouting:
+		st.ctrl.setRouting(c.routing)
+		p.maybeDispatchCtrl(st)
+
+	case cmdSendChunk:
+		key := sessionKey{channelID: c.chunk.channelID, messageID: c.chunk.messageID}
+		if q := st.chunkSessions[key]; q != nil {
+			q.pending = append(q.pending, c.chunk)
+			p.maybeDispatchChunk(st)
+		}
+
+	case cmdInspectHeldCount:
+		c.reply <- len(st.early)
+	}
+}
+
+func (p *PeerConn) handleEvent(st *peerLoopState, evt peerEvent, hsCancel context.CancelFunc, handshakeTimer *time.Timer) {
+	switch e := evt.(type) {
+	case evInboundHandshake:
+		if st.inboundHSDone {
+			e.stream.CancelRead(wire.Refused)
+			hsCancel()
+			p.cancel(peerViolation(errors.New("second HANDSHAKE")))
+			return
+		}
+		st.inboundHSDone = true
+		st.ctrlIn = e.stream
+		remote := make([]ChannelID, len(e.msg.Channels))
+		for i, ch := range e.msg.Channels {
+			remote[i] = ChannelID(ch)
+		}
+		st.remoteChannels = remote
+		p.maybeCompleteHandshake(st, hsCancel, handshakeTimer)
+
+	case evOutboundHandshake:
+		if e.err != nil {
+			hsCancel()
+			p.cancel(fmt.Errorf("broadcast handshake: %w", e.err))
+			return
+		}
+		st.outboundHSDone = true
+		st.ctrlOut = e.stream
+		p.maybeCompleteHandshake(st, hsCancel, handshakeTimer)
+
+	case evOpening:
+		if !st.handshook {
+			st.early = append(st.early, e.op)
+			e.reply <- openDecision{parked: true}
+			return
+		}
+		if e.op.open != nil {
+			if st.activeSessions >= streamQueueCap {
+				e.reply <- openDecision{sessionOK: false}
+				return
+			}
+			st.activeSessions++
+			stream, openMsg := e.op.stream, e.op.open
+			p.wg.Go(func() { p.runInboundSession(stream, openMsg) })
+			e.reply <- openDecision{sessionOK: true}
+			return
+		}
+		ch := st.channels[ChannelID(e.op.header.Channel)]
+		e.reply <- openDecision{ch: ch}
+
+	case evLookupChannel:
+		e.reply <- st.channels[e.id]
+
+	case evSessionReaderDone:
+		if st.activeSessions > 0 {
+			st.activeSessions--
+		}
+
+	case evCtrlDone:
+		st.ctrlBusy = false
+		if e.openedKey != nil && e.ok {
+			if q := st.chunkSessions[*e.openedKey]; q != nil && q.gen == e.openGen {
+				q.streamReady = true
+			}
+		}
+		p.maybeDispatchCtrl(st)
+		p.maybeDispatchChunk(st)
+
+	case evChunkDone:
+		st.chunkBusy = false
+		p.maybeDispatchChunk(st)
+	}
+}
+
+func (p *PeerConn) maybeCompleteHandshake(st *peerLoopState, hsCancel context.CancelFunc, handshakeTimer *time.Timer) {
+	if !st.inboundHSDone || !st.outboundHSDone || st.handshakeSentToEngine {
+		return
+	}
+	st.handshakeSentToEngine = true
+	handshakeTimer.Stop()
+	hsCancel()
+	remote := st.remoteChannels
+	p.wg.Go(func() {
+		p.engine.sendCmd(p.ctx.Done(), cmdPeerReady{peer: p, channels: remote})
+	})
+}
+
+func (p *PeerConn) maybeDispatchCtrl(st *peerLoopState) {
+	if !st.handshook || st.ctrlBusy {
+		return
+	}
+	evt, ok := st.ctrl.next()
+	if !ok {
+		return
+	}
+	st.ctrlBusy = true
+	// st.ctrlTx has capacity 1 and is only written when !st.ctrlBusy.
+	st.ctrlTx <- evt
+}
+
+func (p *PeerConn) maybeDispatchChunk(st *peerLoopState) {
+	if !st.handshook || st.chunkBusy || len(st.chunkOrder) == 0 {
+		return
+	}
+	n := len(st.chunkOrder)
+	start := st.rrCursor % n
+	for off := range n {
+		idx := (start + off) % n
+		key := st.chunkOrder[idx]
+		q := st.chunkSessions[key]
+		if q == nil || !q.streamReady || len(q.pending) == 0 {
+			continue
+		}
+		chunk := q.pending[0]
+		q.pending[0] = peerSendChunk{}
+		q.pending = q.pending[1:]
+		st.rrCursor = (idx + 1) % n
+		st.chunkBusy = true
+		// st.chunkTx has capacity 1 and is only written when !st.chunkBusy.
+		st.chunkTx <- chunk
+		return
+	}
+}
+
+// writeHandshake opens the outbound control stream and sends HANDSHAKE
+// concurrently with inbound HANDSHAKE reception so large channel lists never
+// deadlock against QUIC stream flow control.
+func (p *PeerConn) writeHandshake(hsCtx context.Context) {
 	channelStrings := make([]string, len(p.announced))
-	for i, t := range p.announced {
-		channelStrings[i] = string(t)
+	for i, ch := range p.announced {
+		channelStrings[i] = string(ch)
 	}
 	hsMsg := &bcastpb.Bcast_Handshake{Channels: channelStrings}
 
-	// Both Handshakes may be larger than the initial stream window: only
-	// maxBroadcastFrame bounds the channel list. Such a write completes only as the
-	// peer reads, so the write must overlap the read; writing first and
-	// reading second deadlocks when both frames are large. A failed half
-	// cancels ctx to end the other, and the writer is joined on every exit.
-	type written struct {
-		out ethp2p.SendStream
-		err error
-	}
-	writeCh := make(chan written, 1)
-	go func() {
-		out, err := p.handle.OpenUniStream(ctx)
-		if err == nil {
-			stop := ctxutil.OnCancel(ctx, func() { out.CancelWrite(streamFailureCode(ctx.Err())) })
-			err = writeFrame(out, handshakeFrame, hsMsg)
-			stop()
-			if err == nil {
-				err = ctx.Err()
-			}
-			if err != nil {
-				// Writes never cancel a side, so end it here before abandoning the stream.
-				out.CancelWrite(streamFailureCode(err))
-			}
+	out, err := p.handle.OpenUniStream(hsCtx)
+	if err == nil {
+		err = streamio.WithWrite(hsCtx, out, 0, streamFailureCode, func() error {
+			return writeFrame(out, handshakeFrame, hsMsg)
+		})
+		if err != nil && hsCtx.Err() == nil {
+			out.CancelWrite(streamFailureCode(err))
 		}
-		if err != nil {
-			cancel()
+	}
+	if !p.sendEvent(evOutboundHandshake{stream: out, err: err}) {
+		if err == nil && out != nil {
+			out.CancelWrite(streamFailureCode(p.ctx.Err()))
 		}
-		writeCh <- written{out, err}
-	}()
-
-	// A HANDSHAKE left in handshakeIn is cancelled by disposeQueuedStreams.
-	var in inboundHandshake
-	var err error
-	select {
-	case in = <-p.handshakeIn:
-	case <-ctx.Done():
-		err = ctx.Err()
 	}
-	if err != nil {
-		cancel()
-	}
-	w := <-writeCh
-	if err != nil || w.err != nil {
-		// Each half ended its own stream on failure; end the one that succeeded.
-		if err == nil {
-			in.stream.CancelRead(streamFailureCode(w.err))
-		}
-		if w.err == nil {
-			w.out.CancelWrite(streamFailureCode(err))
-		}
-		return nil, errors.Join(err, w.err)
-	}
-
-	p.ctrlOut, p.ctrlIn = w.out, in.stream
-	remoteChannels := make([]ChannelID, len(in.msg.Channels))
-	for i, t := range in.msg.Channels {
-		remoteChannels[i] = ChannelID(t)
-	}
-	return remoteChannels, nil
-}
-
-// Close stops the peer and waits for its broadcast goroutines.
-func (p *PeerConn) Close() {
-	p.closeOnce.Do(func() {
-		p.stop()
-		p.handlersMu.Lock()
-		p.closing = true
-		p.handlersMu.Unlock()
-		p.wg.Wait()
-		p.disposeQueuedStreams()
-	})
-}
-
-func (p *PeerConn) stop() {
-	p.cancel(nil)
-	p.ctrlState.close()
 }

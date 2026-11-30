@@ -92,6 +92,13 @@ type channelPublish[CI ChunkIdent, R Wire] struct {
 	errCh        chan error
 }
 
+type channelSubscribe struct {
+	ch    chan FullMessage
+	errCh chan error
+}
+
+func (channelSubscribe) channelEvent() {}
+
 type channelChunkSent struct {
 	messageID MessageID
 	peerID    identity.PeerID
@@ -142,7 +149,7 @@ type peerOpenSession struct {
 	messageID      MessageID
 	preamble       []byte
 	initialRouting []byte // embedded in SessionOpen proto message
-	chunkOutbox    <-chan peerSendChunk
+	openGen        uint64 // internal PeerConn generation matching evCtrlDone
 }
 
 type peerSubscribe struct {

@@ -1,11 +1,11 @@
 package broadcast
 
-import "sync"
+import "slices"
 
+// ctrlOutState is a pure single-owner state machine (owned exclusively by
+// PeerConn.run) that coalesces desired outbound channel and session control
+// transitions and yields them in exact 6-phase priority order.
 type ctrlOutState struct {
-	mu        sync.Mutex
-	ready     chan struct{}
-	closed    bool
 	channels  map[ChannelID]*channelOut
 	sessions  map[sessionKey]*sessionOut
 	nextOrder uint64
@@ -24,7 +24,6 @@ type sessionOut struct {
 
 func newCtrlOutState() *ctrlOutState {
 	return &ctrlOutState{
-		ready:    make(chan struct{}, 1),
 		channels: make(map[ChannelID]*channelOut),
 		sessions: make(map[sessionKey]*sessionOut),
 	}
@@ -32,11 +31,6 @@ func newCtrlOutState() *ctrlOutState {
 
 // announceInitial records the channel set already carried by Hello.
 func (s *ctrlOutState) announceInitial(ids []ChannelID) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return
-	}
 	for _, id := range ids {
 		if s.channels[id] == nil {
 			s.channels[id] = &channelOut{want: true, announced: true}
@@ -44,12 +38,23 @@ func (s *ctrlOutState) announceInitial(ids []ChannelID) {
 	}
 }
 
-func (s *ctrlOutState) announce(id ChannelID, present bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return
+// syncLocal initializes Hello announcements and queues deltas for channels that
+// appeared or disappeared while the peer handshake was in flight.
+func (s *ctrlOutState) syncLocal(announced, local []ChannelID) {
+	s.announceInitial(announced)
+	for _, id := range local {
+		if !slices.Contains(announced, id) {
+			s.announce(id, true)
+		}
 	}
+	for _, id := range announced {
+		if !slices.Contains(local, id) {
+			s.announce(id, false)
+		}
+	}
+}
+
+func (s *ctrlOutState) announce(id ChannelID, present bool) {
 	c := s.channels[id]
 	if c == nil {
 		c = &channelOut{}
@@ -68,15 +73,9 @@ func (s *ctrlOutState) announce(id ChannelID, present bool) {
 			}
 		}
 	}
-	s.signal()
 }
 
 func (s *ctrlOutState) openSession(event peerOpenSession) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return
-	}
 	key := sessionKey{channelID: event.channelID, messageID: event.messageID}
 	out := s.session(key)
 	if out.close {
@@ -89,35 +88,17 @@ func (s *ctrlOutState) openSession(event peerOpenSession) {
 	}
 	pending := event
 	out.pendingOpen = &pending
-	s.signal()
 }
 
 func (s *ctrlOutState) closeSession(key sessionKey) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return
-	}
 	s.session(key).close = true
-	s.signal()
 }
 
 func (s *ctrlOutState) closeSessionStream(key sessionKey) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return
-	}
 	s.session(key).closeStream = true
-	s.signal()
 }
 
 func (s *ctrlOutState) setRouting(event peerSendRouting) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return false
-	}
 	key := sessionKey{channelID: event.channelID, messageID: event.messageID}
 	out := s.sessions[key]
 	if out == nil {
@@ -127,7 +108,6 @@ func (s *ctrlOutState) setRouting(event peerSendRouting) bool {
 		event.update = []byte{}
 	}
 	out.routing = event.update
-	s.signal()
 	return true
 }
 
@@ -141,22 +121,9 @@ func (s *ctrlOutState) session(key sessionKey) *sessionOut {
 	return out
 }
 
-func (s *ctrlOutState) signal() {
-	select {
-	case s.ready <- struct{}{}:
-	default:
-	}
-}
-
 // next returns one transition in phase order, marking it consumed before the
 // caller performs its write.
 func (s *ctrlOutState) next() (peerCtrlEvent, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return nil, false
-	}
-
 	for {
 		key, out := s.firstSession(func(out *sessionOut) bool { return out.close })
 		if out == nil {
@@ -228,12 +195,4 @@ func (s *ctrlOutState) firstSession(match func(*sessionOut) bool) (sessionKey, *
 		}
 	}
 	return key, first
-}
-
-func (s *ctrlOutState) close() {
-	s.mu.Lock()
-	s.closed = true
-	clear(s.channels)
-	clear(s.sessions)
-	s.mu.Unlock()
 }

@@ -1,6 +1,7 @@
 package broadcast
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -9,7 +10,7 @@ import (
 	ethp2p "github.com/ethp2p/ethp2p"
 	bcastpb "github.com/ethp2p/ethp2p/broadcast/pb"
 	"github.com/ethp2p/ethp2p/frame"
-	"github.com/ethp2p/ethp2p/internal/ctxutil"
+	"github.com/ethp2p/ethp2p/internal/streamio"
 	"github.com/ethp2p/ethp2p/wire"
 )
 
@@ -18,37 +19,55 @@ const (
 	maxChunkDataSize = 1 << 20 // 1 MiB
 )
 
-// runOpener reads opening messages until the binding ends.
-func (p *PeerConn) runOpener() {
+var errChannelClosed = errors.New("channel closed")
+
+// runInboundAccept reads incoming unidirectional broadcast streams directly via
+// peerHandle.AcceptUniStream, bounding concurrent opening-message reads with
+// openSem.
+func (p *PeerConn) runInboundAccept() {
+	openSem := make(chan struct{}, maxOpeningReads)
 	for {
-		if p.ctx.Err() != nil {
-			return
-		}
-		if stream, ok := p.unread.pop(); ok {
-			p.open(stream)
-			continue
-		}
 		select {
-		case <-p.unread.ready:
+		case openSem <- struct{}{}:
 		case <-p.ctx.Done():
 			return
 		}
+		s, err := p.handle.AcceptUniStream(p.ctx)
+		if err != nil {
+			<-openSem
+			return
+		}
+		p.wg.Go(func() {
+			p.openWithRelease(s, func() { <-openSem })
+		})
 	}
 }
 
-// open reads s's opening message and routes the stream by it. A malformed,
-// oversized, unknown or misplaced opening message is a peer violation; a
-// timeout, a reset or the binding's end is not.
+// open reads a single stream's opening message and routes it (without semaphore).
 func (p *PeerConn) open(s ethp2p.ReceiveStream) {
-	_ = s.SetReadDeadline(time.Now().Add(openingTimeout))
-	stop := ctxutil.OnCancel(p.ctx, func() { s.CancelRead(streamFailureCode(p.ctx.Err())) })
-	typ, data, err := frame.ReadLimit(s, openingLimit)
-	stop()
-	// Clear the deadline so it doesn't leak into the stream's later reads,
-	// which set their own.
-	_ = s.SetReadDeadline(time.Time{})
+	p.openWithRelease(s, nil)
+}
+
+func (p *PeerConn) openWithRelease(s ethp2p.ReceiveStream, release func()) {
+	released := false
+	releaseOnce := func() {
+		if !released && release != nil {
+			released = true
+			release()
+		}
+	}
+	defer releaseOnce()
+
+	var (
+		typ  frame.Type
+		data []byte
+	)
+	err := streamio.WithRead(p.ctx, s, openingTimeout, streamFailureCode, func() error {
+		var readErr error
+		typ, data, readErr = frame.ReadLimit(s, openingLimit)
+		return readErr
+	})
 	if p.ctx.Err() != nil {
-		s.CancelRead(streamFailureCode(p.ctx.Err()))
 		return
 	}
 	if err != nil {
@@ -56,10 +75,10 @@ func (p *PeerConn) open(s ethp2p.ReceiveStream) {
 			p.violate(s, fmt.Errorf("opening message: %w", err))
 			return
 		}
-		// Reads never cancel a side, so end it here with the read error's code.
 		s.CancelRead(streamCancellationCode(err))
 		return
 	}
+
 	switch typ {
 	case handshakeFrame:
 		msg := new(bcastpb.Bcast_Handshake)
@@ -67,68 +86,71 @@ func (p *PeerConn) open(s ethp2p.ReceiveStream) {
 			p.violate(s, err)
 			return
 		}
-		// Each side opens exactly one control stream per binding, so a
-		// second HANDSHAKE is a violation, not a simultaneous open.
-		if !p.bcastTaken.CompareAndSwap(false, true) {
-			p.violate(s, errors.New("second HANDSHAKE"))
-			return
+		releaseOnce()
+		if !p.sendEvent(evInboundHandshake{stream: s, msg: msg}) {
+			s.CancelRead(streamFailureCode(p.ctx.Err()))
 		}
-		p.handshakeIn <- inboundHandshake{stream: s, msg: msg}
 	case openFrame:
 		msg := new(bcastpb.Sess_Open)
 		if err := unmarshalFrame(data, msg); err != nil {
 			p.violate(s, err)
 			return
 		}
-		p.admit(opening{stream: s, open: msg})
+		releaseOnce()
+		p.admitOpening(opening{stream: s, open: msg})
 	case headerFrame:
 		msg := new(bcastpb.Chunk_Header)
 		if err := unmarshalFrame(data, msg); err != nil {
 			p.violate(s, err)
 			return
 		}
-		p.admit(opening{stream: s, header: msg})
+		releaseOnce()
+		p.admitOpening(opening{stream: s, header: msg})
 	default:
 		p.violate(s, fmt.Errorf("frame type %d cannot open a stream", typ))
 	}
 }
 
-// admit holds an opening until the handshake completes, then dispatches it.
-func (p *PeerConn) admit(o opening) {
-	p.parkMu.Lock()
-	if !p.handshook {
-		p.parked = append(p.parked, o)
-		p.parkMu.Unlock()
+func (p *PeerConn) admitOpening(o opening) {
+	reply := make(chan openDecision, 1)
+	if !p.sendEvent(evOpening{op: o, reply: reply}) {
+		o.stream.CancelRead(streamFailureCode(p.ctx.Err()))
 		return
 	}
-	p.parkMu.Unlock()
-	p.dispatch(o)
-}
-
-// dispatchParked marks the handshake complete and dispatches the openings
-// held until then. Run starts it once the engine has bound the peer.
-func (p *PeerConn) dispatchParked() {
-	p.parkMu.Lock()
-	p.handshook = true
-	parked := p.parked
-	p.parked = nil
-	p.parkMu.Unlock()
-	for _, o := range parked {
-		p.dispatch(o)
+	var dec openDecision
+	select {
+	case dec = <-reply:
+	case <-p.ctx.Done():
+		o.stream.CancelRead(streamFailureCode(p.ctx.Err()))
+		return
 	}
-}
-
-// dispatch runs on a p.wg member, so the session readers it starts never race
-// Close's wg.Wait.
-func (p *PeerConn) dispatch(o opening) {
+	if dec.parked {
+		return
+	}
 	if o.open != nil {
-		p.acceptSession(o.stream, o.open)
+		if !dec.sessionOK {
+			o.stream.CancelRead(wire.Unspecified)
+		}
 		return
 	}
-	p.routeChunk(o.stream, o.header)
+	if dec.ch == nil {
+		o.stream.CancelRead(wire.Refused)
+		return
+	}
+	p.routeChunk(dec.ch, o.stream, o.header)
 }
 
-// violate refuses s and ends the binding with a violation cause. Run's exit
+func (p *PeerConn) drainEarlyChunks(chunks []earlyChunkRoute) {
+	for _, item := range chunks {
+		if p.ctx.Err() != nil {
+			item.stream.CancelRead(streamFailureCode(p.ctx.Err()))
+			continue
+		}
+		p.routeChunk(item.ch, item.stream, item.header)
+	}
+}
+
+// violate refuses s and ends the binding with a violation cause. run()'s exit
 // reports it through OnPeerGone and closes the stack handle.
 func (p *PeerConn) violate(s ethp2p.ReceiveStream, err error) {
 	s.CancelRead(wire.Refused)
@@ -137,52 +159,40 @@ func (p *PeerConn) violate(s ethp2p.ReceiveStream, err error) {
 
 func peerViolation(err error) error { return fmt.Errorf("%w: %w", ErrPeerViolation, err) }
 
-func (p *PeerConn) acceptSession(stream ethp2p.ReceiveStream, open *bcastpb.Sess_Open) {
-	select {
-	case p.sessionSem <- struct{}{}:
-		p.wg.Go(func() {
-			defer func() { <-p.sessionSem }()
-			p.runInboundSession(stream, open)
-		})
-	case <-p.ctx.Done():
-		stream.CancelRead(wire.Unspecified)
-	default:
-		// A session needs chunk streams to finish; waiting here could exhaust
-		// the stream credit those need, so excess sessions are reset at once.
-		stream.CancelRead(wire.Unspecified)
-	}
-}
-
 // runInboundSession reads a session stream after its OPEN: a PREAMBLE frame,
 // then UPDATE frames. FIN means the peer disposed its session; a reset with
 // Reconstructed means it reconstructed the object.
 func (p *PeerConn) runInboundSession(s ethp2p.ReceiveStream, so *bcastpb.Sess_Open) {
-	stop := ctxutil.OnCancel(p.ctx, func() { s.CancelRead(streamFailureCode(p.ctx.Err())) })
-	defer stop()
+	defer func() { p.sendEvent(evSessionReaderDone{}) }()
 
 	preamble := new(bcastpb.Sess_Preamble)
-	_ = s.SetReadDeadline(time.Now().Add(openingTimeout))
-	err := readFrame(s, preambleFrame, preamble)
-	_ = s.SetReadDeadline(time.Time{})
+	err := streamio.WithRead(p.ctx, s, openingTimeout, streamFailureCode, func() error {
+		return readFrame(s, preambleFrame, preamble)
+	})
+	if p.ctx.Err() != nil {
+		return
+	}
 	if err != nil {
-		stop()
-		// Reads never cancel a side, so end it here with the read error's code.
-		s.CancelRead(streamCancellationCode(errors.Join(err, p.ctx.Err())))
+		s.CancelRead(streamCancellationCode(err))
 		return
 	}
 
 	channelID := ChannelID(so.Channel)
 	messageID := MessageID(so.ObjectId)
 
-	p.engine.config.Observer.OnPreambleOpened(p.id, channelID, messageID)
+	if p.engine != nil && p.engine.config.Observer != nil {
+		p.engine.config.Observer.OnPreambleOpened(p.id, channelID, messageID)
+	}
 
-	ch := p.channelInboxFor(channelID)
+	ch := p.lookupChannel(channelID)
 	if ch == nil {
-		s.CancelRead(wire.Refused)
+		if p.ctx.Err() != nil {
+			s.CancelRead(streamFailureCode(p.ctx.Err()))
+		} else {
+			s.CancelRead(wire.Refused)
+		}
 		return
 	}
-	stopChannel := ctxutil.OnCancel(ch.ctx, func() { s.CancelRead(wire.Unspecified) })
-	defer stopChannel()
 
 	select {
 	case ch.inbox <- channelSessionOpen{
@@ -199,8 +209,7 @@ func (p *PeerConn) runInboundSession(s ethp2p.ReceiveStream, so *bcastpb.Sess_Op
 	}
 
 	// Whatever ends the stream except Reconstructed removes this peer from the
-	// session. If the connection itself is going away, handlePeerUnbound
-	// covers it, so the event is skipped once p.ctx is done.
+	// session. If the connection itself is going away, handlePeerUnbound covers it.
 	reconstructed := false
 	defer func() {
 		if reconstructed {
@@ -213,10 +222,24 @@ func (p *PeerConn) runInboundSession(s ethp2p.ReceiveStream, so *bcastpb.Sess_Op
 		}
 	}()
 
+	uCtx, uCleanup := joinPeerAndChannel(p.ctx, ch.ctx)
+	defer uCleanup()
+	cancelCode := func(cause error) wire.Code {
+		if errors.Is(cause, errChannelClosed) {
+			return wire.Unspecified
+		}
+		return streamFailureCode(cause)
+	}
+
 	for {
 		ru := new(bcastpb.Sess_Update)
-		if err := readFrame(s, updateFrame, ru); err != nil {
-			stop()
+		err := streamio.WithRead(uCtx, s, 0, cancelCode, func() error {
+			return readFrame(s, updateFrame, ru)
+		})
+		if uCtx.Err() != nil {
+			return
+		}
+		if err != nil {
 			if errors.Is(err, io.EOF) {
 				return
 			}
@@ -231,7 +254,7 @@ func (p *PeerConn) runInboundSession(s ethp2p.ReceiveStream, so *bcastpb.Sess_Op
 				}
 				return
 			}
-			s.CancelRead(streamCancellationCode(errors.Join(err, p.ctx.Err())))
+			s.CancelRead(streamCancellationCode(err))
 			return
 		}
 		select {
@@ -246,14 +269,25 @@ func (p *PeerConn) runInboundSession(s ethp2p.ReceiveStream, so *bcastpb.Sess_Op
 	}
 }
 
+func (p *PeerConn) lookupChannel(id ChannelID) *channelHandle {
+	reply := make(chan *channelHandle, 1)
+	if !p.sendEvent(evLookupChannel{id: id, reply: reply}) {
+		return nil
+	}
+	select {
+	case ch := <-reply:
+		return ch
+	case <-p.ctx.Done():
+		return nil
+	}
+}
+
 // routeChunk hands a chunk stream, positioned after its HEADER, to its channel.
-func (p *PeerConn) routeChunk(s ethp2p.ReceiveStream, header *bcastpb.Chunk_Header) {
-	ch := p.channelInboxFor(ChannelID(header.Channel))
+func (p *PeerConn) routeChunk(ch *channelHandle, s ethp2p.ReceiveStream, header *bcastpb.Chunk_Header) {
 	if ch == nil {
 		s.CancelRead(wire.Refused)
 		return
 	}
-
 	select {
 	case ch.inbox <- channelChunkStream{peerID: p.id, frame: header, stream: s}:
 		// Channel.drainInbox starts only after ch.ctx ends, so a send it
@@ -266,4 +300,13 @@ func (p *PeerConn) routeChunk(s ethp2p.ReceiveStream, header *bcastpb.Chunk_Head
 	case <-p.ctx.Done():
 		s.CancelRead(streamFailureCode(p.ctx.Err()))
 	}
+}
+
+func joinPeerAndChannel(peerCtx, chCtx context.Context) (context.Context, func()) {
+	ctx, cancel := context.WithCancelCause(peerCtx)
+	stop := context.AfterFunc(chCtx, func() { cancel(errChannelClosed) })
+	if chCtx.Err() != nil {
+		cancel(errChannelClosed)
+	}
+	return ctx, func() { stop(); cancel(nil) }
 }

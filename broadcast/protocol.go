@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 
-	ethp2p "github.com/ethp2p/ethp2p"
 	"github.com/ethp2p/ethp2p/frame"
 	"github.com/ethp2p/ethp2p/wire"
 )
@@ -56,23 +55,4 @@ func streamCancellationCode(cause error) wire.Code {
 		return wire.Refused
 	}
 	return wire.Unspecified
-}
-
-// Register adds broadcast's Protocol to a stack before the stack starts, and
-// may succeed only once per engine. Per the startup choreography it is called
-// once, before Stack.Start, and never races Close.
-func (e *Engine) Register(stack *ethp2p.Stack) error {
-	if e.proto != nil {
-		return errors.New("broadcast already registered")
-	}
-	if e.ctx.Err() != nil {
-		return errors.New("broadcast engine closed")
-	}
-	proto, err := stack.Register(Protocol, e.deliveryWake)
-	if err != nil {
-		return err
-	}
-	e.proto = proto
-	e.Start()
-	return nil
 }

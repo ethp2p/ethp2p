@@ -49,6 +49,13 @@ func (s *stalledSessionOpener) OpenUniStream(ctx context.Context) (ethp2p.SendSt
 	return nil, ctx.Err()
 }
 
+func (*stalledSessionOpener) AcceptUniStream(ctx context.Context) (ethp2p.ReceiveStream, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func (*stalledSessionOpener) Context() context.Context { return context.Background() }
+
 // goneObserver records OnPeerGone. The tests that use it call the engine's
 // handlers from their own goroutine, which is the only one that reports.
 type goneObserver struct {
@@ -229,11 +236,10 @@ func (s *recordingReceiveStream) CancelReadCodes() []uint64 {
 }
 
 type outcomeFixture struct {
-	ctx   context.Context
-	conn  *transport.Conn
-	peer  *ethp2p.Peer
-	proto *ethp2p.Registration
-	wake  chan struct{}
+	ctx  context.Context
+	conn *transport.Conn
+	peer *ethp2p.Peer
+	reg  *ethp2p.Registration
 }
 
 func (f *outcomeFixture) openIncoming(t *testing.T, payload []byte) *wireReceiveProbe {
@@ -261,11 +267,11 @@ func (f *outcomeFixture) incoming(t *testing.T, reader io.Reader) (*wireReceiveP
 		}
 	}
 	raw := f.openIncoming(t, payload)
-	event := nextOutcomeEvent(t, f.proto, f.wake)
-	if event.Kind != ethp2p.StreamIn {
-		t.Fatalf("event = %+v", event)
+	stream, err := f.peer.AcceptUniStream(f.ctx)
+	if err != nil {
+		t.Fatalf("AcceptUniStream: %v", err)
 	}
-	return raw, event.Stream
+	return raw, stream
 }
 
 // These probes observe actual numeric reset codes on the remote QUIC endpoint.
@@ -481,6 +487,8 @@ func (t *testTransport) AcceptUniStream(context.Context) (ethp2p.ReceiveStream, 
 	return &testStream{send: t.streamSend, recv: t.streamRecv, ctx: t.ctx}, nil
 }
 
+func (t *testTransport) Context() context.Context { return t.ctx }
+
 // testStream implements ethp2p.Stream for in-process broadcast testing.
 type testStream struct {
 	send   chan []byte
@@ -615,9 +623,9 @@ func testFrame(t *testing.T, typ frame.Type, msg proto.Message) []byte {
 	return frame.Append(nil, typ, raw)
 }
 
-func nextCtrlEvent(t *testing.T, p *PeerConn) peerCtrlEvent {
+func nextCtrlEvent(t *testing.T, state *ctrlOutState) peerCtrlEvent {
 	t.Helper()
-	event, ok := p.ctrlState.next()
+	event, ok := state.next()
 	if !ok {
 		t.Fatal("control state has no next event")
 	}
@@ -625,8 +633,6 @@ func nextCtrlEvent(t *testing.T, p *PeerConn) peerCtrlEvent {
 }
 
 func ctrlStateCounts(state *ctrlOutState) (channels, sessions int) {
-	state.mu.Lock()
-	defer state.mu.Unlock()
 	return len(state.channels), len(state.sessions)
 }
 
@@ -642,26 +648,39 @@ func newOpeningObserver() *openingObserver {
 func newRawBroadcastPeer(t *testing.T, attach func(*Engine)) *rawBroadcastPeer {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	t.Cleanup(cancel)
 	client, server := transporttest.NewEndpoint(t), transporttest.NewEndpoint(t)
 	stack, err := ethp2p.NewStack(server.Eth, ethp2p.Config{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	obs := newOpeningObserver()
-	engine := NewEngine(EngineConfig{Observer: obs})
-	if err := engine.Register(stack); err != nil {
+	reg, err := stack.Register(Protocol)
+	if err != nil {
 		t.Fatal(err)
 	}
+	obs := newOpeningObserver()
+	engine := NewEngine(EngineConfig{Observer: obs})
 	if attach != nil {
 		attach(engine)
 	}
 	if err := stack.Start(); err != nil {
 		t.Fatal(err)
 	}
+	serveDone := make(chan struct{})
+	engineDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		_ = ethp2p.Serve(ctx, stack, nil)
+	}()
+	go func() {
+		defer close(engineDone)
+		_ = engine.Serve(ctx, reg)
+	}()
 	t.Cleanup(func() {
+		cancel()
 		_ = stack.Close()
 		_ = engine.Close()
+		<-serveDone
+		<-engineDone
 	})
 	raw, err := transporttest.DialHello(ctx, client, server, transporttest.Hello{Protocols: []wire.Protocol{Protocol}})
 	if err != nil {
@@ -682,23 +701,30 @@ func requireViolation(t *testing.T, err error) {
 func awaitHeld(t *testing.T, r *rawBroadcastPeer, n int) {
 	t.Helper()
 	for {
-		held := make(chan int, 1)
-		r.engine.post(nil, func() {
-			count := 0
-			for _, p := range r.engine.bindings {
-				p.parkMu.Lock()
-				count += len(p.parked)
-				p.parkMu.Unlock()
-			}
-			held <- count
-		})
+		peersReply := make(chan []*PeerConn, 1)
+		if !r.engine.sendCmd(r.ctx.Done(), cmdInspectPeers{reply: peersReply}) {
+			t.Fatalf("binding did not hold %d openings", n)
+		}
+		var peers []*PeerConn
 		select {
-		case got := <-held:
-			if got == n {
-				return
-			}
+		case peers = <-peersReply:
 		case <-r.ctx.Done():
 			t.Fatalf("binding did not hold %d openings", n)
+		}
+		count := 0
+		for _, p := range peers {
+			heldReply := make(chan int, 1)
+			if p.sendCmd(r.ctx.Done(), cmdInspectHeldCount{reply: heldReply}) {
+				select {
+				case c := <-heldReply:
+					count += c
+				case <-r.ctx.Done():
+					t.Fatalf("binding did not hold %d openings", n)
+				}
+			}
+		}
+		if count == n {
+			return
 		}
 		select {
 		case <-time.After(time.Millisecond):
@@ -715,8 +741,7 @@ func newOutcomeFixture(t *testing.T) *outcomeFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wake := make(chan struct{}, 1)
-	proto, err := stack.Register(Protocol, wake)
+	reg, err := stack.Register(Protocol)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -726,37 +751,30 @@ func newOutcomeFixture(t *testing.T) *outcomeFixture {
 	t.Cleanup(func() { _ = stack.Close() })
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	t.Cleanup(cancel)
-	raw, err := transporttest.DialHello(ctx, client, server, transporttest.Hello{Protocols: []wire.Protocol{Protocol}})
+
+	dialCh := make(chan *transporttest.RawPeer, 1)
+	dialErr := make(chan error, 1)
+	go func() {
+		raw, err := transporttest.DialHello(ctx, client, server, transporttest.Hello{Protocols: []wire.Protocol{Protocol}})
+		dialErr <- err
+		dialCh <- raw
+	}()
+	pending, err := stack.Accept(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	conn := raw.Conn
-	up := nextOutcomeEvent(t, proto, wake)
-	if up.Kind != ethp2p.PeerUp {
-		t.Fatal("missing peer")
+	if err := pending.Admit(); err != nil {
+		t.Fatal(err)
 	}
-	select {
-	case <-wake:
-	default:
+	if err := <-dialErr; err != nil {
+		t.Fatal(err)
 	}
-	return &outcomeFixture{ctx: ctx, conn: conn, peer: up.Peer, proto: proto, wake: wake}
-}
-
-func nextOutcomeEvent(t *testing.T, proto *ethp2p.Registration, wake <-chan struct{}) ethp2p.Event {
-	t.Helper()
-	timeout := time.NewTimer(time.Second)
-	defer timeout.Stop()
-	for {
-		if event, ok := proto.Next(); ok {
-			return event
-		}
-		select {
-		case <-wake:
-		case <-timeout.C:
-			t.Fatal("stack did not deliver event")
-			return ethp2p.Event{}
-		}
+	raw := <-dialCh
+	peer, err := reg.AcceptPeer(ctx)
+	if err != nil {
+		t.Fatal(err)
 	}
+	return &outcomeFixture{ctx: ctx, conn: raw.Conn, peer: peer, reg: reg}
 }
 
 // requireCode fails unless the transport saw exactly one cancellation, with want.
@@ -775,19 +793,49 @@ func newMockStrategy() *mockStrategy {
 
 func testPeer(peerID identity.PeerID) *PeerConn {
 	ctx, cancel := context.WithCancelCause(context.Background())
-	_ = cancel
-	bcastOut, _ := newTestBcastStreams(ctx)
 	return &PeerConn{
-		id:            peerID,
-		handle:        newHighCapTransport(context.Background()),
-		ctrlOut:       bcastOut,
-		ctrlState:     newCtrlOutState(),
-		unread:        newFIFO[ethp2p.ReceiveStream](),
-		wakeCh:        make(chan struct{}, 1),
-		ctx:           ctx,
-		cancel:        cancel,
-		handshakeDone: make(chan struct{}),
+		id:     peerID,
+		handle: newHighCapTransport(ctx),
+		cmds:   make(chan peerCmd, peerInboxCap),
+		events: make(chan peerEvent, peerInboxCap),
+		ctx:    ctx,
+		cancel: cancel,
 	}
+}
+
+// startActorWriters starts PeerConn's cmd/event actor loop with ctrl and chunk
+// writers already handshook (skipping network handshake) for unit tests.
+func startActorWriters(t *testing.T, p *PeerConn, ctrlOut ethp2p.SendStream) <-chan struct{} {
+	t.Helper()
+	st := newPeerLoopState(p.ctx)
+	st.handshook = true
+	st.loopsStarted = true
+	st.ctrlOut = ctrlOut
+	done := make(chan struct{})
+	p.done = done
+	p.wg.Go(func() { p.runCtrlWriter(ctrlOut, st.ctrlTx) })
+	p.wg.Go(func() { p.runChunkWriter(st.chunkTx) })
+	go func() {
+		defer close(done)
+		timer := time.NewTimer(time.Hour)
+		defer timer.Stop()
+		timer.Stop()
+		defer func() {
+			p.cancel(nil)
+			p.wg.Wait()
+		}()
+		for {
+			select {
+			case <-p.ctx.Done():
+				return
+			case cmd := <-p.cmds:
+				p.handleCmd(st, cmd)
+			case evt := <-p.events:
+				p.handleEvent(st, evt, func() {}, timer)
+			}
+		}
+	}()
+	return done
 }
 
 func newTestChannel(inbox chan channelEvent) *Channel[*testChunk, *testRouting, *testPreamble] {

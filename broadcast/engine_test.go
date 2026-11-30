@@ -2,6 +2,7 @@ package broadcast
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -17,13 +18,17 @@ var _ ethp2p.ReceiveStream = (*fakeReceiveStream)(nil)
 func TestDuplicateChannelReportsError(t *testing.T) {
 	observer := &recordingObserver{attached: make(chan error, 2)}
 	engine := NewEngine(EngineConfig{Observer: observer})
-	engine.Start()
 	defer engine.Close()
 
-	first := AttachChannel[*testChunk, *testRouting, *testPreamble](engine, "duplicate", newMockScheme())
+	first, err := AttachChannel[*testChunk, *testRouting, *testPreamble](engine, "duplicate", newMockScheme())
+	if err != nil {
+		t.Fatalf("first AttachChannel: %v", err)
+	}
 	defer first.Stop()
-	second := AttachChannel[*testChunk, *testRouting, *testPreamble](engine, "duplicate", newMockScheme())
-	defer second.Stop()
+	second, err := AttachChannel[*testChunk, *testRouting, *testPreamble](engine, "duplicate", newMockScheme())
+	if !errors.Is(err, ErrChannelExists) || second != nil {
+		t.Fatalf("second AttachChannel = (%v, %v), want (nil, %v)", second, err, ErrChannelExists)
+	}
 
 	got := make([]error, 0, 2)
 	for range 2 {
@@ -40,25 +45,38 @@ func TestDuplicateChannelReportsError(t *testing.T) {
 }
 
 func TestPeerHandshakeAnnouncesChannelChangesSinceHello(t *testing.T) {
-	e := NewEngine(EngineConfig{})
-	e.addChannel("gone", &channelHandle{}, func() {})
-
-	p := &PeerConn{
-		id:            identity.PeerID("peer"),
-		ctx:           context.Background(),
-		ctrlState:     newCtrlOutState(),
-		handshakeDone: make(chan struct{}),
-		announced:     []ChannelID{"gone"},
+	e := &Engine{
+		ctx:      context.Background(),
+		config:   EngineConfig{Observer: NoOpObserver{}},
+		peers:    make(map[identity.PeerID]*PeerConn),
+		channels: make(map[ChannelID]*channelHandle),
 	}
+	_ = e.addChannel("gone", &channelHandle{}, nil)
+
+	p := testPeer("peer")
+	p.announced = []ChannelID{"gone"}
 
 	// The channel set changes after Hello's snapshot but before binding.
 	e.removeChannel("gone")
-	e.addChannel("late", &channelHandle{}, func() {})
+	_ = e.addChannel("late", &channelHandle{}, nil)
 	e.handlePeerHandshake(p, nil)
 
+	st := newPeerLoopState(p.ctx)
+	for {
+		select {
+		case cmd := <-p.cmds:
+			if ack, ok := cmd.(cmdHandshakeAck); ok {
+				st.ctrl.syncLocal(p.announced, ack.localChannels)
+				goto check
+			}
+		default:
+			t.Fatal("missing cmdHandshakeAck")
+		}
+	}
+check:
 	var got []peerCtrlEvent
 	for {
-		event, ok := p.ctrlState.next()
+		event, ok := st.ctrl.next()
 		if !ok {
 			break
 		}
@@ -80,6 +98,7 @@ func TestPeerHandshakeAnnouncesChannelChangesSinceHello(t *testing.T) {
 func TestLifecycleDuplicateHandshakeAndBound(t *testing.T) {
 	p := testPeer("peer")
 	defer p.Close()
+	st := newPeerLoopState(p.ctx)
 	inbox := make(chan channelEvent, 4)
 	tr := newTestChannel(inbox)
 	tr.members = make(map[identity.PeerID]*PeerConn)
@@ -87,7 +106,7 @@ func TestLifecycleDuplicateHandshakeAndBound(t *testing.T) {
 	tr.sessions = map[MessageID]*session[*testChunk, *testRouting]{s.messageID: s}
 	defer s.Close()
 	e := &Engine{ctx: context.Background(), config: EngineConfig{Observer: NoOpObserver{}}, peers: make(map[identity.PeerID]*PeerConn), channels: map[ChannelID]*channelHandle{tr.id: {inbox: inbox, ctx: tr.ctx}}}
-	p.announced = []ChannelID{tr.id} // as bindPeer records the Hello's channels
+	p.announced = []ChannelID{tr.id}
 	e.handlePeerHandshake(p, []ChannelID{tr.id, tr.id, tr.id})
 	if len(inbox) != 1 {
 		t.Fatalf("duplicate handshake enrolled %d times", len(inbox))
@@ -97,14 +116,15 @@ func TestLifecycleDuplicateHandshakeAndBound(t *testing.T) {
 		tr.handlePeerBound(channelPeerChange{peerID: p.id, peerRef: p})
 		s.handlePeerAttached(p)
 	}
-	_, retained := ctrlStateCounts(p.ctrlState)
+	drainPeerCmdsIntoState(p, st)
+	_, retained := ctrlStateCounts(st.ctrl)
 	if retained != 1 {
 		t.Fatalf("duplicate attachment retained %d session states, want 1", retained)
 	}
-	if _, ok := nextCtrlEvent(t, p).(peerOpenSession); !ok {
+	if _, ok := nextCtrlEvent(t, st.ctrl).(peerOpenSession); !ok {
 		t.Fatal("missing single open")
 	}
-	if _, ok := p.ctrlState.next(); ok {
+	if _, ok := st.ctrl.next(); ok {
 		t.Fatal("duplicate attachment emitted another open")
 	}
 }
@@ -115,10 +135,11 @@ func TestLifecycleDuplicateHandshakeAndBound(t *testing.T) {
 func TestLifecycleAnnouncementBound(t *testing.T) {
 	p := testPeer("peer")
 	defer p.Close()
+	st := newPeerLoopState(p.ctx)
 	ids := []ChannelID{"a", "b", "c"}
 	e := &Engine{ctx: context.Background(), config: EngineConfig{Observer: NoOpObserver{}}, peers: make(map[identity.PeerID]*PeerConn), channels: make(map[ChannelID]*channelHandle)}
 	create := func(id ChannelID) {
-		e.addChannel(id, &channelHandle{inbox: make(chan channelEvent), ctx: context.Background(), done: make(chan struct{})}, nil)
+		_ = e.addChannel(id, &channelHandle{inbox: make(chan channelEvent), ctx: context.Background(), done: make(chan struct{})}, nil)
 	}
 	remove := e.removeChannel
 	// Our Hello listed a and b; b is dropped and c attached before the handshake.
@@ -126,6 +147,19 @@ func TestLifecycleAnnouncementBound(t *testing.T) {
 	create("a")
 	create("c")
 	e.handlePeerHandshake(p, nil)
+	// Drain cmdHandshakeAck into st (like PeerConn.run would before subsequent cmds).
+	for {
+		select {
+		case cmd := <-p.cmds:
+			if ack, ok := cmd.(cmdHandshakeAck); ok {
+				st.ctrl.syncLocal(p.announced, ack.localChannels)
+				goto churn
+			}
+		default:
+			t.Fatal("missing cmdHandshakeAck")
+		}
+	}
+churn:
 	remote := map[ChannelID]bool{"a": true, "b": true}
 	apply := func(event peerCtrlEvent) {
 		switch event := event.(type) {
@@ -144,12 +178,23 @@ func TestLifecycleAnnouncementBound(t *testing.T) {
 		} else {
 			create(id)
 		}
-		channels, _ := ctrlStateCounts(p.ctrlState)
+		for {
+			select {
+			case cmd := <-p.cmds:
+				if ac, ok := cmd.(cmdAnnounceChannel); ok {
+					st.ctrl.announce(ac.id, ac.present)
+				}
+			default:
+				goto checked
+			}
+		}
+	checked:
+		channels, _ := ctrlStateCounts(st.ctrl)
 		if channels > len(ids) {
 			t.Fatalf("step %d: %d channel states for %d IDs", i, channels, len(ids))
 		}
 	}
-	for event, ok := p.ctrlState.next(); ok; event, ok = p.ctrlState.next() {
+	for event, ok := st.ctrl.next(); ok; event, ok = st.ctrl.next() {
 		apply(event)
 	}
 	for _, id := range ids {
@@ -161,8 +206,19 @@ func TestLifecycleAnnouncementBound(t *testing.T) {
 	// must reach it as unsubscribe then subscribe, not as nothing.
 	remove("a")
 	create("a")
-	first := nextCtrlEvent(t, p)
-	second := nextCtrlEvent(t, p)
+	for {
+		select {
+		case cmd := <-p.cmds:
+			if ac, ok := cmd.(cmdAnnounceChannel); ok {
+				st.ctrl.announce(ac.id, ac.present)
+			}
+		default:
+			goto done
+		}
+	}
+done:
+	first := nextCtrlEvent(t, st.ctrl)
+	second := nextCtrlEvent(t, st.ctrl)
 	if first != (peerUnsubscribe{channelID: "a"}) || second != (peerSubscribe{channelID: "a"}) {
 		t.Fatalf("replacement emitted %v, %v", first, second)
 	}
@@ -173,6 +229,7 @@ func TestLifecycleTopologyBound(t *testing.T) {
 		t.Run(map[bool]string{false: "duplicate_subscribe", true: "unsubscribe_resubscribe"}[churn], func(t *testing.T) {
 			p := testPeer("peer")
 			defer p.Close()
+			st := newPeerLoopState(p.ctx)
 			inbox := make(chan channelEvent, 4)
 			tr := newTestChannel(inbox)
 			tr.members = make(map[identity.PeerID]*PeerConn)
@@ -187,36 +244,41 @@ func TestLifecycleTopologyBound(t *testing.T) {
 			p.subs = map[ChannelID]struct{}{}
 			for range 500 {
 				e.peerSubscribed(p, tr.id)
+				drainPeerCmdsIntoState(p, st)
 				if len(inbox) > 0 {
 					tr.handle(<-inbox)
+					drainPeerCmdsIntoState(p, st)
 				}
 				if churn {
 					e.peerUnsubscribed(p, tr.id)
+					drainPeerCmdsIntoState(p, st)
 					if len(inbox) > 0 {
 						tr.handle(<-inbox)
+						drainPeerCmdsIntoState(p, st)
 					}
 				}
 				live := 0
 				if s.peers[p.id] != nil {
 					live = 1
 				}
-				_, retained := ctrlStateCounts(p.ctrlState)
+				_, retained := ctrlStateCounts(st.ctrl)
 				if retained > live+1 {
 					t.Fatal("outbound session state bound exceeded")
 				}
 			}
-			_, retained := ctrlStateCounts(p.ctrlState)
+			_, retained := ctrlStateCounts(st.ctrl)
 			t.Logf("live sessions=%d attached peers=%d outbound session states=%d", len(tr.sessions), len(s.peers), retained)
 			if retained > 1 {
 				t.Errorf("one live session retained %d outbound states", retained)
 			}
 			s.Close()
-			for event, ok := p.ctrlState.next(); ok; event, ok = p.ctrlState.next() {
+			drainPeerCmdsIntoState(p, st)
+			for event, ok := st.ctrl.next(); ok; event, ok = st.ctrl.next() {
 				if _, ok := event.(peerCloseSession); ok {
 					t.Fatal("unopened session emitted a close event")
 				}
 			}
-			_, after := ctrlStateCounts(p.ctrlState)
+			_, after := ctrlStateCounts(st.ctrl)
 			if after != 0 {
 				t.Errorf("session disposal retained %d outbound states", after)
 			}
@@ -271,78 +333,79 @@ func TestTopologyEventsSkipStoppedChannel(t *testing.T) {
 	}
 }
 
-func TestRegisteredDeliveryClosesBindingAndRefusesUnboundStream(t *testing.T) {
-	// The test owns the event loop so it can inspect bindings without a
-	// production inspection event or racing run(). Delivery still comes from
-	// a real Stack and QUIC endpoints.
-	ctx, cancel := context.WithCancel(t.Context())
+func TestServeBindsAndDisconnectsPeer(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
 	observer := &goneObserver{gone: make(chan identity.PeerID, 4)}
-	e := &Engine{
-		ctx: ctx, cancel: cancel, config: EngineConfig{Observer: observer},
-		eventCh: make(chan func(), 128), deliveryWake: make(chan struct{}, 1),
-		bindings: make(map[peerHandle]*PeerConn),
-		peers:    make(map[identity.PeerID]*PeerConn),
-	}
-	// The test owns the event loop: claim Start so Register does not start it.
-	e.started = true
-	t.Cleanup(func() { cancel(); e.shutdown(); e.wg.Wait() })
+	e := NewEngine(EngineConfig{Observer: observer})
+	defer e.Close()
+
 	endpoint := transporttest.NewEndpoint(t)
 	stack, err := ethp2p.NewStack(endpoint.Eth, ethp2p.Config{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = stack.Close() })
-	if err := e.Register(stack); err != nil {
+	defer stack.Close()
+
+	reg, err := stack.Register(Protocol)
+	if err != nil {
 		t.Fatal(err)
-	}
-	if err := e.Register(stack); err == nil {
-		t.Fatal("second Register succeeded")
 	}
 	if err := stack.Start(); err != nil {
 		t.Fatal(err)
 	}
+
+	serveDone := make(chan struct{})
+	engineDone := make(chan struct{})
+	go func() { defer close(serveDone); _ = ethp2p.Serve(ctx, stack, nil) }()
+	go func() { defer close(engineDone); _ = e.Serve(ctx, reg) }()
+	t.Cleanup(func() {
+		cancel()
+		_ = stack.Close()
+		_ = e.Close()
+		<-serveDone
+		<-engineDone
+	})
+
 	client := transporttest.NewEndpoint(t)
-	if _, err := transporttest.DialHello(t.Context(), client, endpoint, transporttest.Hello{Protocols: []wire.Protocol{Protocol}}); err != nil {
+	if _, err := transporttest.DialHello(ctx, client, endpoint, transporttest.Hello{Protocols: []wire.Protocol{Protocol}}); err != nil {
 		t.Fatal(err)
 	}
-	sub := e.proto
-	up := nextOutcomeEvent(t, sub, e.deliveryWake)
-	if up.Kind != ethp2p.PeerUp {
-		t.Fatalf("first event = %v", up.Kind)
+
+	// Peer appears in Engine once AcceptPeer delivers it to Serve.
+	var peerCount int
+	for peerCount == 0 {
+		reply := make(chan []*PeerConn, 1)
+		if !e.sendCmd(ctx.Done(), cmdInspectPeers{reply: reply}) {
+			t.Fatal("engine stopped")
+		}
+		peers := <-reply
+		peerCount = len(peers)
+		if peerCount == 0 {
+			time.Sleep(time.Millisecond)
+		}
 	}
-	e.handleDelivery(up)
-	binding := e.bindings[up.Peer]
-	if binding == nil {
-		t.Fatal("PeerUp did not bind peer")
-	}
+
 	if err := stack.Disconnect(client.Endpoint.PeerID()); err != nil {
 		t.Fatal(err)
 	}
-	down := nextOutcomeEvent(t, sub, e.deliveryWake)
-	if down.Kind != ethp2p.PeerDown || down.Code != wire.Closing {
-		t.Fatalf("down = %+v", down)
-	}
-	e.handleDelivery(down)
-	if e.bindings[up.Peer] != nil {
-		t.Fatal("PeerDown left binding installed")
-	}
-	// The stack cancels the peer's context itself, so only the observer shows
-	// that the engine ended the binding.
+
 	select {
 	case id := <-observer.gone:
-		if id != up.Peer.ID() {
-			t.Fatalf("OnPeerGone(%v), want %v", id, up.Peer.ID())
+		if id != client.Endpoint.PeerID() {
+			t.Fatalf("OnPeerGone(%v), want %v", id, client.Endpoint.PeerID())
 		}
-	default:
-		t.Fatal("PeerDown did not end the binding")
+	case <-time.After(5 * time.Second):
+		t.Fatal("Disconnect did not end broadcast binding")
 	}
 
-	f := newOutcomeFixture(t)
-	raw, stream := f.incoming(t, nil)
-	e.handleDelivery(ethp2p.Event{Kind: ethp2p.StreamIn, Peer: f.peer, Stream: stream})
-	requireCode(t, raw.CancelReadCodes(), 2)
-	if e.bindings[f.peer] != nil {
-		t.Fatal("stream created a binding without PeerUp")
+	reply := make(chan []*PeerConn, 1)
+	if !e.sendCmd(ctx.Done(), cmdInspectPeers{reply: reply}) {
+		t.Fatal("engine stopped")
+	}
+	if peers := <-reply; len(peers) != 0 {
+		t.Fatalf("livePeers after Disconnect = %d, want 0", len(peers))
 	}
 }
 

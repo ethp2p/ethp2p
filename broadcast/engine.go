@@ -2,7 +2,6 @@ package broadcast
 
 import (
 	"context"
-	"errors"
 	"maps"
 	"slices"
 	"sync"
@@ -12,13 +11,15 @@ import (
 	"github.com/ethp2p/ethp2p/wire"
 )
 
+const engineCmdCap = 128
+
 // EngineConfig holds configuration for an Engine.
 type EngineConfig struct {
 	Observer Observer
 }
 
-// Engine manages channels, peers, and message routing via a single-goroutine
-// event loop. Its maps belong to run(); registration is synchronized with Close.
+// Engine manages broadcast channels, peer lifecycles, and routing via a
+// single-goroutine typed actor. Its maps belong exclusively to run().
 type Engine struct {
 	config EngineConfig
 
@@ -26,30 +27,14 @@ type Engine struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	// proto is set by Register before the event loop starts (Register
-	// starts it), so the loop reads it without synchronization.
-	proto        *ethp2p.Registration
-	started      bool
-	deliveryWake chan struct{}
+	cmds chan engineCmd
 
-	channels map[ChannelID]*channelHandle
-
-	// peers contains the current ready binding for each authenticated peer ID.
-	// Cleanup events carry the binding that stopped and must compare it with
-	// this map: a reconnect's binding can be installed before the old one's
-	// Run reports its exit.
-	peers map[identity.PeerID]*PeerConn
-
-	// bindings routes streams by the stack's peer handle (*ethp2p.Peer).
-	// Only PeerUp creates a binding; PeerDown, or the binding's own end,
-	// removes it.
-	bindings map[peerHandle]*PeerConn
-
-	eventCh chan func()
+	channels  map[ChannelID]*channelHandle
+	peers     map[identity.PeerID]*PeerConn // handshook peers keyed by ID
+	livePeers map[*PeerConn]struct{}        // all started PeerConns until cmdPeerGone
 }
 
-// NewEngine constructs an Engine. Its event loop is not running yet:
-// Register starts it, or Start does for engines that are never registered.
+// NewEngine constructs an Engine and starts its actor loop immediately.
 func NewEngine(config EngineConfig) *Engine {
 	if config.Observer == nil {
 		config.Observer = NoOpObserver{}
@@ -57,40 +42,58 @@ func NewEngine(config EngineConfig) *Engine {
 	ctx, cancel := context.WithCancel(context.Background())
 
 	e := &Engine{
-		config:       config,
-		channels:     make(map[ChannelID]*channelHandle),
-		peers:        make(map[identity.PeerID]*PeerConn),
-		bindings:     make(map[peerHandle]*PeerConn),
-		eventCh:      make(chan func(), 128),
-		deliveryWake: make(chan struct{}, 1),
-		ctx:          ctx,
-		cancel:       cancel,
+		config:    config,
+		cmds:      make(chan engineCmd, engineCmdCap),
+		channels:  make(map[ChannelID]*channelHandle),
+		peers:     make(map[identity.PeerID]*PeerConn),
+		livePeers: make(map[*PeerConn]struct{}),
+		ctx:       ctx,
+		cancel:    cancel,
 	}
+	e.wg.Go(e.run)
 	return e
 }
 
-// Start begins the event loop. It is called by Register, and directly for
-// engines that are never registered. At most once; later calls are no-ops.
-func (e *Engine) Start() {
-	if e.started {
-		return
+// Serve accepts peers from reg and runs broadcast bindings for them until ctx
+// is cancelled, reg is closed, or the engine closes.
+func (e *Engine) Serve(ctx context.Context, reg *ethp2p.Registration) error {
+	bound, cleanup := joinEngineContext(ctx, e.ctx)
+	defer cleanup()
+
+	for {
+		peer, err := reg.AcceptPeer(bound)
+		if err != nil {
+			if e.ctx.Err() != nil {
+				return ErrEngineClosed
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return err
+		}
+		if !e.sendCmd(bound.Done(), cmdPeerUp{peer: peer}) {
+			peer.Close(wire.Closing)
+			if e.ctx.Err() != nil {
+				return ErrEngineClosed
+			}
+			return ctx.Err()
+		}
 	}
-	e.started = true
-	e.wg.Go(e.run)
 }
 
-// post runs fn on the engine actor unless the engine, or the sender's own
-// lifetime stop (nil if none), ends first.
-func (e *Engine) post(stop <-chan struct{}, fn func()) {
+func (e *Engine) sendCmd(stop <-chan struct{}, cmd engineCmd) bool {
 	select {
-	case e.eventCh <- fn:
+	case e.cmds <- cmd:
+		return true
 	case <-stop:
+		return false
 	case <-e.ctx.Done():
+		return false
 	}
 }
 
-// Close stops the engine and waits for its goroutines to exit. Per the
-// startup choreography, Close is called at most once, after Register.
+// Close stops the engine, closes all active broadcast bindings, and waits for
+// all engine, peer, and channel goroutines to exit. Idempotent.
 func (e *Engine) Close() error {
 	e.cancel()
 	e.wg.Wait()
@@ -99,7 +102,7 @@ func (e *Engine) Close() error {
 
 // DropChannel unregisters a channel from the engine.
 func (e *Engine) DropChannel(id ChannelID) {
-	e.post(nil, func() { e.removeChannel(id) })
+	e.sendCmd(nil, cmdDropChannel{id: id})
 }
 
 // channelHandle is the producer side of one Channel actor, shared by the
@@ -112,31 +115,106 @@ type channelHandle struct {
 	done <-chan struct{} // actor exited
 }
 
+type engineCmd interface {
+	engineCmd()
+}
+
+type cmdAttachChannel struct {
+	id     ChannelID
+	handle *channelHandle
+	start  func()
+	reply  chan error
+}
+
+type cmdDropChannel struct {
+	id ChannelID
+}
+
+type cmdPeerUp struct {
+	peer *ethp2p.Peer
+}
+
+type cmdPeerReady struct {
+	peer     *PeerConn
+	channels []ChannelID
+}
+
+type cmdPeerSub struct {
+	peer      *PeerConn
+	channelID ChannelID
+}
+
+type cmdPeerUnsub struct {
+	peer      *PeerConn
+	channelID ChannelID
+}
+
+type cmdPeerGone struct {
+	peer  *PeerConn
+	cause error
+}
+
+// cmdInspectPeers is used by tests to query active PeerConns without locks.
+type cmdInspectPeers struct {
+	reply chan []*PeerConn
+}
+
+func (cmdAttachChannel) engineCmd() {}
+func (cmdDropChannel) engineCmd()   {}
+func (cmdPeerUp) engineCmd()        {}
+func (cmdPeerReady) engineCmd()     {}
+func (cmdPeerSub) engineCmd()       {}
+func (cmdPeerUnsub) engineCmd()     {}
+func (cmdPeerGone) engineCmd()      {}
+func (cmdInspectPeers) engineCmd()  {}
+
 func (e *Engine) run() {
 	for {
 		select {
 		case <-e.ctx.Done():
 			e.shutdown()
 			return
-		case <-e.deliveryWake:
-			if proto := e.proto; proto != nil {
-				for event, ok := proto.Next(); ok; event, ok = proto.Next() {
-					e.handleDelivery(event)
-				}
-			}
-		case fn := <-e.eventCh:
-			fn()
+		case cmd := <-e.cmds:
+			e.handleCmd(cmd)
 		}
 	}
 }
 
-func (e *Engine) addChannel(id ChannelID, h *channelHandle, cancel func()) {
+func (e *Engine) handleCmd(cmd engineCmd) {
+	switch c := cmd.(type) {
+	case cmdAttachChannel:
+		err := e.addChannel(c.id, c.handle, c.start)
+		c.reply <- err
+	case cmdDropChannel:
+		e.removeChannel(c.id)
+	case cmdPeerUp:
+		e.bindPeer(c.peer)
+	case cmdPeerReady:
+		e.handlePeerHandshake(c.peer, c.channels)
+	case cmdPeerSub:
+		e.peerSubscribed(c.peer, c.channelID)
+	case cmdPeerUnsub:
+		e.peerUnsubscribed(c.peer, c.channelID)
+	case cmdPeerGone:
+		e.handlePeerGone(c.peer, c.cause)
+	case cmdInspectPeers:
+		peers := make([]*PeerConn, 0, len(e.livePeers))
+		for p := range e.livePeers {
+			peers = append(peers, p)
+		}
+		c.reply <- peers
+	}
+}
+
+func (e *Engine) addChannel(id ChannelID, h *channelHandle, start func()) error {
 	if _, ok := e.channels[id]; ok {
-		cancel()
 		e.config.Observer.OnChannelAttached(id, ErrChannelExists)
-		return
+		return ErrChannelExists
 	}
 	e.channels[id] = h
+	if start != nil {
+		start()
+	}
 	e.config.Observer.OnChannelAttached(id, nil)
 
 	// Bind any existing peers that had already declared this channel during
@@ -145,8 +223,9 @@ func (e *Engine) addChannel(id ChannelID, h *channelHandle, cancel func()) {
 		if _, ok := p.subs[id]; ok {
 			e.enrolPeerToChannel(p, id)
 		}
-		p.ctrlState.announce(id, true)
+		p.announceChannel(id, true)
 	}
+	return nil
 }
 
 func (e *Engine) removeChannel(id ChannelID) {
@@ -154,8 +233,8 @@ func (e *Engine) removeChannel(id ChannelID) {
 		return
 	}
 	for _, p := range e.peers {
-		p.UnbindChannel(id)
-		p.ctrlState.announce(id, false)
+		p.unbindChannel(id)
+		p.announceChannel(id, false)
 	}
 	delete(e.channels, id)
 	e.config.Observer.OnChannelDropped(id)
@@ -190,86 +269,60 @@ func (e *Engine) bindPeer(peer *ethp2p.Peer) *PeerConn {
 		return nil
 	}
 	p := newPeerConn(e, peer.Context(), peer.ID(), peer)
-	e.bindings[peer] = p
-
 	p.announced = slices.Collect(maps.Keys(e.channels))
-	e.wg.Go(p.Run)
+	e.livePeers[p] = struct{}{}
+	p.startOn(&e.wg)
 	return p
 }
 
-func (e *Engine) handleStreamEvent(event ethp2p.Event) {
-	if e.ctx.Err() != nil {
-		event.Cancel(wire.Unspecified)
-		return
-	}
-	if _, ok := event.Stream.(ethp2p.Stream); ok {
-		// Broadcast's wire protocols use unidirectional streams. A bidi
-		// event is a routing mismatch; cancel both halves before dropping it.
-		event.Reject()
-		return
-	}
-	p := e.bindings[event.Peer]
-	if p == nil {
-		event.Reject()
-		return
-	}
-	p.enqueueStream(event.Stream)
-}
-
 func (e *Engine) handlePeerHandshake(p *PeerConn, channels []ChannelID) {
-	// PeerDown closes p, so a handshake that finishes after it fails this
-	// check. The stack delivers an ID's PeerDown before the next PeerUp, so
-	// an earlier binding for p.id has already left e.peers.
 	if p.ctx.Err() != nil {
 		return
 	}
+	if e.livePeers != nil {
+		if _, live := e.livePeers[p]; !live {
+			return
+		}
+	}
 	e.peers[p.id] = p
-	p.ctrlState.announceInitial(p.announced)
-	// Channel changes reach only peers in e.peers, and our Hello listed the
-	// channels at bind time; announce what changed in between.
-	for id := range e.channels {
-		if !slices.Contains(p.announced, id) {
-			p.ctrlState.announce(id, true)
-		}
-	}
-	for _, id := range p.announced {
-		if _, ok := e.channels[id]; !ok {
-			p.ctrlState.announce(id, false)
-		}
-	}
+
 	subs := make(map[ChannelID]struct{}, len(channels))
+	bound := make(map[ChannelID]*channelHandle)
 	for _, channelID := range channels {
 		if _, exists := subs[channelID]; exists {
 			continue
 		}
 		subs[channelID] = struct{}{}
-		e.enrolPeerToChannel(p, channelID)
+		if h, ok := e.channels[channelID]; ok {
+			bound[channelID] = h
+		}
 	}
 	p.subs = subs
-	close(p.handshakeDone)
+
+	// Send HandshakeAck BEFORE enrolling p into any Channel.inbox so p.cmds
+	// always establishes st.handshook and initial channels before any session open
+	// or channel change arrives on p.cmds.
+	localChannels := slices.Collect(maps.Keys(e.channels))
+	p.sendCmd(e.ctx.Done(), cmdHandshakeAck{
+		channels:      bound,
+		localChannels: localChannels,
+	})
+
+	for channelID := range subs {
+		e.enrolPeerToChannel(p, channelID)
+	}
 	e.config.Observer.OnPeerHandshook(p.id, channels)
 	for _, channelID := range channels {
 		e.config.Observer.OnPeerSubscribed(p.id, channelID)
 	}
 }
 
-// handlePeerGone ends a binding. Run's exit and PeerDown both call it, in
-// either order; it reports the binding once.
-func (e *Engine) handlePeerGone(p *PeerConn) {
+func (e *Engine) handlePeerGone(p *PeerConn, cause error) {
+	delete(e.livePeers, p)
 	e.removePeer(p)
-	p.Close()
-	if !p.goneReported {
-		p.goneReported = true
-		cause := context.Cause(p.ctx)
-		if errors.Is(cause, context.Canceled) {
-			cause = nil
-		}
-		e.config.Observer.OnPeerGone(p.id, cause)
-	}
-	// A binding that ends before its PeerDown would leave the connection open with
-	// nobody reading broadcast streams; closing the handle releases it.
-	if e.bindings[p.handle] == p {
-		delete(e.bindings, p.handle)
+	p.cancel(nil)
+	e.config.Observer.OnPeerGone(p.id, cause)
+	if p.handle != nil {
 		p.handle.Close(wire.Unspecified)
 	}
 }
@@ -288,60 +341,58 @@ func (e *Engine) removePeer(p *PeerConn) {
 }
 
 func (e *Engine) enrolPeerToChannel(p *PeerConn, channelID ChannelID) {
-	t, ok := e.channels[channelID]
+	h, ok := e.channels[channelID]
 	if !ok {
 		return
 	}
-	p.BindChannel(channelID, t)
+	p.bindChannel(channelID, h)
 	select {
-	case t.inbox <- channelPeerChange{peerID: p.id, peerRef: p}:
-	case <-t.done:
+	case h.inbox <- channelPeerChange{peerID: p.id, peerRef: p}:
+	case <-h.done:
 	case <-e.ctx.Done():
 	}
 }
 
 func (e *Engine) unenrolPeerFromChannel(p *PeerConn, channelID ChannelID) {
-	p.UnbindChannel(channelID)
-	if t := e.channels[channelID]; t != nil {
+	p.unbindChannel(channelID)
+	if h := e.channels[channelID]; h != nil {
 		select {
-		case t.inbox <- channelPeerChange{peerID: p.id}:
-		case <-t.done:
+		case h.inbox <- channelPeerChange{peerID: p.id}:
+		case <-h.done:
 		case <-e.ctx.Done():
 		}
 	}
 }
 
 func (e *Engine) shutdown() {
-	if proto := e.proto; proto != nil {
-		for event, ok := proto.Next(); ok; event, ok = proto.Next() {
-			event.Cancel(wire.Unspecified)
+	// Drain any queued but unstarted PeerConns so their stack handles release.
+	for {
+		select {
+		case cmd := <-e.cmds:
+			if up, ok := cmd.(cmdPeerUp); ok && up.peer != nil {
+				up.peer.Close(wire.Closing)
+			}
+		default:
+			goto closedCmds
 		}
 	}
-
-	// Every live PeerConn keeps its binding until PeerDown or its own end
-	// removes it, so this also closes every peer with a handshake event still
-	// queued. Senders of unprocessed events escape through ctx.Done(). Closing
-	// each handle releases connections no other protocol holds.
-	for handle, p := range e.bindings {
-		p.Close()
-		handle.Close(wire.Closing)
+closedCmds:
+	for p := range e.livePeers {
+		p.cancel(nil)
+		if p.handle != nil {
+			p.handle.Close(wire.Closing)
+		}
 	}
-
-	for _, th := range e.channels {
-		<-th.done
+	for _, h := range e.channels {
+		<-h.done
 	}
 }
 
-func (e *Engine) handleDelivery(event ethp2p.Event) {
-	switch event.Kind {
-	case ethp2p.PeerUp:
-		e.bindPeer(event.Peer)
-	case ethp2p.StreamIn:
-		e.handleStreamEvent(event)
-	case ethp2p.PeerDown:
-		if p := e.bindings[event.Peer]; p != nil {
-			delete(e.bindings, event.Peer)
-			e.handlePeerGone(p)
-		}
+func joinEngineContext(ctx, bound context.Context) (context.Context, func()) {
+	joined, cancel := context.WithCancelCause(ctx)
+	stop := context.AfterFunc(bound, func() { cancel(context.Cause(bound)) })
+	if bound.Err() != nil {
+		cancel(context.Cause(bound))
 	}
+	return joined, func() { stop(); cancel(nil) }
 }

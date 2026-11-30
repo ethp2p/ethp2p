@@ -13,7 +13,10 @@ import (
 	"github.com/ethp2p/ethp2p/wire"
 )
 
-const maxConcurrentReads = 64
+const (
+	maxConcurrentReads       = 64
+	maxOutboundChunksPerPeer = 16
+)
 
 type pendingChunkRead struct {
 	peer    identity.PeerID
@@ -38,9 +41,9 @@ type dedupGroup struct {
 }
 
 type sessionPeer struct {
-	conn        *PeerConn
-	chunkOutbox chan peerSendChunk
-	completed   bool
+	conn      *PeerConn
+	inflight  int
+	completed bool
 }
 
 // session is the per-message state struct, generic on chunk identifier CI and
@@ -134,7 +137,7 @@ func (s *session[CI, R]) closeWithCode(code wire.Code) {
 // completeness (before decode), since decode failure is non-recoverable.
 func (s *session[CI, R]) notifyPeersComplete() {
 	for _, sp := range s.peers {
-		sp.conn.ctrlState.closeSessionStream(sessionKey{channelID: s.channelID, messageID: s.messageID})
+		sp.conn.closeSessionStream(s.sessCtx.Done(), sessionKey{channelID: s.channelID, messageID: s.messageID})
 	}
 }
 
@@ -144,7 +147,7 @@ func (s *session[CI, R]) notifyPeersComplete() {
 // stays registered until this close.
 func (s *session[CI, R]) notifyPeersSessionDone() {
 	for _, sp := range s.peers {
-		sp.conn.ctrlState.closeSession(sessionKey{channelID: s.channelID, messageID: s.messageID})
+		sp.conn.closeSession(s.sessCtx.Done(), sessionKey{channelID: s.channelID, messageID: s.messageID})
 	}
 }
 
@@ -388,6 +391,9 @@ func (s *session[CI, R]) handleRoutingUpdate(peer identity.PeerID, data []byte) 
 }
 
 func (s *session[CI, R]) handleSendComplete(peer identity.PeerID, handle ChunkHandle, err error, size int) {
+	if sp := s.peers[peer]; sp != nil && sp.inflight > 0 {
+		sp.inflight--
+	}
 	key := outboundKey{peer: peer, handle: handle}
 	if cancel, exists := s.outboundCancels[key]; exists {
 		cancel()
@@ -407,11 +413,7 @@ func (s *session[CI, R]) handlePeerAttached(p *PeerConn) {
 		return
 	}
 	s.everHadPeers = true
-	chunkOutbox := make(chan peerSendChunk, 16)
-	sp := &sessionPeer{
-		conn:        p,
-		chunkOutbox: chunkOutbox,
-	}
+	sp := &sessionPeer{conn: p}
 	s.peers[p.id] = sp
 	s.strategy.AttachPeer(p.id)
 
@@ -426,19 +428,18 @@ func (s *session[CI, R]) handlePeerAttached(p *PeerConn) {
 		initialRouting, _ = routing.Marshal()
 		s.observer.OnRoutingUpdate(p.id, s.channelID, s.messageID)
 	}
-	p.ctrlState.openSession(peerOpenSession{
+	p.openSession(s.sessCtx.Done(), peerOpenSession{
 		channelID:      s.channelID,
 		messageID:      s.messageID,
 		preamble:       s.preamble,
 		initialRouting: initialRouting,
-		chunkOutbox:    chunkOutbox,
 	})
 	s.drainPolls()
 }
 
 func (s *session[CI, R]) handlePeerDropped(peer identity.PeerID) {
 	if sp := s.peers[peer]; sp != nil {
-		sp.conn.ctrlState.closeSession(sessionKey{channelID: s.channelID, messageID: s.messageID})
+		sp.conn.closeSession(s.sessCtx.Done(), sessionKey{channelID: s.channelID, messageID: s.messageID})
 	}
 	kept := s.readQueue[:0]
 	for _, pending := range s.readQueue {
@@ -520,8 +521,8 @@ func (s *session[CI, R]) drainPolls() {
 	}
 }
 
-// sendChunk marshals and pushes a chunk to the target peer's slot.
-// If the slot is full, reports a failed send back to the strategy.
+// sendChunk marshals and dispatches a chunk to the target peer, up to
+// maxOutboundChunksPerPeer concurrent in-flight chunks per peer.
 func (s *session[CI, R]) sendChunk(peer identity.PeerID, chunkID CI, data []byte) {
 	handle := chunkID.Handle()
 	chunkIDBytes, err := chunkID.Marshal()
@@ -532,6 +533,10 @@ func (s *session[CI, R]) sendChunk(peer identity.PeerID, chunkID CI, data []byte
 	sp := s.peers[peer]
 	if sp == nil {
 		s.strategy.ChunkSent(peer, handle, ErrChunkPeerGone)
+		return
+	}
+	if sp.inflight >= maxOutboundChunksPerPeer {
+		s.strategy.ChunkSent(peer, handle, ErrChunkSlotFull)
 		return
 	}
 	ctx, cancel := context.WithCancel(s.sessCtx)
@@ -547,17 +552,13 @@ func (s *session[CI, R]) sendChunk(peer identity.PeerID, chunkID CI, data []byte
 		resultCh:    s.channelInbox,
 		sessionDone: s.sessCtx.Done(),
 	}
-	select {
-	case sp.chunkOutbox <- chunk:
-		s.outboundCancels[key] = cancel
-		select {
-		case sp.conn.wakeCh <- struct{}{}:
-		default:
-		}
-	default:
+	if !sp.conn.sendChunk(s.sessCtx.Done(), chunk) {
 		cancel()
-		s.strategy.ChunkSent(peer, handle, ErrChunkSlotFull)
+		s.strategy.ChunkSent(peer, handle, ErrChunkPeerGone)
+		return
 	}
+	sp.inflight++
+	s.outboundCancels[key] = cancel
 }
 
 func (s *session[CI, R]) broadcastRouting(update R) {
@@ -569,7 +570,7 @@ func (s *session[CI, R]) broadcastRouting(update R) {
 		if sp.completed {
 			continue
 		}
-		if sp.conn.ctrlState.setRouting(peerSendRouting{
+		if sp.conn.sendRouting(s.sessCtx.Done(), peerSendRouting{
 			channelID: s.channelID,
 			messageID: s.messageID,
 			update:    data,

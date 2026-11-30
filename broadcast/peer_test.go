@@ -10,17 +10,33 @@ import (
 	"github.com/ethp2p/ethp2p/wire"
 )
 
-// Chunk streams waiting for an opener have no count cap: QUIC stream credit
-// bounds them, so every one of them is routed once the openers run.
+// Chunk streams arriving on a live PeerConn have no unread count cap:
+// AcceptUniStream + openSem route every concurrent stream without dropping any.
 func TestUnreadStreamsHaveNoCountCap(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	engine := &Engine{ctx: ctx}
-	p := newPeerConn(engine, ctx, "peer", nil)
-	p.handshook = true
-	inbox := make(chan channelEvent, 100)
-	p.BindChannel("channel", &channelHandle{inbox: inbox, ctx: ctx})
+
 	f := newOutcomeFixture(t)
+	engine := &Engine{ctx: ctx, config: EngineConfig{Observer: NoOpObserver{}}, cmds: make(chan engineCmd, 16)}
+	p := newPeerConn(engine, ctx, f.peer.ID(), f.peer)
+	inbox := make(chan channelEvent, 100)
+	p.startOn(&engine.wg)
+	defer func() {
+		p.Close()
+		engine.wg.Wait()
+	}()
+
+	// Complete handshake on both directions before sending cmdHandshakeAck so
+	// ctrlIn and ctrlOut are guaranteed non-nil when control loops start.
+	hsBytes := testFrame(t, handshakeFrame, &bcastpb.Bcast_Handshake{})
+	f.openIncoming(t, hsBytes)
+	capacityTake(t, engine.cmds)
+	p.cmds <- cmdHandshakeAck{
+		channels: map[ChannelID]*channelHandle{
+			"channel": {inbox: inbox, ctx: ctx},
+		},
+	}
+
 	const count = 80
 	for i := range count {
 		var payload bytes.Buffer
@@ -28,12 +44,9 @@ func TestUnreadStreamsHaveNoCountCap(t *testing.T) {
 			t.Fatal(err)
 		}
 		payload.Write(frame.Append(nil, dataFrame, []byte{byte(i)}))
-		_, stream := f.incoming(t, &payload)
-		p.enqueueStream(stream)
+		f.openIncoming(t, payload.Bytes())
 	}
-	for range maxOpeningReads {
-		p.wg.Go(p.runOpener)
-	}
+
 	seen := make(map[byte]bool, count)
 	for range count {
 		e := capacityTake(t, inbox).(channelChunkStream)
@@ -44,5 +57,4 @@ func TestUnreadStreamsHaveNoCountCap(t *testing.T) {
 		seen[data[0]] = true
 		e.stream.CancelRead(wire.Unspecified)
 	}
-	p.Close()
 }
