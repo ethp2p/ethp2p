@@ -33,7 +33,6 @@ const maxControlFrame = 16 << 10
 type rawControlPeer struct {
 	stack        *Stack
 	prot         *Registration
-	wake         chan struct{}
 	raw          *quic.Conn
 	out          *quic.SendStream // our control stream, header written; nil without one
 	stackControl *quic.ReceiveStream
@@ -62,7 +61,7 @@ func startRawControlPeerWith(t *testing.T, openControl bool, config *quic.Config
 	server := transporttest.NewEndpoint(t)
 	keepLibp2p(t, server)
 	s := newTestStack(t, server)
-	prot, wake := registerTestProtocol(t, s, 1)
+	prot := registerTestProtocol(t, s, 1)
 	for i := range extraProtocols {
 		registerTestProtocol(t, s, wire.Protocol(20+i))
 	}
@@ -96,7 +95,7 @@ func startRawControlPeerWith(t *testing.T, openControl bool, config *quic.Config
 			t.Fatal(err)
 		}
 	}
-	return rawControlPeer{stack: s, prot: prot, wake: wake, raw: raw, out: out, stackControl: in}
+	return rawControlPeer{stack: s, prot: prot, raw: raw, out: out, stackControl: in}
 }
 
 // newHelloedRawControlPeer sends a valid HELLO for protocol 1 and returns once
@@ -105,7 +104,7 @@ func newHelloedRawControlPeer(t *testing.T) rawControlPeer {
 	t.Helper()
 	p := newRawControlPeer(t)
 	p.write(t, helloFrame, helloMsg(1))
-	p.peer = awaitPeer(t, p.prot, p.wake)
+	p.peer = awaitPeer(t, p.prot)
 	return p
 }
 
@@ -178,17 +177,12 @@ func (p rawControlPeer) writeViolation(t *testing.T, raw []byte) {
 
 func (p rawControlPeer) assertNoEvent(t *testing.T) {
 	t.Helper()
-	if ev, ok := p.prot.Next(); ok {
-		t.Fatalf("unadmitted connection produced %+v", ev)
-	}
+	assertNoPeer(t, p.prot)
 }
 
 func (p rawControlPeer) awaitDown(t *testing.T, code wire.Code) {
 	t.Helper()
-	down := awaitEvent(t, p.prot, p.wake)
-	if down.Kind != PeerDown || down.Peer != p.peer || down.Code != code {
-		t.Fatalf("down = %+v, want PeerDown with %s", down, code)
-	}
+	awaitPeerDown(t, p.peer, code)
 }
 
 func helloMsg(protocols ...uint32) *control.Hello {
@@ -440,28 +434,22 @@ func TestControlEarlyStreamWaitsForHello(t *testing.T) {
 	}
 	_ = out.Close()
 	// The connection is not admitted before HELLO arrives.
-	select {
-	case <-p.wake:
-		ev, _ := p.prot.Next()
-		t.Fatalf("event before HELLO: %+v", ev)
-	case <-time.After(30 * time.Millisecond):
-	}
+	time.Sleep(30 * time.Millisecond)
+	assertNoPeer(t, p.prot)
+
 	p.write(t, helloFrame, helloMsg(1))
-	awaitPeer(t, p.prot, p.wake)
-	// Both early streams are routed after admission; their relative order is
-	// header-read completion order, so accept the set.
-	got := make(map[bool]string)
-	for range 2 {
-		ev := awaitStreamEvent(t, p.prot, p.wake)
-		payload, err := io.ReadAll(ev.Stream)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, bidi := ev.Stream.(Stream)
-		got[bidi] = string(payload)
+	peer := awaitPeer(t, p.prot)
+
+	uniPayload, err := io.ReadAll(awaitUniStream(t, peer))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if got[false] != "before HELLO" || got[true] != "early bidi" {
-		t.Fatalf("early streams = %v", got)
+	biPayload, err := io.ReadAll(awaitBidiStream(t, peer))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(uniPayload) != "before HELLO" || string(biPayload) != "early bidi" {
+		t.Fatalf("early streams = uni %q, bi %q", uniPayload, biPayload)
 	}
 }
 

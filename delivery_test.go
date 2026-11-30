@@ -8,25 +8,28 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ethp2p/ethp2p/identity"
 	"github.com/ethp2p/ethp2p/transport/transporttest"
 	"github.com/ethp2p/ethp2p/wire"
 	"github.com/quic-go/quic-go"
 )
 
 // Observe queue admission without transferring stream ownership to the test.
-// This distinguishes streams pending in the stack from those still in QUIC.
-func waitPending(t *testing.T, f *Registration, count int) {
+func waitPending(t *testing.T, s *Stack, id identity.PeerID, count int) {
 	t.Helper()
 	deadline := time.Now().Add(testTimeout)
 	for time.Now().Before(deadline) {
-		f.mu.Lock()
-		n := 0
-		for e := f.ready.Front(); e != nil; e = e.Next() {
-			n += len(e.Value.(*peerDelivery).streams)
-		}
-		f.mu.Unlock()
-		if n == count {
-			return
+		s.mu.Lock()
+		pc := s.peers[id]
+		s.mu.Unlock()
+		if pc != nil {
+			n := 0
+			for _, p := range pc.handles {
+				n += p.uniQ.Len() + p.bidiQ.Len()
+			}
+			if n == count {
+				return
+			}
 		}
 		time.Sleep(time.Millisecond)
 	}
@@ -37,14 +40,20 @@ func TestDeliveryQueuedStreamsResetOnDown(t *testing.T) {
 	for _, test := range []struct {
 		name               string
 		takeUp, closeStack bool
-	}{{"disconnect before up", false, false}, {"disconnect after up", true, false}, {"close before up", false, true}, {"close after up", true, true}} {
+	}{
+		{"disconnect before accept", false, false},
+		{"disconnect after accept", true, false},
+		{"close before accept", false, true},
+		{"close after accept", true, true},
+	} {
 		t.Run(test.name, func(t *testing.T) {
 			pair := newTestPair(t)
 			stack := newTestStack(t, pair.server)
-			prot, wake := registerTestProtocol(t, stack, protocolAlpha)
+			prot := registerTestProtocol(t, stack, protocolAlpha)
 			pair.connect(t, nil, stack)
+			var accepted *Peer
 			if test.takeUp {
-				awaitPeer(t, prot, wake)
+				accepted = awaitPeer(t, prot)
 			}
 			ctx, stop := context.WithTimeout(t.Context(), testTimeout)
 			defer stop()
@@ -58,7 +67,7 @@ func TestDeliveryQueuedStreamsResetOnDown(t *testing.T) {
 			}
 			_, _ = uni.Write([]byte{1})
 			_, _ = bi.Write([]byte{2})
-			waitPending(t, prot, 2)
+			waitPending(t, stack, pair.client.Endpoint.PeerID(), 2)
 			if test.closeStack {
 				if err := stack.Close(); err != nil {
 					t.Fatal(err)
@@ -67,13 +76,24 @@ func TestDeliveryQueuedStreamsResetOnDown(t *testing.T) {
 				disconnectTest(t, stack, pair.client.Endpoint.PeerID())
 			}
 			if test.takeUp {
-				down := awaitEvent(t, prot, wake)
-				if down.Kind != PeerDown || down.Code != wire.Closing || down.Peer.Context().Err() == nil {
-					t.Fatalf("down = %+v", down)
+				awaitPeerDown(t, accepted, wire.Closing)
+				if _, err := accepted.AcceptUniStream(ctx); err == nil {
+					t.Fatal("AcceptUniStream returned stream after peer closed")
 				}
-			}
-			if event, ok := prot.Next(); ok {
-				t.Fatalf("unexpected event after close: %+v", event)
+				if _, err := accepted.AcceptStream(ctx); err == nil {
+					t.Fatal("AcceptStream returned stream after peer closed")
+				}
+			} else {
+				short, cancelShort := context.WithTimeout(ctx, 20*time.Millisecond)
+				defer cancelShort()
+				_, err := prot.AcceptPeer(short)
+				if test.closeStack {
+					if !errors.Is(err, ErrStackClosed) {
+						t.Fatalf("AcceptPeer after Stack.Close = %v, want ErrStackClosed", err)
+					}
+				} else if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("AcceptPeer after Disconnect = %v, want DeadlineExceeded (skipped closed peer)", err)
+				}
 			}
 			for _, out := range []interface {
 				Write([]byte) (int, error)

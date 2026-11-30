@@ -21,17 +21,16 @@ func shortenClassifyTimeout(t *testing.T, timeout time.Duration) {
 }
 
 // headerReads reports the header reads in progress in direction d of id's
-// connection, read on its supervisor's goroutine.
+// connection.
 func headerReads(t *testing.T, s *Stack, id identity.PeerID, d int) int {
 	t.Helper()
 	s.mu.Lock()
-	sup := s.peers[id]
+	pc := s.peers[id]
 	s.mu.Unlock()
-	got := make(chan int, 1)
-	if sup == nil || !sup.post(func() { got <- sup.reading[d] }) {
-		t.Fatal("no supervisor for peer")
+	if pc == nil {
+		t.Fatal("no peerConn for peer")
 	}
-	return <-got
+	return int(pc.reading[d].Load())
 }
 
 func waitHeaderReads(t *testing.T, s *Stack, id identity.PeerID, d, n int) {
@@ -95,18 +94,16 @@ func TestHeaderReadLeavesPayload(t *testing.T) {
 	head := wire.AppendHeader(nil, 1)
 	_ = p.rawUni(t, append(slices.Clone(head), "uni payload"...)).Close()
 	_ = p.rawBi(t, append(slices.Clone(head), "bi payload"...)).Close()
-	got := make(map[bool]string)
-	for range 2 {
-		ev := awaitStreamEvent(t, p.prot, p.wake)
-		payload, err := io.ReadAll(ev.Stream)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, bidi := ev.Stream.(Stream)
-		got[bidi] = string(payload)
+	uniPayload, err := io.ReadAll(awaitUniStream(t, p.peer))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if got[false] != "uni payload" || got[true] != "bi payload" {
-		t.Fatalf("payloads = %v", got)
+	biPayload, err := io.ReadAll(awaitBidiStream(t, p.peer))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(uniPayload) != "uni payload" || string(biPayload) != "bi payload" {
+		t.Fatalf("payloads = uni %q, bi %q", uniPayload, biPayload)
 	}
 }
 
@@ -142,8 +139,8 @@ func TestHeaderErrors(t *testing.T) {
 				assertUniReset(t, uni, tc.want)
 			}
 			assertBiReset(t, bi, tc.want)
-			if ev, ok := p.prot.Next(); ok {
-				t.Fatalf("invalid header delivered protocol event: %+v", ev)
+			if p.peer.uniQ.Len() != 0 || p.peer.bidiQ.Len() != 0 {
+				t.Fatal("invalid header delivered stream")
 			}
 			if !tc.recover {
 				return
@@ -158,24 +155,19 @@ func TestHeaderErrors(t *testing.T) {
 			if err := p.rawBi(t, append(slices.Clone(head), "bi recovery payload"...)).Close(); err != nil {
 				t.Fatal(err)
 			}
-			got := make(map[bool]string)
-			for range 2 {
-				ev := awaitStreamEvent(t, p.prot, p.wake)
-				if ev.Peer != p.peer {
-					t.Fatalf("recovery event = %+v, want original peer", ev)
-				}
-				payload, err := io.ReadAll(ev.Stream)
-				if err != nil {
-					t.Fatal(err)
-				}
-				_, bidi := ev.Stream.(Stream)
-				got[bidi] = string(payload)
+			uniPayload, err := io.ReadAll(awaitUniStream(t, p.peer))
+			if err != nil {
+				t.Fatal(err)
 			}
-			if got[false] != "uni recovery payload" || got[true] != "bi recovery payload" {
-				t.Fatalf("recovery payloads = %v", got)
+			biPayload, err := io.ReadAll(awaitBidiStream(t, p.peer))
+			if err != nil {
+				t.Fatal(err)
 			}
-			if ev, ok := p.prot.Next(); ok {
-				t.Fatalf("unexpected protocol event after recovery: %+v", ev)
+			if string(uniPayload) != "uni recovery payload" || string(biPayload) != "bi recovery payload" {
+				t.Fatalf("recovery payloads = uni %q, bi %q", uniPayload, biPayload)
+			}
+			if p.peer.uniQ.Len() != 0 || p.peer.bidiQ.Len() != 0 {
+				t.Fatal("unexpected queued stream after recovery")
 			}
 		})
 	}
@@ -201,16 +193,14 @@ func TestLaterCompletedHeaderCanBeDeliveredFirst(t *testing.T) {
 	first := p.rawUni(t, nil)
 	second := p.rawUni(t, append(wire.AppendHeader(nil, 1), "second"...))
 	_ = second.Close()
-	ev := awaitStreamEvent(t, p.prot, p.wake)
-	if payload, err := io.ReadAll(ev.Stream); err != nil || string(payload) != "second" {
+	if payload, err := io.ReadAll(awaitUniStream(t, p.peer)); err != nil || string(payload) != "second" {
 		t.Fatalf("completed payload = %q, %v; want second", payload, err)
 	}
 	if _, err := first.Write(append(wire.AppendHeader(nil, 1), "first"...)); err != nil {
 		t.Fatal(err)
 	}
 	_ = first.Close()
-	ev = awaitStreamEvent(t, p.prot, p.wake)
-	if payload, err := io.ReadAll(ev.Stream); err != nil || string(payload) != "first" {
+	if payload, err := io.ReadAll(awaitUniStream(t, p.peer)); err != nil || string(payload) != "first" {
 		t.Fatalf("first payload = %q, %v; want first", payload, err)
 	}
 }
@@ -235,16 +225,16 @@ func TestHeaderDirectionsAreIndependent(t *testing.T) {
 			head := append(wire.AppendHeader(nil, 1), 0xaa)
 			if stalled == uniDir {
 				_ = p.rawBi(t, head).Close()
+				payload, err := io.ReadAll(awaitBidiStream(t, p.peer))
+				if err != nil || !bytes.Equal(payload, []byte{0xaa}) {
+					t.Fatalf("payload = %x, %v", payload, err)
+				}
 			} else {
 				_ = p.rawUni(t, head).Close()
-			}
-			ev := awaitStreamEvent(t, p.prot, p.wake)
-			_, bidi := ev.Stream.(Stream)
-			if bidi != (stalled == uniDir) {
-				t.Fatalf("delivered bidirectional = %t, want %t", bidi, stalled == uniDir)
-			}
-			if payload, err := io.ReadAll(ev.Stream); err != nil || !bytes.Equal(payload, []byte{0xaa}) {
-				t.Fatalf("payload = %x, %v", payload, err)
+				payload, err := io.ReadAll(awaitUniStream(t, p.peer))
+				if err != nil || !bytes.Equal(payload, []byte{0xaa}) {
+					t.Fatalf("payload = %x, %v", payload, err)
+				}
 			}
 		})
 	}

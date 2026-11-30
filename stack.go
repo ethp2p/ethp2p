@@ -4,8 +4,10 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"net"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ethp2p/ethp2p/control"
@@ -16,50 +18,65 @@ import (
 )
 
 var (
-	// ErrStackClosed reports Start, Register or Connect after stack closure.
+	// ErrStackClosed reports operations on a closed stack.
 	ErrStackClosed = errors.New("stack closed")
-	// ErrDisconnected reports a Connect abandoned by Disconnect.
+	// ErrDisconnected reports a Dial or PendingConn abandoned by Disconnect.
 	ErrDisconnected = errors.New("connection attempt disconnected")
 )
 
 const defaultTimeout = 5 * time.Second
 
-// Stack owns ethp2p connections, registration, the control protocol and delivery
-// queues. Construct it with NewStack; its zero value is not usable. It runs
-// one accept loop and one supervisor goroutine per peer; the supervisor runs
-// that peer's dial and a control handshake per new connection.
+// Stack owns ethp2p protocol registrations, the control protocol, and admitted
+// peer connections. It is Level 1 of the three-level Go stdlib Accept model
+// ([Stack] -> [Registration] -> [Peer]), acting like net.Listener / net.Dialer
+// for validated ethp2p connections without autonomous accept loops or retries.
+// Construct it with [NewStack]; its zero value is not usable.
 type Stack struct {
 	config Config
 
-	ctx    context.Context // ends in Close; stops the accept loop and handshakes
+	ctx    context.Context // ends in Close; stops Accept and handshakes
 	cancel context.CancelFunc
-	// wg holds the accept loop, dials, handshakes, supervisors, control writers
-	// and readers, header reads and closeConn goroutines; joined by Close.
+	// wg holds all active peerConn goroutines and async connection closures;
+	// joined by Close after stateClosed.
 	wg sync.WaitGroup
 
 	transport *transport.Ethp2pTransport
 
-	// control owns our HELLO and each connection's control session; set by Start.
+	// control owns our HELLO and opens each connection's control.Session; set by Start.
 	control *control.Control
-	// acceptDone closes when the accept loop returns; set by Start.
-	acceptDone chan struct{}
 
-	mu sync.RWMutex
+	// gateMu guards gates. Per-peer gates serialize teardown(old) -> publish(new)
+	// outside s.mu so Registrations observe strict old-close-before-new ordering.
+	gateMu sync.Mutex
+	gates  map[identity.PeerID]*peerGate
+
+	mu sync.Mutex
 	// state only moves forward: stateNew, stateStarted, stateClosed.
-	state lifecycle
-	// enr is our current enr record, mutated under the lock.
-	// TODO: we generate our ENR ourselves. Config takes our PrivKey, we take our addresses from the transport.
-	enr           *enr.Record
-	registrations []*Registration // appended by Register; immutable once serving
-	peers         map[identity.PeerID]*peerSupervisor
-	connections   map[*transport.Conn]struct{} // committed connections not yet released
+	state         lifecycle
+	registrations []*Registration // appended by Register; immutable once started
+	peers         map[identity.PeerID]*peerConn
+	closingConns  map[*transport.Conn]struct{}
+	handshaking   map[identity.PeerID]map[*handshake]struct{}
 
 	nextID         ConnID
 	sent, received uint64
 }
 
-// lifecycle is a Stack's position in new → started → closed. It is guarded
-// by Stack.mu and never moves backwards.
+type peerGate struct {
+	mu   sync.Mutex
+	refs int
+}
+
+// handshake tracks an in-flight dial, inbound handshake, or undecided
+// PendingConn so Disconnect and Stack.Close can abort it cleanly.
+type handshake struct {
+	id      identity.PeerID
+	cancel  context.CancelFunc
+	ctl     *control.Session // guarded by s.mu; set once HELLO finishes
+	aborted bool             // guarded by s.mu
+}
+
+// lifecycle is a Stack's position in new -> started -> closed. Guarded by Stack.mu.
 type lifecycle uint8
 
 const (
@@ -95,16 +112,13 @@ type ConnID uint64
 
 // ConnInfo is a snapshot of an active connection.
 type ConnInfo struct {
-	ID   ConnID
-	Peer identity.PeerID
-
-	// TODO: these two fields move to conn.Stat() ConnStat.
-	// TODO: ConnInfo disappears
+	ID       ConnID
+	Peer     identity.PeerID
 	Outbound bool
 	Since    time.Time
 }
 
-// NewStack binds identity and configuration to an endpoint without starting it.
+// NewStack binds configuration to an ethp2p transport without starting it.
 func NewStack(t *transport.Ethp2pTransport, cfg Config) (*Stack, error) {
 	if t == nil {
 		return nil, errors.New("nil ethp2p transport")
@@ -113,26 +127,23 @@ func NewStack(t *transport.Ethp2pTransport, cfg Config) (*Stack, error) {
 		return nil, errors.New("local record identity mismatch")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-
-	ret := &Stack{
-		transport:   t,
-		config:      cfg.Effective(),
-		ctx:         ctx,
-		cancel:      cancel,
-		peers:       make(map[identity.PeerID]*peerSupervisor),
-		connections: make(map[*transport.Conn]struct{}),
-	}
-	return ret, nil
+	return &Stack{
+		transport:    t,
+		config:       cfg.Effective(),
+		ctx:          ctx,
+		cancel:       cancel,
+		gates:        make(map[identity.PeerID]*peerGate),
+		peers:        make(map[identity.PeerID]*peerConn),
+		closingConns: make(map[*transport.Conn]struct{}),
+		handshaking:  make(map[identity.PeerID]map[*handshake]struct{}),
+	}, nil
 }
 
-// Start freezes registration, fixes the HELLO every connection sends, and starts
-// accepting connections. It may be called once. Listening itself begins at
-// Endpoint.Start, which the application calls before Start per
-// the startup choreography.
+// Start freezes registration and builds the HELLO every connection sends.
+// It may be called once. Listening itself begins at Endpoint.Start, which the
+// application calls before Start per the startup choreography. Unlike prior
+// versions, Start spawns no accept loop; call [Stack.Accept] (or Serve).
 func (s *Stack) Start() error {
-	// mu is held until the accept loop is in wg, so a Close that takes mu
-	// next either sees the loop spawned or none at all. Listen never calls
-	// back into the stack, so holding mu across it cannot deadlock.
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	switch s.state {
@@ -153,83 +164,23 @@ func (s *Stack) Start() error {
 	}
 	s.control = ctl
 	s.state = stateStarted
-	s.acceptDone = make(chan struct{})
-	s.wg.Go(func() {
-		defer close(s.acceptDone)
-		s.acceptLoop()
-	})
 	return nil
 }
 
-// acceptLoop hands each inbound connection to its peer's supervisor, which runs
-// the handshake, so a peer slow to send HELLO never delays the next accept.
-func (s *Stack) acceptLoop() {
-	for {
-		conn, err := s.transport.Accept(s.ctx)
-		if err != nil {
-			return
-		}
-		s.supervise(conn)
-	}
-}
-
-// supervise hands an accepted connection to its peer's supervisor, which runs
-// the handshake under the stack's context, then admission. From here the
-// supervisor owns the connection. If the stack is closed the connection is
-// closed here instead.
-func (s *Stack) supervise(conn *transport.Conn) {
+func (s *Stack) ensureStarted() error {
 	s.mu.Lock()
-	if s.state == stateClosed {
-		s.mu.Unlock()
-		conn.CloseWithCode(wire.Closing)
-		return
+	defer s.mu.Unlock()
+	switch s.state {
+	case stateNew:
+		return errors.New("stack not started")
+	case stateClosed:
+		return ErrStackClosed
+	default:
+		return nil
 	}
-	sup := s.supervisorFor(conn.RemotePeerID())
-	sup.inbox = append(sup.inbox, func() { sup.startHandshake(s.ctx, conn, nil) })
-	s.mu.Unlock()
-	sup.signal()
 }
 
-// supervisorFor returns id's supervisor, starting one when needed. It runs
-// under mu.
-func (s *Stack) supervisorFor(id identity.PeerID) *peerSupervisor {
-	sup := s.peers[id]
-	if sup == nil {
-		sup = &peerSupervisor{
-			stack:   s,
-			id:      id,
-			wakeCh:  make(chan struct{}, 1),
-			pending: make(map[*transport.Conn]*pendingHandshake),
-		}
-		s.peers[id] = sup
-		s.wg.Go(sup.run)
-	}
-	return sup
-}
-
-// closeConn releases a connection with code in a goroutine joined by Close:
-// GOAWAY_TIMEOUT bounds the GOAWAY write, so the supervisor never waits for
-// it. goAway is false when the peer closed the connection or the underlying QUIC connection ended.
-// done, if given, closes once the connection's traffic is accounted.
-func (s *Stack) closeConn(ctl *control.Session, code wire.Code, goAway bool, done chan<- struct{}) {
-	conn := ctl.Conn()
-	s.wg.Go(func() {
-		ctl.Close(code, goAway)
-		s.mu.Lock()
-		if _, ok := s.connections[conn]; ok {
-			sent, received := conn.ConnectionStats()
-			s.sent += sent
-			s.received += received
-			delete(s.connections, conn)
-		}
-		s.mu.Unlock()
-		if done != nil {
-			close(done)
-		}
-	})
-}
-
-// localProtocols runs under mu.
+// localProtocols runs under s.mu.
 func (s *Stack) localProtocols() []wire.Protocol {
 	protocols := make([]wire.Protocol, len(s.registrations))
 	for i, protocol := range s.registrations {
@@ -239,106 +190,253 @@ func (s *Stack) localProtocols() []wire.Protocol {
 	return protocols
 }
 
-// Disconnect abandons the peer's dial and releases its connection, returning once
-// the connection is released. Handshakes in progress with the peer are
-// cancelled and their connections rejected, but may still be releasing when
-// Disconnect returns. Marking the dial record disconnected keeps an outbound
-// dial that completes afterwards from being accepted; a dial started later
-// gets a fresh record and is unaffected. An unknown peer is a no-op.
-func (s *Stack) Disconnect(id identity.PeerID) error {
-	s.mu.Lock()
-	sup := s.peers[id]
-	if sup == nil {
-		s.mu.Unlock()
-		return nil
+func (s *Stack) lockPeer(id identity.PeerID) func() {
+	s.gateMu.Lock()
+	g := s.gates[id]
+	if g == nil {
+		g = &peerGate{}
+		s.gates[id] = g
 	}
-	if d := sup.dial; d != nil && d.state == dialInFlight {
-		d.state = dialDisconnected
-		d.cancel()
+	g.refs++
+	s.gateMu.Unlock()
+
+	g.mu.Lock()
+	return func() {
+		g.mu.Unlock()
+		s.gateMu.Lock()
+		g.refs--
+		if g.refs == 0 {
+			delete(s.gates, id)
+		}
+		s.gateMu.Unlock()
 	}
-	done := make(chan struct{})
-	sup.inbox = append(sup.inbox, func() {
-		sup.cancelPending()
-		sup.dropConn(wire.Closing, true, done)
-	})
-	s.mu.Unlock()
-	sup.signal()
-	<-done
-	return nil
 }
 
-// Close releases every connection without closing the endpoint or socket, then joins
-// every stack goroutine. It is idempotent: later calls return nil at once.
-// The phases are sequenced: cancel stops the accept loop and handshakes,
-// the accept loop (the only handshake spawner) is joined, supervisors are
-// signalled to drop their connections, and only then is wg joined - so no
-// goroutine can be added to wg while Close waits on it.
-func (s *Stack) Close() error {
+func (s *Stack) registerHandshake(id identity.PeerID, cancel context.CancelFunc) (*handshake, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state == stateClosed {
+		return nil, ErrStackClosed
+	}
+	hs := &handshake{id: id, cancel: cancel}
+	set := s.handshaking[id]
+	if set == nil {
+		set = make(map[*handshake]struct{})
+		s.handshaking[id] = set
+	}
+	set[hs] = struct{}{}
+	return hs, nil
+}
+
+func (s *Stack) unregisterHandshake(hs *handshake) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if set := s.handshaking[hs.id]; set != nil {
+		delete(set, hs)
+		if len(set) == 0 {
+			delete(s.handshaking, hs.id)
+		}
+	}
+}
+
+func (s *Stack) reject(ctl *control.Session, code wire.Code) {
+	s.mu.Lock()
+	if s.state != stateClosed {
+		s.wg.Go(func() { ctl.Close(code, true) })
+		s.mu.Unlock()
+		return
+	}
+	s.mu.Unlock()
+	ctl.Close(code, true)
+}
+
+func (s *Stack) validateHello(id identity.PeerID, hello control.PeerHello) (*enr.Record, []*Registration, wire.Code) {
+	var rec *enr.Record
+	if len(hello.Record) != 0 {
+		var err error
+		rec, err = enr.Decode(hello.Record)
+		if err != nil || rec.PeerID() != id {
+			return nil, nil, wire.ControlViolation
+		}
+	}
+	// s.registrations is immutable after Start.
+	var protocols []*Registration
+	for _, reg := range s.registrations {
+		if reg.sharedWith(hello.Protocols) {
+			protocols = append(protocols, reg)
+		}
+	}
+	if len(protocols) == 0 {
+		return nil, nil, wire.NoSharedProtocols
+	}
+	return rec, protocols, wire.Unspecified
+}
+
+// PendingConn is an authenticated inbound connection that passed control HELLO
+// and phase-3 validation (ENR identity and shared protocols), awaiting the
+// application's admission decision via [PendingConn.Admit] or [PendingConn.Reject].
+type PendingConn struct {
+	stack     *Stack
+	hs        *handshake
+	ctl       *control.Session
+	record    *enr.Record
+	protocols []*Registration
+	decided   atomic.Bool
+}
+
+// PeerID returns the remote peer's authenticated identity.
+func (p *PendingConn) PeerID() identity.PeerID { return p.hs.id }
+
+// Record returns the peer's ENR from HELLO, or nil if absent.
+func (p *PendingConn) Record() *enr.Record { return p.record }
+
+// Protocols returns the sorted protocol numbers shared with this peer.
+func (p *PendingConn) Protocols() []wire.Protocol {
+	out := make([]wire.Protocol, len(p.protocols))
+	for i, reg := range p.protocols {
+		out[i] = reg.id
+	}
+	slices.Sort(out)
+	return out
+}
+
+// Admit applies the duplicate rule, promotes the connection into the stack,
+// starts stream header readers, and delivers [*Peer] handles to shared
+// registrations.
+func (p *PendingConn) Admit() error {
+	if !p.decided.CompareAndSwap(false, true) {
+		return errors.New("pending connection already decided")
+	}
+	return p.stack.admit(p.hs, p.ctl, p.record, p.protocols, nil)
+}
+
+// Reject closes the pending connection with code (sending GOAWAY) without
+// notifying any registration or displacing an existing connection.
+func (p *PendingConn) Reject(code wire.Code) {
+	if !p.decided.CompareAndSwap(false, true) {
+		return
+	}
+	p.stack.mu.Lock()
+	aborted := p.hs.aborted
+	if set := p.stack.handshaking[p.hs.id]; set != nil {
+		delete(set, p.hs)
+		if len(set) == 0 {
+			delete(p.stack.handshaking, p.hs.id)
+		}
+	}
+	p.stack.mu.Unlock()
+	if !aborted {
+		p.stack.reject(p.ctl, code)
+	}
+}
+
+// Accept waits for the next valid inbound connection (completing QUIC accept,
+// control HELLO, and phase-3 validation) and returns it as a [*PendingConn] for
+// the caller to [PendingConn.Admit] or [PendingConn.Reject]. Connections that
+// fail handshake or validation are closed automatically and Accept continues.
+func (s *Stack) Accept(ctx context.Context) (*PendingConn, error) {
+	if err := s.ensureStarted(); err != nil {
+		return nil, err
+	}
+	bound, cleanup := joinContext(ctx, s.ctx)
+	defer cleanup()
+
+	for {
+		conn, err := s.transport.Accept(bound)
+		if err != nil {
+			if s.ctx.Err() != nil {
+				return nil, ErrStackClosed
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, err
+		}
+		pending, err := s.handshakeInbound(bound, conn)
+		if err == nil {
+			return pending, nil
+		}
+		if s.ctx.Err() != nil {
+			return nil, ErrStackClosed
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+	}
+}
+
+func (s *Stack) handshakeInbound(ctx context.Context, conn *transport.Conn) (*PendingConn, error) {
+	hctx, cancel := context.WithCancel(ctx)
+	hs, err := s.registerHandshake(conn.RemotePeerID(), cancel)
+	if err != nil {
+		cancel()
+		conn.CloseWithCode(wire.Closing)
+		return nil, err
+	}
+
+	ctl, hello, err := s.control.Handshake(hctx, conn)
+	if err != nil {
+		cancel()
+		s.unregisterHandshake(hs)
+		return nil, err
+	}
+
+	rec, protos, failCode := s.validateHello(hs.id, hello)
+	if failCode != wire.Unspecified {
+		cancel()
+		s.unregisterHandshake(hs)
+		s.reject(ctl, failCode)
+		return nil, &transport.ConnClosedError{Code: failCode}
+	}
+
 	s.mu.Lock()
 	if s.state == stateClosed {
+		if set := s.handshaking[hs.id]; set != nil {
+			delete(set, hs)
+			if len(set) == 0 {
+				delete(s.handshaking, hs.id)
+			}
+		}
 		s.mu.Unlock()
-		return nil
+		cancel()
+		ctl.Close(wire.Closing, true)
+		return nil, ErrStackClosed
 	}
-	s.state = stateClosed
-	s.cancel()
-	acceptDone := s.acceptDone
-	var sups []*peerSupervisor
-	for _, sup := range s.peers {
-		if d := sup.dial; d != nil {
-			d.cancel()
+	if hs.aborted {
+		if set := s.handshaking[hs.id]; set != nil {
+			delete(set, hs)
+			if len(set) == 0 {
+				delete(s.handshaking, hs.id)
+			}
 		}
-		sup.inbox = append(sup.inbox, func() { sup.dropConn(wire.Closing, true, nil) })
-		sups = append(sups, sup)
+		s.mu.Unlock()
+		cancel()
+		s.reject(ctl, wire.Closing)
+		return nil, ErrDisconnected
 	}
+	hs.ctl = ctl
 	s.mu.Unlock()
-	if acceptDone != nil {
-		<-acceptDone
-	}
-	for _, sup := range sups {
-		sup.signal()
-	}
-	// Supervisors and the closeConn goroutines they start are all in wg, so
-	// this also waits for every connection's release.
-	s.wg.Wait()
-	return nil
+
+	return &PendingConn{
+		stack:     s,
+		hs:        hs,
+		ctl:       ctl,
+		record:    rec,
+		protocols: protos,
+	}, nil
 }
 
-// Connections returns snapshots of active connections sorted by local ConnID.
-func (s *Stack) Connections() []ConnInfo {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var infos []ConnInfo
-	for _, sup := range s.peers {
-		if sup.info != nil {
-			infos = append(infos, *sup.info)
-		}
-	}
-	slices.SortFunc(infos, func(a, b ConnInfo) int { return cmp.Compare(a.ID, b.ID) })
-	return infos
-}
-
-// Traffic returns cumulative QUIC traffic across committed connections, including
-// released ones. Shared connections include libp2p bytes.
+// Dial connects to target's QUIC endpoints in order, completes the control
+// handshake and phase-3 validation, and admits the connection under the
+// duplicate rule. If target already has an active connection, Dial updates its
+// record if target has a higher Seq and returns nil.
 //
-// TODO: rename to Stats, and return a copy of all connection stats, maybe with a custom type []ConnectionStats with Totals().
-func (s *Stack) Traffic() (sent, received uint64) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	sent, received = s.sent, s.received
-	for conn := range s.connections {
-		a, b := conn.ConnectionStats()
-		sent += a
-		received += b
+// Unlike prior versions, Dial does not coalesce concurrent calls to the same
+// peer; wrap with Dialer if coalescing is desired.
+func (s *Stack) Dial(ctx context.Context, target *enr.Record) error {
+	if target == nil {
+		return errors.New("nil target record")
 	}
-	return
-}
-
-// Connect authenticates and admits a peer using the record's endpoints.
-// Concurrent callers share one dial, run by the peer's supervisor for the
-// first caller and ended by that caller's context. If that caller cancels, a
-// live waiter may take over with a fresh dial. No dial goroutine is detached.
-// TODO: rename to Dial
-func (s *Stack) Connect(ctx context.Context, target *enr.Record) error {
 	id := target.PeerID()
 	if id == s.transport.PeerID() {
 		return errors.New("cannot connect to self")
@@ -347,61 +445,283 @@ func (s *Stack) Connect(ctx context.Context, target *enr.Record) error {
 	if len(endpoints) == 0 {
 		return errors.New("record has no QUIC endpoints")
 	}
-	for {
+
+	s.mu.Lock()
+	switch s.state {
+	case stateNew:
+		s.mu.Unlock()
+		return errors.New("stack not started")
+	case stateClosed:
+		s.mu.Unlock()
+		return ErrStackClosed
+	}
+	if pc := s.peers[id]; pc != nil {
+		pc.updateRecord(target)
+		s.mu.Unlock()
+		return nil
+	}
+	s.mu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	bound, cleanup := joinContext(ctx, s.ctx)
+	defer cleanup()
+	hctx, cancel := context.WithCancel(bound)
+	defer cancel()
+
+	hs, err := s.registerHandshake(id, cancel)
+	if err != nil {
+		return err
+	}
+	defer s.unregisterHandshake(hs)
+
+	var failures []error
+	for _, ep := range endpoints {
 		s.mu.Lock()
-		switch s.state {
-		case stateNew:
-			s.mu.Unlock()
-			return errors.New("stack not started")
-		case stateClosed:
-			s.mu.Unlock()
+		closed := s.state == stateClosed
+		aborted := hs.aborted
+		s.mu.Unlock()
+		if closed {
 			return ErrStackClosed
 		}
-		// TODO: wth is this? if we have a supervisor, a dial attempt with an ENR does not update the ENR.
-		if sup := s.peers[id]; sup != nil && sup.info != nil {
-			sup.updateRecord(target)
-			s.mu.Unlock()
-			return nil
+		if aborted {
+			return ErrDisconnected
 		}
 		if err := ctx.Err(); err != nil {
-			s.mu.Unlock()
-			return err
+			failures = append(failures, err)
+			break
 		}
-		// The supervisor stays until the dial ends, so Disconnect and the
-		// dial's events always find it.
-		sup := s.supervisorFor(id)
-		if d := sup.dial; d != nil {
-			s.mu.Unlock()
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-d.done:
-			}
+
+		conn, err := s.transport.Dial(hctx, net.UDPAddrFromAddrPort(ep), id)
+		if err != nil {
 			s.mu.Lock()
-			if sup := s.peers[id]; sup != nil && sup.info != nil {
-				sup.updateRecord(target)
-				s.mu.Unlock()
-				return nil
-			}
-			closed := s.state == stateClosed
+			closed = s.state == stateClosed
+			aborted = hs.aborted
 			s.mu.Unlock()
 			if closed {
 				return ErrStackClosed
 			}
-			if d.state == dialDriverGone && ctx.Err() == nil {
-				continue
+			if aborted {
+				return ErrDisconnected
 			}
-			return d.err
+			failures = append(failures, err)
+			if errors.Is(err, transport.ErrDialLegacyPeer) || ctx.Err() != nil {
+				break
+			}
+			continue
 		}
-		dialCtx, cancel := context.WithCancel(ctx)
-		d := &dialAttempt{rec: target, endpoints: endpoints, ctx: dialCtx, cancel: cancel, done: make(chan struct{})}
-		sup.dial = d
-		sup.inbox = append(sup.inbox, func() { sup.dialNext(d) })
-		s.mu.Unlock()
-		sup.signal()
-		// dialCtx derives from ctx, so a cancelled caller ends the dial and
-		// done closes without a second case here.
-		<-d.done
-		return d.err
+
+		ctl, hello, err := s.control.Handshake(hctx, conn)
+		if err != nil {
+			s.mu.Lock()
+			closed = s.state == stateClosed
+			aborted = hs.aborted
+			s.mu.Unlock()
+			if closed {
+				return ErrStackClosed
+			}
+			if aborted {
+				return ErrDisconnected
+			}
+			failures = append(failures, err)
+			if ctx.Err() != nil {
+				break
+			}
+			continue
+		}
+
+		rec, protos, failCode := s.validateHello(id, hello)
+		if failCode != wire.Unspecified {
+			s.reject(ctl, failCode)
+			failures = append(failures, &transport.ConnClosedError{Code: failCode})
+			continue
+		}
+
+		err = s.admit(hs, ctl, rec, protos, target)
+		if err == nil {
+			return nil
+		}
+		if errors.Is(err, ErrStackClosed) || errors.Is(err, ErrDisconnected) {
+			return err
+		}
+		failures = append(failures, err)
 	}
+
+	if s.ctx.Err() != nil {
+		return ErrStackClosed
+	}
+	s.mu.Lock()
+	aborted := hs.aborted
+	s.mu.Unlock()
+	if aborted {
+		return ErrDisconnected
+	}
+	return errors.Join(failures...)
+}
+
+// Disconnect aborts in-flight handshakes and pending connections for id and
+// releases any active connection with wire.Closing, returning once the active
+// connection is released. An unknown peer is a no-op.
+func (s *Stack) Disconnect(id identity.PeerID) error {
+	unlock := s.lockPeer(id)
+
+	s.mu.Lock()
+	var pendingCtls []*control.Session
+	if set := s.handshaking[id]; set != nil {
+		for hs := range set {
+			hs.aborted = true
+			hs.cancel()
+			if hs.ctl != nil {
+				pendingCtls = append(pendingCtls, hs.ctl)
+				hs.ctl = nil
+			}
+		}
+	}
+	pc := s.peers[id]
+	if pc != nil && s.state != stateClosed {
+		delete(s.peers, id)
+		s.closingConns[pc.conn] = struct{}{}
+		s.wg.Add(1)
+	}
+	if s.state != stateClosed && len(pendingCtls) > 0 {
+		s.wg.Add(len(pendingCtls))
+	}
+	closed := s.state == stateClosed
+	s.mu.Unlock()
+
+	for _, ctl := range pendingCtls {
+		if closed {
+			ctl.Close(wire.Closing, true)
+		} else {
+			go func() {
+				defer s.wg.Done()
+				ctl.Close(wire.Closing, true)
+			}()
+		}
+	}
+
+	if pc == nil {
+		unlock()
+		return nil
+	}
+
+	pc.teardownHandles(wire.Closing, false, wire.Closing)
+	unlock()
+
+	done := make(chan struct{})
+	if closed {
+		s.finishCloseConn(pc, wire.Closing, true, done)
+	} else {
+		go func() {
+			defer s.wg.Done()
+			s.finishCloseConn(pc, wire.Closing, true, done)
+		}()
+	}
+	<-done
+	return nil
+}
+
+// Close aborts all in-flight handshakes and pending connections, closes every
+// admitted connection with wire.Closing, closes every [Registration]'s peer
+// queue, and waits for all stack goroutines. Idempotent.
+func (s *Stack) Close() error {
+	s.mu.Lock()
+	if s.state == stateClosed {
+		s.mu.Unlock()
+		return nil
+	}
+	s.state = stateClosed
+	s.cancel()
+
+	var pendingCtls []*control.Session
+	for _, set := range s.handshaking {
+		for hs := range set {
+			hs.aborted = true
+			hs.cancel()
+			if hs.ctl != nil {
+				pendingCtls = append(pendingCtls, hs.ctl)
+				hs.ctl = nil
+			}
+		}
+	}
+
+	closingPeers := make([]*peerConn, 0, len(s.peers))
+	for id, pc := range s.peers {
+		delete(s.peers, id)
+		s.closingConns[pc.conn] = struct{}{}
+		closingPeers = append(closingPeers, pc)
+	}
+	regs := slices.Clone(s.registrations)
+	s.wg.Add(len(closingPeers) + len(pendingCtls))
+	s.mu.Unlock()
+
+	for _, reg := range regs {
+		reg.peers.Close()
+	}
+	for _, ctl := range pendingCtls {
+		go func() {
+			defer s.wg.Done()
+			ctl.Close(wire.Closing, true)
+		}()
+	}
+	for _, pc := range closingPeers {
+		go func() {
+			defer s.wg.Done()
+			unlock := s.lockPeer(pc.peerID)
+			pc.teardownHandles(wire.Closing, false, wire.Closing)
+			unlock()
+			s.finishCloseConn(pc, wire.Closing, true, nil)
+		}()
+	}
+
+	s.wg.Wait()
+	return nil
+}
+
+// Connections returns snapshots of active connections sorted by local ConnID.
+func (s *Stack) Connections() []ConnInfo {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	infos := make([]ConnInfo, 0, len(s.peers))
+	for _, pc := range s.peers {
+		infos = append(infos, ConnInfo{
+			ID:       pc.id,
+			Peer:     pc.peerID,
+			Outbound: pc.outbound,
+			Since:    pc.since,
+		})
+	}
+	slices.SortFunc(infos, func(a, b ConnInfo) int { return cmp.Compare(a.ID, b.ID) })
+	return infos
+}
+
+// Traffic returns cumulative QUIC traffic across committed connections, including
+// released ones. Shared connections include libp2p bytes.
+func (s *Stack) Traffic() (sent, received uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sent, received = s.sent, s.received
+	for _, pc := range s.peers {
+		a, b := pc.conn.ConnectionStats()
+		sent += a
+		received += b
+	}
+	for conn := range s.closingConns {
+		a, b := conn.ConnectionStats()
+		sent += a
+		received += b
+	}
+	return
+}
+
+// joinContext bounds wait by bound without losing ctx's deadline or cancellation.
+func joinContext(ctx, bound context.Context) (context.Context, func()) {
+	joined, cancel := context.WithCancelCause(ctx)
+	stop := context.AfterFunc(bound, func() { cancel(context.Cause(bound)) })
+	if bound.Err() != nil {
+		cancel(context.Cause(bound))
+	}
+	return joined, func() { stop(); cancel(nil) }
 }

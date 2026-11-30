@@ -1,34 +1,39 @@
 package ethp2p
 
 import (
-	"container/list"
 	"context"
 	"errors"
 	"fmt"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/ethp2p/ethp2p/control"
 	"github.com/ethp2p/ethp2p/enr"
 	"github.com/ethp2p/ethp2p/identity"
+	"github.com/ethp2p/ethp2p/internal/queue"
+	"github.com/ethp2p/ethp2p/internal/streamio"
 	"github.com/ethp2p/ethp2p/transport"
 	"github.com/ethp2p/ethp2p/wire"
 	"github.com/quic-go/quic-go"
 )
 
-// Registration is one registered protocol: its number, event queue and wake
-// channel. It is shared with a peer when the peer's Hello lists its number.
+// Registration is Level 2 of the three-level Go stdlib Accept model ([Stack] ->
+// [Registration] -> [Peer]), analogous to net.Listener for one protocol's
+// shared peers. Calling [Stack.Register] ties HELLO advertisement directly to
+// the consumer serving that protocol.
 type Registration struct {
 	id    wire.Protocol
-	wake  chan<- struct{}
-	mu    sync.Mutex
-	ready list.List // round-robin ring of *peerDelivery, at most one entry per peer
+	peers *queue.Queue[*Peer]
 }
 
-// Register assigns wake to the protocol numbered id. id must not be the
-// control protocol, the reserved number, or one already registered. Invalid
-// registrations leave the stack unchanged. All setup must finish before Start.
-func (s *Stack) Register(id wire.Protocol, wake chan<- struct{}) (*Registration, error) {
+// Protocol returns the registered protocol number.
+func (r *Registration) Protocol() wire.Protocol { return r.id }
+
+// Register declares protocol id on the stack before [Stack.Start]. id must not
+// be the control protocol, the reserved protocol (19), or one already
+// registered. Invalid registrations leave the stack unchanged.
+func (s *Stack) Register(id wire.Protocol) (*Registration, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	switch s.state {
@@ -36,9 +41,6 @@ func (s *Stack) Register(id wire.Protocol, wake chan<- struct{}) (*Registration,
 		return nil, errors.New("stack registration is closed")
 	case stateClosed:
 		return nil, ErrStackClosed
-	}
-	if wake == nil || cap(wake) == 0 {
-		return nil, errors.New("wake channel must have capacity at least one")
 	}
 	if id == control.ControlProtocol || id == wire.ReservedProtocol {
 		return nil, fmt.Errorf("protocol %d cannot be registered", id)
@@ -51,271 +53,221 @@ func (s *Stack) Register(id wire.Protocol, wake chan<- struct{}) (*Registration,
 			return nil, fmt.Errorf("protocol %d already registered", id)
 		}
 	}
-	protocol := &Registration{id: id, wake: wake}
-	s.registrations = append(s.registrations, protocol)
-	return protocol, nil
+	reg := &Registration{
+		id:    id,
+		peers: queue.New[*Peer](),
+	}
+	s.registrations = append(s.registrations, reg)
+	return reg, nil
 }
 
-// Next returns one pending event without blocking. Peers take turns, and each
-// peer delivers PeerUp, its streams in FIFO order, then PeerDown. A returned
-// Streams still queued on peer closure are cancelled by the stack and are
-// never returned.
-func (f *Registration) Next() (Event, bool) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	front := f.ready.Front()
-	if front == nil {
-		return Event{}, false
-	}
-	d := front.Value.(*peerDelivery)
-	f.ready.Remove(front)
-	d.ready = nil
-	event := Event{Peer: d.peer}
-	switch {
-	case !d.up:
-		d.up = true
-		event.Kind = PeerUp
-	case len(d.streams) != 0:
-		stream := d.streams[0]
-		d.streams[0] = nil
-		d.streams = d.streams[1:]
-		if len(d.streams) == 0 {
-			d.streams = nil
+// AcceptPeer blocks until the next connection sharing this protocol is
+// admitted, returning its [*Peer] handle (Level 3). Peers whose connections
+// closed before acceptance are skipped automatically. Returns [ErrStackClosed]
+// after [Stack.Close], or ctx.Err() if ctx ends first.
+func (r *Registration) AcceptPeer(ctx context.Context) (*Peer, error) {
+	for {
+		peer, ok, err := r.peers.Pop(ctx)
+		if err != nil {
+			return nil, err
 		}
-		event.Kind = StreamIn
-		event.Stream = wrapRecvStream(stream)
-	default:
-		event.Kind, event.Code = PeerDown, d.code
-		return event, true
+		if !ok {
+			return nil, ErrStackClosed
+		}
+		if peer.ctx.Err() != nil {
+			continue
+		}
+		return peer, nil
 	}
-	if len(d.streams) != 0 || d.down {
-		d.ready = f.ready.PushBack(d)
-	}
-	return event, true
 }
 
 // sharedWith reports whether the protocol's number is in the peer's protocols,
-// which readHello validated as strictly ascending.
-func (f *Registration) sharedWith(protocols []wire.Protocol) bool {
-	_, found := slices.BinarySearch(protocols, f.id)
+// which ReadHello validated as strictly ascending.
+func (r *Registration) sharedWith(protocols []wire.Protocol) bool {
+	_, found := slices.BinarySearch(protocols, r.id)
 	return found
 }
 
-// addPeer queues a PeerUp for a new handle. The caller fills in
-// peer.delivery from the result.
-func (f *Registration) addPeer(p *Peer) *peerDelivery {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	d := &peerDelivery{protocol: f, peer: p}
-	d.schedule()
-	return d
-}
-
-// signal wakes the consumer without blocking. The consumer drains until Next
-// reports empty before waiting, so no wake is ever lost.
-func (f *Registration) signal() {
-	select {
-	case f.wake <- struct{}{}:
-	default:
-	}
-}
-
-// EventKind identifies a protocol delivery.
-type EventKind uint8
-
-const (
-	// PeerUp introduces a peer before any of its streams.
-	PeerUp EventKind = iota + 1
-	// StreamIn transfers ownership of a selected stream to the consumer.
-	StreamIn
-	// PeerDown ends a peer's deliveries.
-	PeerDown
-)
-
-// Event is one delivery to a protocol.
-type Event struct {
-	Kind   EventKind
-	Peer   *Peer
-	Stream ReceiveStream // StreamIn only; bidirectional streams also implement Stream.
-	Code   wire.Code     // PeerDown only.
-}
-
-// Cancel cancels every applicable side of StreamIn; other events are unchanged.
-func (e Event) Cancel(code wire.Code) {
-	if e.Kind != StreamIn {
-		return
-	}
-	e.Stream.CancelRead(code)
-	if stream, ok := e.Stream.(Stream); ok {
-		stream.CancelWrite(code)
-	}
-}
-
-// Reject refuses a StreamIn event. Other events are unchanged.
-func (e Event) Reject() { e.Cancel(wire.Refused) }
-
-// Peer is one Protocol's handle for one connection. A new connection gets a new handle.
-// Its context ends before the protocol can receive PeerDown.
+// Peer is Level 3 of the three-level Go stdlib Accept model ([Stack] ->
+// [Registration] -> [Peer]), analogous to quic.Conn scoped to one protocol and
+// one connection. A replacement connection yields a new *Peer after the old
+// handle's Context ends.
 type Peer struct {
-	ctx      context.Context
-	cancel   context.CancelFunc
-	id       identity.PeerID
-	sup      *peerSupervisor // Record source; receives Close notifications
-	protocol *Registration
-	conn     *transport.Conn
-	delivery *peerDelivery
+	ctx       context.Context
+	cancel    context.CancelCauseFunc
+	id        identity.PeerID
+	pc        *peerConn
+	protocol  *Registration
+	conn      *transport.Conn
+	uniQ      *queue.Queue[*quic.ReceiveStream]
+	bidiQ     *queue.Queue[*quic.Stream]
+	closeOnce sync.Once
 }
 
 // ID returns the authenticated remote identity.
 func (p *Peer) ID() identity.PeerID { return p.id }
 
-// Record returns the highest-sequence record learned from Hello or Connect,
-// or nil when absent. Later Connect calls may update it.
-func (p *Peer) Record() *enr.Record { return p.sup.record.Load() }
+// Record returns the highest-sequence record learned from HELLO or Dial, or
+// nil when absent. Later Dial calls may update it.
+func (p *Peer) Record() *enr.Record { return p.pc.record.Load() }
 
-// Context ends when this handle ends.
+// Context ends when this handle ends, carrying a [*transport.ConnClosedError]
+// (or local close code) as its cause.
 func (p *Peer) Context() context.Context { return p.ctx }
+
+// AcceptUniStream blocks until the next inbound unidirectional stream routed to
+// this protocol is available, the handle closes (returning its close cause,
+// e.g. [*transport.ConnClosedError]), or ctx ends.
+func (p *Peer) AcceptUniStream(ctx context.Context) (ReceiveStream, error) {
+	if p.ctx.Err() != nil {
+		return nil, context.Cause(p.ctx)
+	}
+	bound, cleanup := joinContext(ctx, p.ctx)
+	defer cleanup()
+	s, ok, err := p.uniQ.Pop(bound)
+	if err != nil {
+		if p.ctx.Err() != nil {
+			return nil, context.Cause(p.ctx)
+		}
+		return nil, err
+	}
+	if !ok {
+		return nil, context.Cause(p.ctx)
+	}
+	if p.ctx.Err() != nil {
+		s.CancelRead(streamCode(wire.Closing))
+		return nil, context.Cause(p.ctx)
+	}
+	return wrapRecvStream(s), nil
+}
+
+// AcceptStream blocks until the next inbound bidirectional stream routed to
+// this protocol is available, the handle closes (returning its close cause,
+// e.g. [*transport.ConnClosedError]), or ctx ends.
+func (p *Peer) AcceptStream(ctx context.Context) (Stream, error) {
+	if p.ctx.Err() != nil {
+		return nil, context.Cause(p.ctx)
+	}
+	bound, cleanup := joinContext(ctx, p.ctx)
+	defer cleanup()
+	s, ok, err := p.bidiQ.Pop(bound)
+	if err != nil {
+		if p.ctx.Err() != nil {
+			return nil, context.Cause(p.ctx)
+		}
+		return nil, err
+	}
+	if !ok {
+		return nil, context.Cause(p.ctx)
+	}
+	if p.ctx.Err() != nil {
+		cancelReceived(s, wire.Closing)
+		return nil, context.Cause(p.ctx)
+	}
+	return wrapBidiStream(s), nil
+}
 
 // OpenUniStream opens a unidirectional stream for the handle's protocol and
 // writes its stream header. On success, the caller owns the stream and must
 // close or cancel it.
 func (p *Peer) OpenUniStream(ctx context.Context) (SendStream, error) {
-	if err := p.ctx.Err(); err != nil {
-		return nil, err
+	if p.ctx.Err() != nil {
+		return nil, context.Cause(p.ctx)
 	}
-	// The handle's end cancels the open like the caller's context: the
-	// context is checked after writing the stream header, and a failure resets
-	// the stream with Timeout or Unspecified.
-	ctx, cancel := context.WithCancel(ctx)
-	defer context.AfterFunc(p.ctx, cancel)()
-	defer cancel()
-	stream, err := p.conn.OpenUniStream(ctx)
+	bound, cleanup := joinContext(ctx, p.ctx)
+	defer cleanup()
+	raw, err := p.conn.OpenUniStream(bound)
 	if err != nil {
+		if p.ctx.Err() != nil {
+			return nil, context.Cause(p.ctx)
+		}
 		return nil, err
 	}
-	// A fresh stream's first write of up to a packet is buffered without
-	// blocking in quic-go, so the context is checked once it returns.
-	err = wire.WriteHeader(stream, p.protocol.id)
-	if err = errors.Join(err, ctx.Err()); err != nil {
-		stream.CancelWrite(streamCode(wire.TimeoutOr(err, wire.Unspecified)))
+	wrapped := wrapSendStream(raw)
+	if err := p.writeStreamHeader(bound, wrapped, raw); err != nil {
 		return nil, err
 	}
-	// AfterFunc cancels asynchronously, so an open racing Close can succeed
-	// after the handle ended. This recheck never returns such a stream; a
-	// Close landing after it leaves the caller owning a live stream.
-	if err := p.ctx.Err(); err != nil {
-		stream.CancelWrite(streamCode(wire.Unspecified))
-		return nil, err
-	}
-	return wrapSendStream(stream), nil
+	return wrapped, nil
 }
 
 // OpenStream opens a bidirectional stream like OpenUniStream. On success, the
 // caller owns the stream and must close or cancel each side with a code.
 func (p *Peer) OpenStream(ctx context.Context) (Stream, error) {
-	if err := p.ctx.Err(); err != nil {
-		return nil, err
+	if p.ctx.Err() != nil {
+		return nil, context.Cause(p.ctx)
 	}
-	ctx, cancel := context.WithCancel(ctx)
-	defer context.AfterFunc(p.ctx, cancel)()
-	defer cancel()
-	stream, err := p.conn.OpenStream(ctx)
+	bound, cleanup := joinContext(ctx, p.ctx)
+	defer cleanup()
+	raw, err := p.conn.OpenStream(bound)
 	if err != nil {
-		return nil, err
-	}
-	err = wire.WriteHeader(stream, p.protocol.id)
-	if err = errors.Join(err, ctx.Err()); err != nil {
-		cancelReceived(stream, wire.TimeoutOr(err, wire.Unspecified))
-		return nil, err
-	}
-	if err := p.ctx.Err(); err != nil {
-		cancelReceived(stream, wire.Unspecified)
-		return nil, err
-	}
-	return wrapBidiStream(stream), nil
-}
-
-// Close ends this handle: queued streams are reset, its context ends, and a
-// local PeerDown with code is queued. Other protocols keep using the connection; when
-// no protocol holds it, the stack closes the connection. Idempotent.
-func (p *Peer) Close(code wire.Code) {
-	if p.delivery.closePeer(code, wire.UnsupportedProtocol) {
-		p.sup.post(p.sup.handleClosed)
-	}
-}
-
-// peerDelivery belongs to one protocol mutex. Keeping its terminal state even
-// after removal lets an accidental late push reset its own stream.
-type peerDelivery struct {
-	protocol *Registration
-	peer     *Peer
-	up       bool
-	down     bool
-	code     wire.Code
-	// streams is bounded by the connection's QUIC stream limits: each holds stream
-	// credit until Next returns it or closePeer resets it.
-	streams []receivedStream
-	ready   *list.Element
-}
-
-// push queues a routed stream, or resets it when the handle has ended.
-// Cancellation runs after releasing the protocol mutex.
-func (d *peerDelivery) push(stream receivedStream) {
-	protocol := d.protocol
-	protocol.mu.Lock()
-	if d.down {
-		protocol.mu.Unlock()
-		cancelReceived(stream, wire.UnsupportedProtocol)
-		return
-	}
-	d.streams = append(d.streams, stream)
-	d.schedule()
-	protocol.mu.Unlock()
-}
-
-// closePeer ends the handle with code, resetting queued streams with
-// resetCode. It cancels the handle's context before PeerDown becomes visible,
-// so the consumer never observes a live handle after PeerDown. A handle whose
-// PeerUp was never returned produces no events at all. It reports whether this
-// call ended the handle.
-func (d *peerDelivery) closePeer(code, resetCode wire.Code) bool {
-	protocol := d.protocol
-	protocol.mu.Lock()
-	if d.down {
-		protocol.mu.Unlock()
-		return false
-	}
-	d.down, d.code = true, code
-	d.peer.cancel()
-	streams := d.streams
-	d.streams = nil
-	if !d.up {
-		if d.ready != nil {
-			protocol.ready.Remove(d.ready)
-			d.ready = nil
+		if p.ctx.Err() != nil {
+			return nil, context.Cause(p.ctx)
 		}
-	} else {
-		d.schedule()
+		return nil, err
 	}
-	protocol.mu.Unlock()
-	for _, stream := range streams {
-		cancelReceived(stream, resetCode)
+	if err := p.writeStreamHeader(bound, streamWriteCanceller{raw}, raw); err != nil {
+		return nil, err
 	}
-	return true
+	return wrapBidiStream(raw), nil
 }
 
-func (d *peerDelivery) schedule() {
-	if d.ready == nil {
-		d.ready = d.protocol.ready.PushBack(d)
-	}
-	d.protocol.signal()
+type headerWriter interface {
+	Write([]byte) (int, error)
 }
 
-// cancelReceived cancels the read side and, for bidirectional streams, the
-// write side, preserving the supplied code's namespace.
-func cancelReceived(stream receivedStream, code wire.Code) {
-	stream.CancelRead(streamCode(code))
-	if bi, ok := stream.(*quic.Stream); ok {
-		bi.CancelWrite(streamCode(code))
+func (p *Peer) writeStreamHeader(bound context.Context, wc streamio.WriteCanceller, w headerWriter) error {
+	err := streamio.WithWrite(bound, wc, 0, func(cause error) wire.Code {
+		return wire.TimeoutOr(cause, wire.Unspecified)
+	}, func() error {
+		return wire.WriteHeader(w, p.protocol.id)
+	})
+	if err != nil {
+		wc.CancelWrite(wire.TimeoutOr(err, wire.Unspecified))
+		if p.ctx.Err() != nil {
+			return context.Cause(p.ctx)
+		}
+		return err
+	}
+	if p.ctx.Err() != nil {
+		wc.CancelWrite(wire.Unspecified)
+		return context.Cause(p.ctx)
+	}
+	return nil
+}
+
+type streamWriteCanceller struct{ s *quic.Stream }
+
+func (c streamWriteCanceller) SetWriteDeadline(t time.Time) error {
+	return c.s.SetWriteDeadline(t)
+}
+
+func (c streamWriteCanceller) CancelWrite(code wire.Code) {
+	cancelReceived(c.s, code)
+}
+
+func (p *Peer) teardown(code wire.Code, remote bool, resetCode wire.Code) bool {
+	var ran bool
+	p.closeOnce.Do(func() {
+		ran = true
+		p.cancel(&transport.ConnClosedError{Code: code, Remote: remote})
+		for _, s := range p.uniQ.Close() {
+			s.CancelRead(streamCode(resetCode))
+		}
+		for _, s := range p.bidiQ.Close() {
+			cancelReceived(s, resetCode)
+		}
+	})
+	return ran
+}
+
+// Close ends this handle: queued streams are reset with
+// wire.UnsupportedProtocol, its context ends with code, and other protocols
+// keep using the connection. When no protocol holds the connection, the stack
+// closes it with wire.NoSharedProtocols. Idempotent.
+func (p *Peer) Close(code wire.Code) {
+	if p.teardown(code, false, wire.UnsupportedProtocol) {
+		if p.pc.active.Add(-1) == 0 {
+			p.pc.stack.evictAndTeardown(p.pc, wire.NoSharedProtocols, true, nil)
+		}
 	}
 }

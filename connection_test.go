@@ -18,18 +18,11 @@ import (
 	"github.com/quic-go/quic-go"
 )
 
-func startTestStack(t *testing.T, s *Stack) {
-	t.Helper()
-	if err := s.Start(); err != nil {
-		t.Fatal(err)
-	}
-}
-
 func connectTest(t *testing.T, s *Stack, e *transporttest.Endpoint) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), testTimeout)
 	defer cancel()
-	if err := s.Connect(ctx, e.Record(t, 1)); err != nil {
+	if err := s.Dial(ctx, e.Record(t, 1)); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -65,11 +58,11 @@ func releaseLibp2pConn(t *testing.T, e *transporttest.Endpoint) {
 func TestRoutingUnsupported(t *testing.T) {
 	pair := newTestPair(t)
 	s := newTestStack(t, pair.server)
-	accepted, acceptedWake := registerTestProtocol(t, s, protocolCommon)
+	accepted := registerTestProtocol(t, s, protocolCommon)
 	// The peer never lists protocol 15, so it is never shared.
-	unlisted, _ := registerTestProtocol(t, s, 15)
+	unlisted := registerTestProtocol(t, s, 15)
 	pair.connect(t, nil, s)
-	awaitPeer(t, accepted, acceptedWake)
+	awaitPeer(t, accepted)
 	// Unregistered protocols and an unshared protocol are all unsupported.
 	for _, protocol := range []wire.Protocol{protocolAlpha, protocolGamma, 15} {
 		stream, err := transporttest.OpenStream(t.Context(), pair.clientConn, protocol)
@@ -89,9 +82,7 @@ func TestRoutingUnsupported(t *testing.T) {
 			t.Fatalf("write reset = %v, want wire %d", err, wire.UnsupportedProtocol.Wire())
 		}
 	}
-	if ev, ok := unlisted.Next(); ok {
-		t.Fatalf("unshared protocol got %+v", ev)
-	}
+	assertNoPeer(t, unlisted)
 }
 
 func TestConnectRecordsAndSnapshot(t *testing.T) {
@@ -108,19 +99,19 @@ func TestConnectRecordsAndSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = left.Close(); _ = right.Close() })
-	ls, lsWake := registerTestProtocol(t, left, 1)
-	rs, rsWake := registerTestProtocol(t, right, 1)
+	ls := registerTestProtocol(t, left, 1)
+	rs := registerTestProtocol(t, right, 1)
 	startTestStack(t, left)
 	startTestStack(t, right)
 	before := time.Now()
-	if err := left.Connect(t.Context(), b.Record(t, 3)); err != nil {
+	if err := left.Dial(t.Context(), b.Record(t, 3)); err != nil {
 		t.Fatal(err)
 	}
-	lp, rp := awaitPeer(t, ls, lsWake), awaitPeer(t, rs, rsWake)
+	lp, rp := awaitPeer(t, ls), awaitPeer(t, rs)
 	if lp.Record().Seq() != 3 || rp.Record().Seq() != 1 {
 		t.Fatal("wrong record sequence")
 	}
-	if err := left.Connect(t.Context(), b.Record(t, 5)); err != nil {
+	if err := left.Dial(t.Context(), b.Record(t, 5)); err != nil {
 		t.Fatal(err)
 	}
 	if lp.Record().Seq() != 5 {
@@ -146,7 +137,8 @@ func TestConnectRecordsAndSnapshot(t *testing.T) {
 	}
 	_, _ = out.Write([]byte("traffic"))
 	_ = out.Close()
-	awaitStreamEvent(t, rs, rsWake).Reject()
+	s := awaitUniStream(t, rp)
+	s.CancelRead(wire.Refused)
 	sent, received := left.Traffic()
 	if sent == 0 || received == 0 {
 		t.Fatalf("traffic %d %d", sent, received)
@@ -167,27 +159,19 @@ func TestStackCloseReleasesConnections(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = left.Close(); _ = right.Close() })
-	ls, lsWake := registerTestProtocol(t, left, 1)
-	rs, rsWake := registerTestProtocol(t, right, 1)
+	ls := registerTestProtocol(t, left, 1)
+	rs := registerTestProtocol(t, right, 1)
 	startTestStack(t, left)
 	startTestStack(t, right)
-	if err := left.Connect(t.Context(), b.Record(t, 1)); err != nil {
+	if err := left.Dial(t.Context(), b.Record(t, 1)); err != nil {
 		t.Fatal(err)
 	}
-	awaitPeer(t, ls, lsWake)
-	awaitPeer(t, rs, rsWake)
+	lp, rp := awaitPeer(t, ls), awaitPeer(t, rs)
 	if err := left.Close(); err != nil {
 		t.Fatal(err)
 	}
-	for _, sub := range []struct {
-		prot *Registration
-		wake chan struct{}
-	}{{ls, lsWake}, {rs, rsWake}} {
-		e := awaitEvent(t, sub.prot, sub.wake)
-		if e.Kind != PeerDown || e.Code != wire.Closing || e.Peer.Context().Err() == nil {
-			t.Fatalf("down = %+v", e)
-		}
-	}
+	awaitPeerDown(t, lp, wire.Closing)
+	awaitPeerDown(t, rp, wire.Closing)
 	if len(left.Connections()) != 0 {
 		t.Fatal("Close returned before release")
 	}
@@ -211,11 +195,11 @@ func TestConnectValidationAndRejection(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, record := range []*enr.Record{a.Record(t, 1), rec} {
-		if err := left.Connect(t.Context(), record); err == nil {
+		if err := left.Dial(t.Context(), record); err == nil {
 			t.Fatal("invalid record accepted")
 		}
 	}
-	err = left.Connect(t.Context(), b.Record(t, 1))
+	err = left.Dial(t.Context(), b.Record(t, 1))
 	closed, ok := errors.AsType[*transport.ConnClosedError](err)
 	if !ok || closed.Code != wire.NoSharedProtocols {
 		t.Fatalf("no shared = %v", err)
@@ -226,33 +210,8 @@ func TestConnectValidationAndRejection(t *testing.T) {
 	copyEndpoint.Key = c.Key
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	if err := left.Connect(ctx, copyEndpoint.Record(t, 1)); err == nil {
+	if err := left.Dial(ctx, copyEndpoint.Record(t, 1)); err == nil {
 		t.Fatal("wrong endpoint identity accepted")
-	}
-}
-
-func TestConnectCoalesces(t *testing.T) {
-	a, b := transporttest.NewEndpoint(t), transporttest.NewEndpoint(t)
-	left, right := newTestStack(t, a), newTestStack(t, b)
-	registerTestProtocol(t, left, 1)
-	registerTestProtocol(t, right, 1)
-	startTestStack(t, left)
-	startTestStack(t, right)
-	var wg sync.WaitGroup
-	errs := make(chan error, 10)
-	for range 10 {
-		wg.Go(func() { errs <- left.Connect(t.Context(), b.Record(t, 1)) })
-	}
-	wg.Wait()
-	close(errs)
-	for err := range errs {
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	waitFor(t, func() bool { return len(right.Connections()) == 1 })
-	if len(left.Connections()) != 1 || left.Connections()[0].ID != 1 || right.Connections()[0].ID != 1 {
-		t.Fatal("dials did not coalesce")
 	}
 }
 
@@ -277,7 +236,7 @@ func blackholeRecord(t *testing.T, e *transporttest.Endpoint) *enr.Record {
 }
 
 // Disconnect while the dial is still connecting, before any handshake, ends
-// Connect with ErrDisconnected at once rather than when the dial times out.
+// Dial with ErrDisconnected at once rather than when the dial times out.
 func TestDisconnectAbandonsDialInFlight(t *testing.T) {
 	a, b := transporttest.NewEndpoint(t), transporttest.NewEndpoint(t)
 	left := newTestStack(t, a)
@@ -286,12 +245,11 @@ func TestDisconnectAbandonsDialInFlight(t *testing.T) {
 	id := b.Endpoint.PeerID()
 	hole := blackholeRecord(t, b)
 	errs := make(chan error, 1)
-	go func() { errs <- left.Connect(t.Context(), hole) }()
+	go func() { errs <- left.Dial(t.Context(), hole) }()
 	waitFor(t, func() bool {
 		left.mu.Lock()
 		defer left.mu.Unlock()
-		sup := left.peers[id]
-		return sup != nil && sup.dial != nil
+		return len(left.handshaking[id]) > 0
 	})
 	if err := left.Disconnect(id); err != nil {
 		t.Fatal(err)
@@ -299,42 +257,10 @@ func TestDisconnectAbandonsDialInFlight(t *testing.T) {
 	select {
 	case err := <-errs:
 		if !errors.Is(err, ErrDisconnected) {
-			t.Fatalf("Connect = %v, want ErrDisconnected", err)
+			t.Fatalf("Dial = %v, want ErrDisconnected", err)
 		}
 	case <-time.After(time.Second):
-		t.Fatal("Connect still dialing after Disconnect")
-	}
-}
-
-func TestConnectWaiterTakesOver(t *testing.T) {
-	a, b := transporttest.NewEndpoint(t), transporttest.NewEndpoint(t)
-	left, right := newTestStack(t, a), newTestStack(t, b)
-	registerTestProtocol(t, left, 1)
-	registerTestProtocol(t, right, 1)
-	startTestStack(t, left)
-	startTestStack(t, right)
-	// A record for the same peer whose address never answers, so the driver's
-	// dial stays in flight until it is cancelled.
-	holeRec := blackholeRecord(t, b)
-	driverCtx, cancel := context.WithCancel(t.Context())
-	driver := make(chan error, 1)
-	go func() { driver <- left.Connect(driverCtx, holeRec) }()
-	waitFor(t, func() bool {
-		left.mu.Lock()
-		defer left.mu.Unlock()
-		sup := left.peers[b.Endpoint.PeerID()]
-		return sup != nil && sup.dial != nil
-	})
-	ctx, stop := context.WithTimeout(t.Context(), testTimeout)
-	defer stop()
-	waiter := make(chan error, 1)
-	go func() { waiter <- left.Connect(ctx, b.Record(t, 1)) }()
-	cancel()
-	if err := <-driver; !errors.Is(err, context.Canceled) {
-		t.Fatalf("driver = %v", err)
-	}
-	if err := <-waiter; err != nil {
-		t.Fatalf("waiter = %v", err)
+		t.Fatal("Dial still dialing after Disconnect")
 	}
 }
 
@@ -346,8 +272,8 @@ func TestSimultaneousConnectConverges(t *testing.T) {
 	startTestStack(t, left)
 	startTestStack(t, right)
 	errs := make(chan error, 2)
-	go func() { errs <- left.Connect(t.Context(), b.Record(t, 1)) }()
-	go func() { errs <- right.Connect(t.Context(), a.Record(t, 1)) }()
+	go func() { errs <- left.Dial(t.Context(), b.Record(t, 1)) }()
+	go func() { errs <- right.Dial(t.Context(), a.Record(t, 1)) }()
 	for range 2 {
 		if err := <-errs; err != nil {
 			t.Fatal(err)
@@ -362,7 +288,7 @@ func TestSimultaneousConnectConverges(t *testing.T) {
 }
 
 // Disconnect during a dial whose handshake is still waiting on the peer ends
-// Connect with ErrDisconnected and leaves no connection behind.
+// Dial with ErrDisconnected and leaves no connection behind.
 func TestDisconnectAbandonsDial(t *testing.T) {
 	a, b := transporttest.NewEndpoint(t), transporttest.NewEndpoint(t)
 	left := newTestStack(t, a)
@@ -370,7 +296,7 @@ func TestDisconnectAbandonsDial(t *testing.T) {
 	startTestStack(t, left)
 	// b runs no stack, so left's handshake waits for a HELLO that never comes.
 	errs := make(chan error, 1)
-	go func() { errs <- left.Connect(t.Context(), b.Record(t, 1)) }()
+	go func() { errs <- left.Dial(t.Context(), b.Record(t, 1)) }()
 	ctx, cancel := context.WithTimeout(t.Context(), testTimeout)
 	defer cancel()
 	conn, err := b.Eth.Accept(ctx)
@@ -378,12 +304,10 @@ func TestDisconnectAbandonsDial(t *testing.T) {
 		t.Fatal(err)
 	}
 	// left's HELLO arrives once its handshake is under way.
-	var in *quic.ReceiveStream
-	waitFor(t, func() bool {
-		var ok bool
-		in, ok = conn.NextUniStream()
-		return ok
-	})
+	in, err := conn.AcceptUniStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := control.ReadHello(in); err != nil {
 		t.Fatal(err)
 	}
@@ -391,7 +315,7 @@ func TestDisconnectAbandonsDial(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := <-errs; !errors.Is(err, ErrDisconnected) {
-		t.Fatalf("Connect = %v, want ErrDisconnected", err)
+		t.Fatalf("Dial = %v, want ErrDisconnected", err)
 	}
 	if infos := left.Connections(); len(infos) != 0 {
 		t.Fatalf("abandoned dial admitted: %+v", infos)
@@ -400,41 +324,42 @@ func TestDisconnectAbandonsDial(t *testing.T) {
 
 func TestDisconnectBeforeAdmission(t *testing.T) {
 	a, b := transporttest.NewEndpoint(t), transporttest.NewEndpoint(t)
+	keepLibp2p(t, a)
+	keepLibp2p(t, b)
 	left, right := newTestStack(t, a), newTestStack(t, b)
-	registerTestProtocol(t, left, 1)
-	registerTestProtocol(t, right, 1)
-	startTestStack(t, left)
+	prot := registerTestProtocol(t, left, 1)
+	rightProt := registerTestProtocol(t, right, 1)
+	if err := left.Start(); err != nil {
+		t.Fatal(err)
+	}
 	startTestStack(t, right)
+
 	ctx, cancel := context.WithTimeout(t.Context(), testTimeout)
 	defer cancel()
-	conn, err := left.transport.Dial(ctx, b.Endpoint.Addr(), b.Endpoint.PeerID())
+
+	// right dials left; left runs Accept directly so we hold PendingConn before Admit.
+	dialErr := make(chan error, 1)
+	go func() { dialErr <- right.Dial(ctx, a.Record(t, 1)) }()
+	pending, err := left.Accept(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := <-dialErr; err != nil {
+		t.Fatalf("right Dial: %v", err)
+	}
+	rightPeer := awaitPeer(t, rightProt)
 	id := b.Endpoint.PeerID()
-	// Plant the dial a Connect would hold while dialing, so Disconnect marks it
-	// and the late admission is rejected.
-	left.mu.Lock()
-	sup := left.supervisorFor(id)
-	sup.dial = &dialAttempt{done: make(chan struct{}), cancel: func() {}}
-	left.mu.Unlock()
 	if err := left.Disconnect(id); err != nil {
 		t.Fatal(err)
 	}
-	left.supervise(conn)
-	select {
-	case <-conn.Done():
-	case <-time.After(testTimeout):
-		t.Fatal("rejected connection remained open")
+	if err := pending.Admit(); !errors.Is(err, ErrDisconnected) {
+		t.Fatalf("Admit after Disconnect = %v, want ErrDisconnected", err)
 	}
+	awaitPeerDown(t, rightPeer, wire.Closing)
 	if infos := left.Connections(); len(infos) != 0 {
 		t.Fatalf("stale admission committed: %+v", infos)
 	}
-	// Release the planted dial so the supervisor can exit before Close.
-	left.mu.Lock()
-	sup.dial = nil
-	left.mu.Unlock()
-	sup.signal()
+	assertNoPeer(t, prot)
 	if err := left.Disconnect("unknown"); err != nil {
 		t.Fatal(err)
 	}
@@ -447,7 +372,7 @@ func TestDisconnectCancelsPendingInbound(t *testing.T) {
 	// Retain libp2p so the physical connection stays open until GOAWAY is read.
 	keepLibp2p(t, a)
 	left := newTestStack(t, a)
-	prot, _ := registerTestProtocol(t, left, 1)
+	prot := registerTestProtocol(t, left, 1)
 	startTestStack(t, left)
 	ctx, cancel := context.WithTimeout(t.Context(), testTimeout)
 	defer cancel()
@@ -457,12 +382,10 @@ func TestDisconnectCancelsPendingInbound(t *testing.T) {
 		t.Fatal(err)
 	}
 	// left's HELLO arrives once the handshake has begun.
-	var in *quic.ReceiveStream
-	waitFor(t, func() bool {
-		var ok bool
-		in, ok = conn.NextUniStream()
-		return ok
-	})
+	in, err := conn.AcceptUniStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := control.ReadHello(in); err != nil {
 		t.Fatal(err)
 	}
@@ -481,20 +404,18 @@ func TestDisconnectCancelsPendingInbound(t *testing.T) {
 	if infos := left.Connections(); len(infos) != 0 {
 		t.Fatalf("disconnected peer admitted: %+v", infos)
 	}
-	if ev, ok := prot.Next(); ok {
-		t.Fatalf("disconnected peer produced %+v", ev)
-	}
+	assertNoPeer(t, prot)
 }
 
 func TestRestartReplacesConnection(t *testing.T) {
 	a, b := transporttest.NewEndpoint(t), transporttest.NewEndpoint(t)
 	left, right := newTestStack(t, a), newTestStack(t, b)
-	lfam, lWake := registerTestProtocol(t, left, 1)
+	lfam := registerTestProtocol(t, left, 1)
 	registerTestProtocol(t, right, 1)
 	startTestStack(t, left)
 	startTestStack(t, right)
 	connectTest(t, right, a)
-	old := awaitPeer(t, lfam, lWake)
+	old := awaitPeer(t, lfam)
 	packet, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -503,15 +424,21 @@ func TestRestartReplacesConnection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	_ = endpoint.Libp2p()
+	_ = endpoint.Ethp2p()
+	if err := endpoint.Start(); err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() { _ = endpoint.Close(); _ = packet.Close() })
 	restarted := &transporttest.Endpoint{Endpoint: endpoint, Eth: endpoint.Ethp2p(), Packet: packet, Key: b.Key}
 	next := newTestStack(t, restarted)
 	registerTestProtocol(t, next, 1)
 	startTestStack(t, next)
 	connectTest(t, next, a)
-	down, up := awaitEvent(t, lfam, lWake), awaitEvent(t, lfam, lWake)
-	if down.Kind != PeerDown || down.Code != wire.Duplicate || down.Peer != old || up.Kind != PeerUp || up.Peer == old {
-		t.Fatalf("replacement = %+v then %+v", down, up)
+	awaitPeerDown(t, old, wire.Duplicate)
+	up := awaitPeer(t, lfam)
+	if up == old {
+		t.Fatal("replacement delivered old peer handle")
 	}
 }
 
@@ -521,7 +448,7 @@ func TestHelloRecordMismatchRejected(t *testing.T) {
 	keepLibp2p(t, client)
 	keepLibp2p(t, server)
 	s := newTestStack(t, server)
-	prot, _ := registerTestProtocol(t, s, 1)
+	prot := registerTestProtocol(t, s, 1)
 	startTestStack(t, s)
 	// The client presents the server's record as its own.
 	ctx, cancel := context.WithTimeout(t.Context(), testTimeout)
@@ -537,7 +464,173 @@ func TestHelloRecordMismatchRejected(t *testing.T) {
 	if code != wire.ControlViolation {
 		t.Fatalf("record rejection code = %s", code)
 	}
-	if _, ok := prot.Next(); ok {
-		t.Fatal("invalid record produced event")
+	assertNoPeer(t, prot)
+}
+
+func TestPendingConnRejectRefusesWithoutDisplacing(t *testing.T) {
+	a, b, c := transporttest.NewEndpoint(t), transporttest.NewEndpoint(t), transporttest.NewEndpoint(t)
+	keepLibp2p(t, a)
+	keepLibp2p(t, c)
+	server := newTestStack(t, a)
+	clientB := newTestStack(t, b)
+	clientC := newTestStack(t, c)
+	serverProt := registerTestProtocol(t, server, 1)
+	registerTestProtocol(t, clientB, 1)
+	clientCProt := registerTestProtocol(t, clientC, 1)
+	if err := server.Start(); err != nil {
+		t.Fatal(err)
+	}
+	startTestStack(t, clientB)
+	startTestStack(t, clientC)
+
+	ctx, cancel := context.WithTimeout(t.Context(), testTimeout)
+	defer cancel()
+
+	// Admit B normally.
+	dialB := make(chan error, 1)
+	go func() { dialB <- clientB.Dial(ctx, a.Record(t, 1)) }()
+	pendingB, err := server.Accept(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pendingB.PeerID() != b.Endpoint.PeerID() {
+		t.Fatalf("PeerID = %s, want %s", pendingB.PeerID(), b.Endpoint.PeerID())
+	}
+	if protos := pendingB.Protocols(); len(protos) != 1 || protos[0] != 1 {
+		t.Fatalf("Protocols = %v, want [1]", protos)
+	}
+	if err := pendingB.Admit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-dialB; err != nil {
+		t.Fatal(err)
+	}
+	peerB := awaitPeer(t, serverProt)
+
+	// Reject C with wire.Refused; B stays undisturbed and no Peer reaches Registration.
+	dialC := make(chan error, 1)
+	go func() { dialC <- clientC.Dial(ctx, a.Record(t, 1)) }()
+	pendingC, err := server.Accept(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := <-dialC; err != nil {
+		t.Fatalf("clientC Dial: %v", err)
+	}
+	peerCOnClient := awaitPeer(t, clientCProt)
+	pendingC.Reject(wire.Refused)
+	pendingC.Reject(wire.Closing) // idempotent no-op
+	if err := pendingC.Admit(); err == nil {
+		t.Fatal("Admit after Reject succeeded")
+	}
+
+	assertNoPeer(t, serverProt)
+	awaitPeerDown(t, peerCOnClient, wire.Refused)
+	select {
+	case <-peerB.Context().Done():
+		t.Fatal("existing peer evicted by rejected pending conn")
+	default:
+	}
+}
+
+func TestAcceptPeerSkipsClosedPeer(t *testing.T) {
+	server := transporttest.NewEndpoint(t)
+	s := newTestStack(t, server)
+	prot := registerTestProtocol(t, s, 1)
+	startTestStack(t, s)
+
+	// Connect peer1 and disconnect it BEFORE calling AcceptPeer.
+	ep1 := transporttest.NewEndpoint(t)
+	st1 := newTestStack(t, ep1)
+	registerTestProtocol(t, st1, 1)
+	startTestStack(t, st1)
+	connectTest(t, st1, server)
+	waitFor(t, func() bool { return len(s.Connections()) == 1 })
+	disconnectTest(t, s, ep1.Endpoint.PeerID())
+
+	// Connect peer2, then call AcceptPeer once: it must skip peer1 and return peer2.
+	ep2 := transporttest.NewEndpoint(t)
+	st2 := newTestStack(t, ep2)
+	registerTestProtocol(t, st2, 1)
+	startTestStack(t, st2)
+	connectTest(t, st2, server)
+
+	got := awaitPeer(t, prot)
+	if got.ID() != ep2.Endpoint.PeerID() {
+		t.Fatalf("AcceptPeer returned %s, want %s (closed peer1 must be skipped)", got.ID(), ep2.Endpoint.PeerID())
+	}
+}
+
+func TestTripleSimultaneousReconnectStrictOrdering(t *testing.T) {
+	server := transporttest.NewEndpoint(t)
+	s := newTestStack(t, server)
+	prot1 := registerTestProtocol(t, s, 1)
+	prot2 := registerTestProtocol(t, s, 2)
+	startTestStack(t, s)
+
+	peerKey, err := identity.GenPrivKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dialWg sync.WaitGroup
+	for range 3 {
+		pkt, err := net.ListenPacket("udp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ep, err := transport.NewEndpoint(peerKey, pkt, transport.Interop())
+		if err != nil {
+			t.Fatal(err)
+		}
+		eth := ep.Ethp2p()
+		if err := ep.Start(); err != nil {
+			t.Fatal(err)
+		}
+		st, err := NewStack(eth, Config{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.Register(1); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.Register(2); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = st.Close()
+			_ = ep.Close()
+			_ = pkt.Close()
+		})
+		dialWg.Go(func() {
+			ctx, cancel := context.WithTimeout(t.Context(), testTimeout)
+			defer cancel()
+			_ = st.Dial(ctx, server.Record(t, 1))
+		})
+	}
+	dialWg.Wait()
+
+	// Every replacement seen on both registrations must see old closed BEFORE new is yielded.
+	for _, reg := range []*Registration{prot1, prot2} {
+		var prev *Peer
+		seen := 0
+		for seen < 3 {
+			ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+			p, err := reg.AcceptPeer(ctx)
+			cancel()
+			if err != nil {
+				break
+			}
+			seen++
+			if prev != nil && prev.Context().Err() == nil {
+				t.Fatalf("registration %d delivered new peer while previous peer context was still live", reg.Protocol())
+			}
+			prev = p
+		}
+		if seen == 0 {
+			t.Fatalf("registration %d saw 0 peers", reg.Protocol())
+		}
 	}
 }

@@ -54,6 +54,30 @@ func newTestStack(t *testing.T, endpoint *transporttest.Endpoint) *Stack {
 	return s
 }
 
+func startTestStack(t *testing.T, s *Stack) {
+	t.Helper()
+	if err := s.Start(); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			pending, err := s.Accept(ctx)
+			if err != nil {
+				return
+			}
+			go func() { _ = pending.Admit() }()
+		}
+	}()
+	t.Cleanup(func() {
+		cancel()
+		_ = s.Close()
+		<-done
+	})
+}
+
 func waitFor(t *testing.T, ready func() bool) {
 	t.Helper()
 	end := time.Now().Add(testTimeout)
@@ -79,9 +103,7 @@ func (p *testPair) connect(t *testing.T, client, server *Stack) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := server.Start(); err != nil {
-		t.Fatal(err)
-	}
+	startTestStack(t, server)
 	if client == nil {
 		// A raw client speaks control by hand and announces every test protocol.
 		raw, err := transporttest.DialHello(ctx, p.client, p.server, transporttest.Hello{Protocols: []wire.Protocol{protocolAlpha, protocolCommon, protocolGamma}})
@@ -90,10 +112,8 @@ func (p *testPair) connect(t *testing.T, client, server *Stack) {
 		}
 		p.raw, p.clientConn = raw, raw.Conn
 	} else {
-		if err := client.Start(); err != nil {
-			t.Fatal(err)
-		}
-		if err := client.Connect(ctx, p.server.Record(t, 1)); err != nil {
+		startTestStack(t, client)
+		if err := client.Dial(ctx, p.server.Record(t, 1)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -116,50 +136,66 @@ func disconnectTest(t *testing.T, s *Stack, id identity.PeerID) {
 	}
 }
 
-// registerTestProtocol registers id with a fresh wake channel.
-func registerTestProtocol(t *testing.T, s *Stack, id wire.Protocol) (*Registration, chan struct{}) {
+func registerTestProtocol(t *testing.T, s *Stack, id wire.Protocol) *Registration {
 	t.Helper()
-	wake := make(chan struct{}, 1)
-	protocol, err := s.Register(id, wake)
+	reg, err := s.Register(id)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return protocol, wake
+	return reg
 }
 
-func awaitEvent(t *testing.T, f *Registration, wake <-chan struct{}) Event {
+func awaitPeer(t *testing.T, r *Registration) *Peer {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), testTimeout)
 	defer cancel()
-	for {
-		if event, ok := f.Next(); ok {
-			return event
-		}
-		select {
-		case <-ctx.Done():
-			t.Fatal("event did not arrive")
-			return Event{}
-		case <-wake:
-		}
+	peer, err := r.AcceptPeer(ctx)
+	if err != nil {
+		t.Fatalf("AcceptPeer: %v", err)
+	}
+	return peer
+}
+
+func awaitUniStream(t *testing.T, p *Peer) ReceiveStream {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), testTimeout)
+	defer cancel()
+	s, err := p.AcceptUniStream(ctx)
+	if err != nil {
+		t.Fatalf("AcceptUniStream: %v", err)
+	}
+	return s
+}
+
+func awaitBidiStream(t *testing.T, p *Peer) Stream {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), testTimeout)
+	defer cancel()
+	s, err := p.AcceptStream(ctx)
+	if err != nil {
+		t.Fatalf("AcceptStream: %v", err)
+	}
+	return s
+}
+
+func awaitPeerDown(t *testing.T, p *Peer, want wire.Code) {
+	t.Helper()
+	select {
+	case <-p.Context().Done():
+	case <-time.After(testTimeout):
+		t.Fatalf("peer %s did not close", p.ID())
+	}
+	closed, ok := errors.AsType[*transport.ConnClosedError](context.Cause(p.Context()))
+	if !ok || closed.Code != want {
+		t.Fatalf("peer close cause = %v, want %s", context.Cause(p.Context()), want)
 	}
 }
 
-func awaitPeer(t *testing.T, f *Registration, wake <-chan struct{}) *Peer {
+func assertNoPeer(t *testing.T, r *Registration) {
 	t.Helper()
-	event := awaitEvent(t, f, wake)
-	if event.Kind != PeerUp {
-		t.Fatalf("event = %v, want PeerUp", event.Kind)
+	if r.peers.Len() != 0 {
+		t.Fatalf("unexpected %d queued peers", r.peers.Len())
 	}
-	return event.Peer
-}
-
-func awaitStreamEvent(t *testing.T, f *Registration, wake <-chan struct{}) Event {
-	t.Helper()
-	event := awaitEvent(t, f, wake)
-	if event.Kind != StreamIn {
-		t.Fatalf("event = %v, want StreamIn", event.Kind)
-	}
-	return event
 }
 
 func writeProtocolPayload(t *testing.T, conn *transport.Conn, protocol wire.Protocol, payload []byte) {
@@ -188,19 +224,14 @@ func TestStackRegistrationAndLifecycle(t *testing.T) {
 	}
 	s := newTestStack(t, p.server)
 	for _, id := range []wire.Protocol{control.ControlProtocol, wire.ReservedProtocol} {
-		if _, err := s.Register(id, make(chan struct{}, 1)); err == nil {
+		if _, err := s.Register(id); err == nil {
 			t.Fatalf("invalid registration accepted: protocol %d", id)
-		}
-	}
-	for _, wake := range []chan struct{}{nil, make(chan struct{})} {
-		if _, err := s.Register(protocolAlpha, wake); err == nil {
-			t.Fatal("invalid wake accepted")
 		}
 	}
 	// Failed registrations leave the stack unchanged: the same protocol
 	// registers cleanly afterwards.
-	protocol, _ := registerTestProtocol(t, s, protocolAlpha)
-	if _, err := s.Register(protocolAlpha, make(chan struct{}, 1)); err == nil {
+	protocol := registerTestProtocol(t, s, protocolAlpha)
+	if _, err := s.Register(protocolAlpha); err == nil {
 		t.Fatal("collision accepted")
 	}
 	registerTestProtocol(t, s, protocolGamma)
@@ -210,7 +241,7 @@ func TestStackRegistrationAndLifecycle(t *testing.T) {
 	if err := s.Start(); err == nil {
 		t.Fatal("second Start succeeded")
 	}
-	if _, err := s.Register(5, make(chan struct{}, 1)); err == nil {
+	if _, err := s.Register(5); err == nil {
 		t.Fatal("late Register succeeded")
 	}
 	_ = protocol
@@ -223,8 +254,11 @@ func TestStackRegistrationAndLifecycle(t *testing.T) {
 	if err := s.Start(); !errors.Is(err, ErrStackClosed) {
 		t.Fatalf("Start = %v", err)
 	}
-	if err := s.Connect(t.Context(), p.client.Record(t, 1)); !errors.Is(err, ErrStackClosed) {
-		t.Fatalf("Connect = %v", err)
+	if err := s.Dial(t.Context(), p.client.Record(t, 1)); !errors.Is(err, ErrStackClosed) {
+		t.Fatalf("Dial = %v", err)
+	}
+	if _, err := protocol.AcceptPeer(t.Context()); !errors.Is(err, ErrStackClosed) {
+		t.Fatalf("AcceptPeer after Close = %v, want ErrStackClosed", err)
 	}
 }
 
@@ -232,11 +266,11 @@ func TestPeerStreamsAndProtocolIntersection(t *testing.T) {
 	pair := newTestPair(t)
 	client, server := newTestStack(t, pair.client), newTestStack(t, pair.server)
 	// The server shares only alpha; the client's gamma protocol is never shared.
-	cAlpha, cAlphaWake := registerTestProtocol(t, client, protocolAlpha)
-	cGamma, _ := registerTestProtocol(t, client, protocolGamma)
-	sAlpha, sAlphaWake := registerTestProtocol(t, server, protocolAlpha)
+	cAlpha := registerTestProtocol(t, client, protocolAlpha)
+	cGamma := registerTestProtocol(t, client, protocolGamma)
+	sAlpha := registerTestProtocol(t, server, protocolAlpha)
 	pair.connect(t, client, server)
-	cp, sp := awaitPeer(t, cAlpha, cAlphaWake), awaitPeer(t, sAlpha, sAlphaWake)
+	cp, sp := awaitPeer(t, cAlpha), awaitPeer(t, sAlpha)
 	if cp.ID() != pair.server.Endpoint.PeerID() || sp.ID() != pair.client.Endpoint.PeerID() {
 		t.Fatal("wrong identity")
 	}
@@ -248,17 +282,14 @@ func TestPeerStreamsAndProtocolIntersection(t *testing.T) {
 	if sp.Record() != nil {
 		t.Fatal("unexpected peer record")
 	}
-	if _, ok := cGamma.Next(); ok {
-		t.Fatal("unshared protocol produced an event")
-	}
+	assertNoPeer(t, cGamma)
 	uni, err := cp.OpenUniStream(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, _ = uni.Write([]byte("uni"))
 	_ = uni.Close()
-	e := awaitStreamEvent(t, sAlpha, sAlphaWake)
-	got, err := io.ReadAll(e.Stream)
+	got, err := io.ReadAll(awaitUniStream(t, sp))
 	if err != nil || !bytes.Equal(got, []byte("uni")) {
 		t.Fatalf("%q %v", got, err)
 	}
@@ -267,11 +298,7 @@ func TestPeerStreamsAndProtocolIntersection(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Header-only bidi delivery must not await payload or FIN.
-	e = awaitStreamEvent(t, sAlpha, sAlphaWake)
-	incoming, ok := e.Stream.(Stream)
-	if !ok {
-		t.Fatal("lost bidi write side")
-	}
+	incoming := awaitBidiStream(t, sp)
 	_, _ = incoming.Write([]byte("/response"))
 	_ = incoming.Close()
 	got, err = io.ReadAll(bi)
@@ -280,7 +307,7 @@ func TestPeerStreamsAndProtocolIntersection(t *testing.T) {
 	}
 	_ = bi.Close()
 	disconnectTest(t, client, pair.server.Endpoint.PeerID())
-	if _, err := cp.OpenStream(t.Context()); !errors.Is(err, context.Canceled) {
-		t.Fatal(err)
+	if _, err := cp.OpenStream(t.Context()); !errors.Is(err, transport.ErrConnClosed) {
+		t.Fatalf("OpenStream after Disconnect = %v, want ErrConnClosed", err)
 	}
 }
