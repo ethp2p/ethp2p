@@ -4,9 +4,9 @@
 // [Conn] mirrors quic-go's *quic.Conn blocking Accept/Open/Context API
 // ([Conn.AcceptStream], [Conn.AcceptUniStream], [Conn.OpenStream],
 // [Conn.OpenUniStream], [Conn.Context]), handing out quic-go streams,
-// authenticated identities, and byte counters. Package ethp2p adapts streams to
-// protocol outcome codes and reports resets as its ResetError; transport leaves
-// quic-go stream errors intact. The API is QUIC-native, not an abstraction over
+// authenticated identities, and byte counters. Package ethp2p exposes those
+// streams alongside CancelRead, CancelWrite, and ResetCode helpers for
+// protocol outcome codes; transport leaves quic-go stream errors intact. The API is QUIC-native, not an abstraction over
 // multiple network transports. It does not expose 0-RTT, connection resumption,
 // RTT measurements, congestion-control feedback, multipath, or congestion-control
 // selection.
