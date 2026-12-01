@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	ethp2p "github.com/ethp2p/ethp2p"
 	"github.com/ethp2p/ethp2p/identity"
 	"github.com/ethp2p/ethp2p/wire"
 )
@@ -74,27 +75,11 @@ func AttachChannel[CI ChunkIdent, R Wire](e *Engine, id ChannelID, scheme Scheme
 	}
 
 	h := &channelHandle{inbox: tr.inbox, ctx: ctx, done: tr.done}
-	reply := make(chan error, 1)
-	if !e.sendCmd(nil, cmdAttachChannel{
-		id:     id,
-		handle: h,
-		start:  func() { go tr.run() },
-		reply:  reply,
-	}) {
+	if err := e.addChannel(id, h, func() { go tr.run() }); err != nil {
 		cancel()
-		return nil, ErrEngineClosed
+		return nil, err
 	}
-	select {
-	case err := <-reply:
-		if err != nil {
-			cancel()
-			return nil, err
-		}
-		return tr, nil
-	case <-e.ctx.Done():
-		cancel()
-		return nil, ErrEngineClosed
-	}
+	return tr, nil
 }
 
 // Subscribe sets the delivery channel for decoded messages. The caller
@@ -131,21 +116,20 @@ func (tr *Channel[CI, R]) newSession(
 		stage = stageOrigin
 	}
 	sess := &session[CI, R]{
-		channelID:       tr.id,
-		messageID:       messageID,
-		preamble:        preamble,
-		stage:           stage,
-		strategy:        strategy,
-		newCI:           tr.scheme.NewCI,
-		newR:            tr.scheme.NewR,
-		createdAt:       time.Now(),
-		peers:           make(map[identity.PeerID]*sessionPeer),
-		channelInbox:    tr.inbox,
-		observer:        tr.engine.config.Observer,
-		outboundCancels: make(map[outboundKey]context.CancelFunc),
-		dedupGroups:     make(map[string]*dedupGroup),
-		sessCtx:         sessCtx,
-		sessCancel:      sessCancel,
+		channelID:    tr.id,
+		messageID:    messageID,
+		preamble:     preamble,
+		stage:        stage,
+		strategy:     strategy,
+		newCI:        tr.scheme.NewCI,
+		newR:         tr.scheme.NewR,
+		createdAt:    time.Now(),
+		peers:        make(map[identity.PeerID]*sessionPeer),
+		channelInbox: tr.inbox,
+		observer:     tr.engine.config.Observer,
+		dedupGroups:  make(map[string]*dedupGroup),
+		sessCtx:      sessCtx,
+		sessCancel:   sessCancel,
 	}
 	tr.scheduleExpiry(sess.createdAt.Add(activeSessionTTL))
 	return sess
@@ -312,7 +296,7 @@ func (tr *Channel[CI, R]) handleChunk(e channelChunkStream) {
 	// stream limit is the only bound across messages.
 	group := tr.parked[messageID]
 	if group != nil && len(group.streams) >= maxParkedChunks {
-		e.stream.CancelRead(wire.Unspecified)
+		ethp2p.CancelRead(e.stream, wire.Unspecified)
 		return
 	}
 	if group == nil {
@@ -357,7 +341,7 @@ func (tr *Channel[CI, R]) handlePeerUnbound(e channelPeerChange) {
 		kept := group.streams[:0]
 		for _, chunk := range group.streams {
 			if chunk.peerID == e.peerID {
-				chunk.stream.CancelRead(wire.Unspecified)
+				ethp2p.CancelRead(chunk.stream, wire.Unspecified)
 			} else {
 				kept = append(kept, chunk)
 			}
@@ -486,7 +470,7 @@ func (tr *Channel[CI, R]) disposeSession(messageID MessageID, reason string) {
 	}
 	if group := tr.parked[messageID]; group != nil {
 		for _, chunk := range group.streams {
-			chunk.stream.CancelRead(code)
+			ethp2p.CancelRead(chunk.stream, code)
 		}
 	}
 	delete(tr.parked, messageID)
@@ -505,7 +489,7 @@ func (tr *Channel[CI, R]) expireDue() {
 	for mid, group := range tr.parked {
 		if now.Sub(group.at) >= activeSessionTTL {
 			for _, c := range group.streams {
-				c.stream.CancelRead(wire.Refused)
+				ethp2p.CancelRead(c.stream, wire.Refused)
 			}
 			delete(tr.parked, mid)
 		}
@@ -521,7 +505,7 @@ func (tr *Channel[CI, R]) drainInbox() {
 		select {
 		case evt := <-tr.inbox:
 			if c, ok := evt.(channelChunkStream); ok {
-				c.stream.CancelRead(wire.Unspecified)
+				ethp2p.CancelRead(c.stream, wire.Unspecified)
 			}
 		default:
 			return
@@ -535,7 +519,7 @@ func (tr *Channel[CI, R]) shutdown() {
 	}
 	for _, group := range tr.parked {
 		for _, c := range group.streams {
-			c.stream.CancelRead(wire.Unspecified)
+			ethp2p.CancelRead(c.stream, wire.Unspecified)
 		}
 	}
 	tr.watchWg.Wait()

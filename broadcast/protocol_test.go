@@ -3,12 +3,11 @@ package broadcast
 import (
 	"bytes"
 	"testing"
-	"time"
 
-	ethp2p "github.com/ethp2p/ethp2p"
 	bcastpb "github.com/ethp2p/ethp2p/broadcast/pb"
 	"github.com/ethp2p/ethp2p/frame"
 	"github.com/ethp2p/ethp2p/transport/transporttest"
+	"github.com/quic-go/quic-go"
 )
 
 func TestStreamEndPolicyUsesWireCodes(t *testing.T) {
@@ -22,56 +21,32 @@ func TestStreamEndPolicyUsesWireCodes(t *testing.T) {
 			want: 2,
 			run: func(t *testing.T) []uint64 {
 				payload := frame.Append(nil, headerFrame, []byte{0x0f})
-				stream := &recordingReceiveStream{Reader: bytes.NewReader(payload)}
-				newPeerConn(&Engine{ctx: t.Context()}, t.Context(), "peer", nil).open(stream)
-				return stream.CancelReadCodes()
+				raw, stream := newOutcomeFixture(t).incoming(t, bytes.NewReader(payload))
+				newPeerConn(&Engine{ctx: t.Context()}, t.Context(), "peer", nil).openWithRelease(stream, nil)
+				return raw.CancelReadCodes()
 			},
 		},
 		{
 			name: "second HANDSHAKE is refused",
 			want: 2,
 			run: func(t *testing.T) []uint64 {
-				stream := &recordingReceiveStream{}
+				f := newOutcomeFixture(t)
 				peer := newPeerConn(&Engine{ctx: t.Context()}, t.Context(), "peer", nil)
-				st := newPeerLoopState()
-				timer := time.NewTimer(time.Hour)
-				defer timer.Stop()
-				timer.Stop()
-				peer.handleEvent(st, evInboundHandshake{
-					stream: &recordingReceiveStream{},
-					msg:    &bcastpb.Bcast_Handshake{},
-				}, func() {}, timer)
-				peer.handleEvent(st, evInboundHandshake{
-					stream: stream,
-					msg:    &bcastpb.Bcast_Handshake{},
-				}, func() {}, timer)
-				return stream.CancelReadCodes()
+				peer.hsReceived.Store(true)
+				raw, stream := f.incoming(t, bytes.NewReader(testFrame(t, handshakeFrame, &bcastpb.Bcast_Handshake{})))
+				peer.openWithRelease(stream, nil)
+				return raw.CancelReadCodes()
 			},
 		},
 		{
 			name: "local shutdown",
 			want: 0,
 			run: func(t *testing.T) []uint64 {
-				f := newOutcomeFixture(t)
-				engine := NewEngine(EngineConfig{})
-				defer engine.Close()
-				raw := f.openIncoming(t, testFrame(t, testOpenType, &bcastpb.Sess_Open{Channel: "c", ObjectId: "m"}))
-				engine.sendCmd(f.ctx.Done(), cmdPeerUp{peer: f.peer})
-				// Wait until PeerConn has read and parked the opening stream before shutting down.
-				for {
-					reply := make(chan []*PeerConn, 1)
-					engine.sendCmd(f.ctx.Done(), cmdInspectPeers{reply: reply})
-					peers := <-reply
-					if len(peers) == 1 {
-						heldReply := make(chan int, 1)
-						peers[0].sendCmd(f.ctx.Done(), cmdInspectHeldCount{reply: heldReply})
-						if <-heldReply == 1 {
-							break
-						}
-					}
-					time.Sleep(time.Millisecond)
-				}
-				_ = engine.Close()
+				r := newRawBroadcastPeer(t, nil)
+				defer r.engine.Close()
+				raw := &wireReceiveProbe{out: r.open(t, testFrame(t, testOpenType, &bcastpb.Sess_Open{Channel: "c", ObjectId: "m"}))}
+				awaitHeld(t, r, 1)
+				_ = r.engine.Close()
 				return raw.CancelReadCodes()
 			},
 		},
@@ -90,7 +65,7 @@ func TestStreamEndPolicyUsesWireCodes(t *testing.T) {
 				}
 				raw := &wireSendProbe{in: in}
 				key := sessionKey{channelID: "c", messageID: "m"}
-				(&PeerConn{}).handleCtrl(peerCloseStream(key), nil, map[sessionKey]ethp2p.SendStream{
+				(&PeerConn{}).handleCtrl(peerCloseStream(key), nil, map[sessionKey]*quic.SendStream{
 					key: stream,
 				})
 				return raw.CancelWriteCodes()
@@ -105,12 +80,12 @@ func TestStreamEndPolicyUsesWireCodes(t *testing.T) {
 				inbox := make(chan channelEvent, 1)
 				sess := newTestSession(strat, inbox)
 				defer sess.Close()
-				stream := &recordingReceiveStream{}
+				raw, stream := newOutcomeFixture(t).incoming(t, nil)
 				sess.handleChunkStream("p1", []byte("chunk-id"), 0, stream)
 				if len(inbox) != 0 {
 					t.Fatal("rejected chunk reached the channel")
 				}
-				return stream.CancelReadCodes()
+				return raw.CancelReadCodes()
 			},
 		},
 	}

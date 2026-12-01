@@ -2,7 +2,6 @@ package broadcast
 
 import (
 	"bytes"
-	"context"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -77,10 +76,11 @@ func TestSession_DispatchTriggers(t *testing.T) {
 			p := testPeer("p1")
 			s.handlePeerAttached(p)
 			synctest.Wait()
-			if cmd := <-p.cmds; cmd == nil {
-				t.Fatal("missing open command")
+			openAndMarkReady(t, &p.out, s.messageID)
+			chunk, ok := p.out.nextChunk()
+			if !ok {
+				t.Fatal("missing queued chunk")
 			}
-			chunk := (<-p.cmds).(peerSendChunk)
 			strat.pollResults = append(strat.pollResults, ChunkDispatch[*testChunk]{Peer: "p1", ChunkID: &testChunk{Data: []byte("chunk-1")}, Data: []byte("chunk-1")})
 			s.handleSendComplete(chunk.peerID, chunk.handle, nil, len(chunk.payload))
 			if strat.pollIdx != 2 {
@@ -102,8 +102,10 @@ func TestSession_DispatchTriggers(t *testing.T) {
 			p := testPeer("p1")
 			s.handlePeerAttached(p)
 			synctest.Wait()
-			<-p.cmds // peerOpenSession
-			<-p.cmds // peerSendChunk
+			openAndMarkReady(t, &p.out, s.messageID)
+			if _, ok := p.out.nextChunk(); !ok {
+				t.Fatal("missing initial chunk")
+			}
 			pollBefore := strat.pollCalled
 			s.handleRoutingUpdate("p1", []byte{0xff})
 			if len(strat.routingCalls) != 1 || strat.routingCalls[0].peer != "p1" {
@@ -188,7 +190,7 @@ func TestSession_AutoDispose(t *testing.T) {
 	})
 }
 
-// DetachPeer promises that in-flight sends of the peer are cancelled first,
+// DetachPeer promises that queued sends of the peer are cancelled first,
 // whether the peer completed or was dropped.
 func TestSession_DroppedPeerSendsCancelledBeforeDetach(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -196,74 +198,71 @@ func TestSession_DroppedPeerSendsCancelledBeforeDetach(t *testing.T) {
 		s := newTestSession(strat, nil)
 		defer s.Close()
 
-		s.handlePeerAttached(testPeer("p1"))
+		p := testPeer("p1")
+		s.handlePeerAttached(p)
 		synctest.Wait()
-		ctx, cancel := context.WithCancel(context.Background())
-		s.outboundCancels[outboundKey{peer: "p1", handle: 7}] = cancel
+		openAndMarkReady(t, &p.out, s.messageID)
+
+		s.sendChunk("p1", &testChunk{ID: 7, Data: []byte("id")}, []byte("payload"))
+		if s.peers["p1"].inflight != 1 {
+			t.Fatalf("inflight = %d, want 1", s.peers["p1"].inflight)
+		}
 
 		s.handlePeerDropped("p1")
 
-		if ctx.Err() == nil {
-			t.Fatal("handlePeerDropped left an in-flight send of the dropped peer running")
+		if len(strat.sentCalls) != 1 || strat.sentCalls[0].peer != "p1" || strat.sentCalls[0].ok {
+			t.Fatalf("sentCalls = %+v, want {p1, false}", strat.sentCalls)
 		}
-		if len(s.outboundCancels) != 0 {
-			t.Fatalf("outboundCancels = %d entries, want 0", len(s.outboundCancels))
+		if len(strat.detachCalls) != 1 || strat.detachCalls[0].peer != "p1" || strat.detachCalls[0].completed {
+			t.Fatalf("detachCalls = %+v", strat.detachCalls)
+		}
+		if _, ok := p.out.nextChunk(); ok {
+			t.Fatal("handlePeerDropped left queued chunk in outState")
 		}
 	})
 }
 
 func TestSession_HandleInboundStream_OriginRejects(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		strat := newMockStrategy()
-		inbox := make(chan channelEvent, 16)
-		s := newTestSessionWithRole(strat, inbox, true)
+	strat := newMockStrategy()
+	inbox := make(chan channelEvent, 16)
+	s := newTestSessionWithRole(strat, inbox, true)
+	defer s.Close()
 
-		stream := &fakeReceiveStream{bytes.NewReader(frame.Append(nil, dataFrame, []byte("data")))}
-		s.handleChunkStream("p1", []byte("data"), 4, stream)
-		synctest.Wait()
+	raw, stream := newOutcomeFixture(t).incoming(t, nil)
+	s.handleChunkStream("p1", []byte("data"), 4, stream)
 
-		select {
-		case <-inbox:
-			t.Fatal("origin should reject inbound streams")
-		default:
-		}
-
-		s.Close()
-	})
+	requireCode(t, raw.CancelReadCodes(), Redundant.Wire())
+	if len(inbox) != 0 {
+		t.Fatal("origin should reject inbound streams")
+	}
 }
 
 func TestSession_HandleChunkData_DedupCancellation(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		strat := newMockStrategy()
-		strat.dedupKeyFn = func(id *testChunk) []byte { return id.Data }
-		inbox := make(chan channelEvent, 16)
-		s := newTestSession(strat, inbox)
+	strat := newMockStrategy()
+	strat.dedupKeyFn = func(id *testChunk) []byte { return id.Data }
+	inbox := make(chan channelEvent, 16)
+	s := newTestSession(strat, inbox)
+	defer s.Close()
 
-		chunkID := []byte("data")
+	chunkID := []byte("data")
+	payload := []byte("data")
+	raw, stream := newOutcomeFixture(t).incoming(t, bytes.NewReader(frame.Append(nil, dataFrame, payload)))
+	_ = raw.out.Close()
+	s.handleChunkStream("p1", chunkID, uint32(len(payload)), stream)
 
-		payload := []byte("data")
-		s.handleChunkStream("p1", chunkID, uint32(len(payload)), &fakeReceiveStream{bytes.NewReader(frame.Append(nil, dataFrame, payload))})
-		synctest.Wait()
+	if _, ok := s.dedupGroups[string(chunkID)]; !ok {
+		t.Fatal("expected dedup group to exist after handleChunkStream")
+	}
 
-		if _, ok := s.dedupGroups[string(chunkID)]; !ok {
-			t.Fatal("expected dedup group to exist after handleChunkStream")
-		}
+	cr := capacityTake(t, inbox).(channelChunkReadDone[*testChunk])
+	s.handleReadDone(cr)
 
-		evt := <-inbox
-		cr := evt.(channelChunkReadDone[*testChunk])
-
-		s.handleReadDone(cr)
-
-		if _, ok := s.dedupGroups[string(chunkID)]; ok {
-			t.Fatal("dedup group should be removed after VerdictAccepted")
-		}
-
-		if len(strat.takeCalls) != 1 {
-			t.Fatalf("expected 1 TakeChunk call, got %d", len(strat.takeCalls))
-		}
-
-		s.Close()
-	})
+	if _, ok := s.dedupGroups[string(chunkID)]; ok {
+		t.Fatal("dedup group should be removed after VerdictAccepted")
+	}
+	if len(strat.takeCalls) != 1 {
+		t.Fatalf("expected 1 TakeChunk call, got %d", len(strat.takeCalls))
+	}
 }
 
 func TestSessionReadQueueDeliversBurst(t *testing.T) {
@@ -275,14 +274,12 @@ func TestSessionReadQueueDeliversBurst(t *testing.T) {
 	const count = 80
 	for i := range count {
 		raw, in := f.incoming(t, bytes.NewReader(frame.Append(nil, dataFrame, []byte{byte(i)})))
-		// The reader waits for FIN after DATA, since DATA must be the last frame.
 		_ = raw.out.Close()
 		s.handleChunkStream("peer", []byte{byte(i)}, 1, in)
 	}
 	if len(s.readQueue) != count || len(inbox) != 0 {
 		t.Fatal("a read started while activeReads was at cap")
 	}
-	// Release one virtual slot at a time so queued reads run in strict FIFO order.
 	s.activeReads = maxConcurrentReads - 1
 	s.drainReads()
 	for received := 0; received < count; {
@@ -295,10 +292,6 @@ func TestSessionReadQueueDeliversBurst(t *testing.T) {
 	}
 }
 
-// TestChunkDataFrame feeds the bytes after a HEADER announcing 3 bytes. A
-// stream the sender finished with FIN shows no reset code on the wire: once a
-// read has returned EOF, quic-go sends no STOP_SENDING. Those cases check only
-// that nothing is delivered.
 func TestChunkDataFrame(t *testing.T) {
 	data := frame.Append(nil, testDataType, []byte("abc"))
 	for _, test := range []struct {
@@ -369,7 +362,7 @@ type countingStrategy struct {
 	takes      int
 }
 
-func (s *countingStrategy) HaveChunk(_ *countingChunk) bool { return false }
+func (s *countingStrategy) HaveChunk(_ *countingChunk) bool  { return false }
 func (s *countingStrategy) DedupKey(_ *countingChunk) []byte { return nil }
 func (s *countingStrategy) AttachPeer(identity.PeerID)       {}
 func (s *countingStrategy) DetachPeer(identity.PeerID, bool) {}
@@ -384,8 +377,8 @@ func (s *countingStrategy) TakeChunk(_ identity.PeerID, _ *countingChunk, _ []by
 func (s *countingStrategy) RoutingUpdate(_ identity.PeerID, _ *testRouting) ([]ChunkHandle, error) {
 	return nil, nil
 }
-func (s *countingStrategy) PollChunks() []ChunkDispatch[*countingChunk]     { return nil }
-func (s *countingStrategy) PollRouting(bool) (*testRouting, bool)          { return nil, false }
+func (s *countingStrategy) PollChunks() []ChunkDispatch[*countingChunk]   { return nil }
+func (s *countingStrategy) PollRouting(bool) (*testRouting, bool)         { return nil, false }
 func (s *countingStrategy) ChunkSent(identity.PeerID, ChunkHandle, error) {}
 func (s *countingStrategy) Progress() (have, need int)                    { return s.takes, 10 }
 func (s *countingStrategy) Decode() ([]byte, error)                       { return nil, nil }
@@ -425,7 +418,8 @@ func TestSessionDecodesChunkIdentOnceAcrossAllPaths(t *testing.T) {
 	t.Run("sync verify", func(t *testing.T) {
 		var unmarshals, marshals atomic.Int32
 		tr, strat, sess := newCountingSession(t, VerdictAccepted, &unmarshals, &marshals)
-		stream := &fakeReceiveStream{bytes.NewReader(frame.Append(nil, dataFrame, []byte("ok")))}
+		raw, stream := newOutcomeFixture(t).incoming(t, bytes.NewReader(frame.Append(nil, dataFrame, []byte("ok"))))
+		_ = raw.out.Close()
 		sess.handleChunkStream("p1", []byte("cid"), 2, stream)
 		ev := capacityTake(t, tr.inbox).(channelChunkReadDone[*countingChunk])
 		sess.handleReadDone(ev)
@@ -443,7 +437,8 @@ func TestSessionDecodesChunkIdentOnceAcrossAllPaths(t *testing.T) {
 	t.Run("async verified", func(t *testing.T) {
 		var unmarshals, marshals atomic.Int32
 		tr, strat, sess := newCountingSession(t, VerdictPending, &unmarshals, &marshals)
-		stream := &fakeReceiveStream{bytes.NewReader(frame.Append(nil, dataFrame, []byte("ok")))}
+		raw, stream := newOutcomeFixture(t).incoming(t, bytes.NewReader(frame.Append(nil, dataFrame, []byte("ok"))))
+		_ = raw.out.Close()
 		sess.handleChunkStream("p1", []byte("cid"), 2, stream)
 		ev := capacityTake(t, tr.inbox).(channelChunkReadDone[*countingChunk])
 		sess.handleReadDone(ev)
@@ -472,16 +467,17 @@ func TestSessionDecodesChunkIdentOnceAcrossAllPaths(t *testing.T) {
 	t.Run("queued read drained after failed read", func(t *testing.T) {
 		var unmarshals, marshals atomic.Int32
 		tr, strat, sess := newCountingSession(t, VerdictAccepted, &unmarshals, &marshals)
-		// Occupy maxConcurrentReads-1 virtual slots and start 1 failing read, then
-		// enqueue a second valid read onto readQueue.
+		f := newOutcomeFixture(t)
 		sess.activeReads = maxConcurrentReads - 1
-		badStream := &fakeReceiveStream{bytes.NewReader(nil)} // immediate EOF before DATA -> ok:false
+		badRaw, badStream := f.incoming(t, nil)
+		_ = badRaw.out.Close() // immediate EOF before DATA -> ok:false
 		sess.handleChunkStream("p1", []byte("bad"), 2, badStream)
 		if sess.activeReads != maxConcurrentReads {
 			t.Fatalf("activeReads = %d, want %d", sess.activeReads, maxConcurrentReads)
 		}
 
-		goodStream := &fakeReceiveStream{bytes.NewReader(frame.Append(nil, dataFrame, []byte("ok")))}
+		goodRaw, goodStream := f.incoming(t, bytes.NewReader(frame.Append(nil, dataFrame, []byte("ok"))))
+		_ = goodRaw.out.Close()
 		sess.handleChunkStream("p1", []byte("good"), 2, goodStream)
 		if len(sess.readQueue) != 1 {
 			t.Fatalf("readQueue = %d, want 1", len(sess.readQueue))
@@ -491,7 +487,7 @@ func TestSessionDecodesChunkIdentOnceAcrossAllPaths(t *testing.T) {
 		if badDone.ok || badDone.payload != nil {
 			t.Fatalf("badDone = ok:%v payload:%v, want failed read", badDone.ok, badDone.payload)
 		}
-		sess.handleReadDone(badDone) // decrements activeReads and drains goodStream!
+		sess.handleReadDone(badDone)
 
 		goodDone := capacityTake(t, tr.inbox).(channelChunkReadDone[*countingChunk])
 		sess.handleReadDone(goodDone)

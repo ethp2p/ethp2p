@@ -17,103 +17,92 @@ import (
 )
 
 func TestChannelReceive(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		engine := NewEngine(EngineConfig{})
-		defer engine.Close()
+	f := newOutcomeFixture(t)
+	engine := NewEngine(EngineConfig{})
+	defer engine.Close()
 
-		scheme := newMockSchemeWithFactories(nil, func(_ MessageID, _ []byte) (Strategy[*testChunk, *testRouting], error) {
-			return newDecodeOnTakeStrategy(), nil
-		})
-		channel, err := AttachChannel[*testChunk, *testRouting](engine, "test-channel", scheme)
-		if err != nil {
-			t.Fatalf("AttachChannel failed: %v", err)
-		}
-		defer channel.Stop()
-
-		ch := make(chan FullMessage, 128)
-		if err := channel.Subscribe(ch); err != nil {
-			t.Fatalf("Subscribe failed: %v", err)
-		}
-		if err := channel.Subscribe(make(chan FullMessage, 1)); !errors.Is(err, ErrAlreadySubscribed) {
-			t.Fatalf("second Subscribe = %v, want ErrAlreadySubscribed", err)
-		}
-
-		channel.inbox <- channelSessionOpen{peerID: "peer1", msg: &bcastpb.Sess_Open{ObjectId: "msg1"}, preamble: []byte("mock-header")}
-		synctest.Wait()
-		channel.inbox <- newFakeChunk("peer1", "msg1", []byte("hello"))
-		synctest.Wait()
-
-		select {
-		case msg := <-ch:
-			if msg.ChannelID != "test-channel" {
-				t.Errorf("got channelID %q, want %q", msg.ChannelID, "test-channel")
-			}
-			if msg.MessageID != "msg1" {
-				t.Errorf("got msgID %q, want %q", msg.MessageID, "msg1")
-			}
-			if string(msg.Data) != "hello" {
-				t.Errorf("got data %q, want %q", string(msg.Data), "hello")
-			}
-		default:
-			t.Fatal("no message on subscription channel")
-		}
-
-		channel.Stop()
-		if _, open := <-ch; open {
-			t.Fatal("subscription stayed open after Stop")
-		}
+	scheme := newMockSchemeWithFactories(nil, func(_ MessageID, _ []byte) (Strategy[*testChunk, *testRouting], error) {
+		return newDecodeOnTakeStrategy(), nil
 	})
+	channel, err := AttachChannel[*testChunk, *testRouting](engine, "test-channel", scheme)
+	if err != nil {
+		t.Fatalf("AttachChannel failed: %v", err)
+	}
+	defer channel.Stop()
+
+	ch := make(chan FullMessage, 128)
+	if err := channel.Subscribe(ch); err != nil {
+		t.Fatalf("Subscribe failed: %v", err)
+	}
+	if err := channel.Subscribe(make(chan FullMessage, 1)); !errors.Is(err, ErrAlreadySubscribed) {
+		t.Fatalf("second Subscribe = %v, want ErrAlreadySubscribed", err)
+	}
+
+	channel.inbox <- channelSessionOpen{peerID: "peer1", msg: &bcastpb.Sess_Open{ObjectId: "msg1"}, preamble: []byte("mock-header")}
+	raw, stream := f.incoming(t, bytes.NewReader(frame.Append(nil, dataFrame, []byte("hello"))))
+	_ = raw.out.Close()
+	channel.inbox <- channelChunkStream{
+		peerID: "peer1",
+		frame: &bcastpb.Chunk_Header{
+			ObjectId:   "msg1",
+			ChunkId:    []byte("hello"),
+			DataLength: 5,
+		},
+		stream: stream,
+	}
+
+	select {
+	case msg := <-ch:
+		if msg.ChannelID != "test-channel" || msg.MessageID != "msg1" || string(msg.Data) != "hello" {
+			t.Fatalf("got %+v, want test-channel/msg1/hello", msg)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for message on subscription channel")
+	}
+
+	channel.Stop()
+	if _, open := <-ch; open {
+		t.Fatal("subscription stayed open after Stop")
+	}
 }
 
 func TestChannelExpireDue(t *testing.T) {
-	tests := []struct {
-		name   string
-		setup  func(*Channel[*testChunk, *testRouting]) *recordingReceiveStream
-		verify func(*testing.T, *Channel[*testChunk, *testRouting], *recordingReceiveStream)
-	}{
-		{
-			name: "backdated session is disposed",
-			setup: func(channel *Channel[*testChunk, *testRouting]) *recordingReceiveStream {
-				sess := channel.newSession("msg1", []byte("mock-header"), false, newMockStrategy())
-				sess.createdAt = time.Now().Add(-(activeSessionTTL + time.Second))
-				channel.sessions["msg1"] = sess
-				return nil
-			},
-			verify: func(t *testing.T, channel *Channel[*testChunk, *testRouting], _ *recordingReceiveStream) {
-				if _, ok := channel.sessions["msg1"]; ok {
-					t.Fatal("stale session should have been disposed")
-				}
-			},
-		},
-		{
-			name: "backdated parked group is dropped and streams cancelled",
-			setup: func(channel *Channel[*testChunk, *testRouting]) *recordingReceiveStream {
-				stream := &recordingReceiveStream{}
-				channel.parked["msg2"] = &parkedGroup{at: time.Now().Add(-(activeSessionTTL + time.Second)), streams: []channelChunkStream{{peerID: "peer1", stream: stream}}}
-				return stream
-			},
-			verify: func(t *testing.T, channel *Channel[*testChunk, *testRouting], stream *recordingReceiveStream) {
-				if _, ok := channel.parked["msg2"]; ok {
-					t.Fatal("parked chunk group should have been removed")
-				}
-				requireCode(t, stream.CancelReadCodes(), wire.Refused.Wire())
-			},
-		},
-	}
+	t.Run("backdated session is disposed", func(t *testing.T) {
+		channel := newTestChannel(make(chan channelEvent, 1))
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		channel.ctx = ctx
+		channel.sessions = make(map[MessageID]*session[*testChunk, *testRouting])
+		channel.parked = make(map[MessageID]*parkedGroup)
+		sess := channel.newSession("msg1", []byte("mock-header"), false, newMockStrategy())
+		sess.createdAt = time.Now().Add(-(activeSessionTTL + time.Second))
+		channel.sessions["msg1"] = sess
 
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			channel := newTestChannel(make(chan channelEvent, 1))
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			channel.ctx = ctx
-			channel.sessions = make(map[MessageID]*session[*testChunk, *testRouting])
-			channel.parked = make(map[MessageID]*parkedGroup)
-			stream := test.setup(channel)
-			channel.expireDue()
-			test.verify(t, channel, stream)
-		})
-	}
+		channel.expireDue()
+		if _, ok := channel.sessions["msg1"]; ok {
+			t.Fatal("stale session should have been disposed")
+		}
+	})
+
+	t.Run("backdated parked group is dropped and streams cancelled", func(t *testing.T) {
+		channel := newTestChannel(make(chan channelEvent, 1))
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		channel.ctx = ctx
+		channel.sessions = make(map[MessageID]*session[*testChunk, *testRouting])
+		channel.parked = make(map[MessageID]*parkedGroup)
+
+		raw, stream := newOutcomeFixture(t).incoming(t, nil)
+		channel.parked["msg2"] = &parkedGroup{
+			at:      time.Now().Add(-(activeSessionTTL + time.Second)),
+			streams: []channelChunkStream{{peerID: "peer1", stream: stream}},
+		}
+		channel.expireDue()
+		if _, ok := channel.parked["msg2"]; ok {
+			t.Fatal("parked chunk group should have been removed")
+		}
+		requireCode(t, raw.CancelReadCodes(), wire.Refused.Wire())
+	})
 }
 
 func TestChannel_SessionExpiryTimerDisposesSession(t *testing.T) {
@@ -155,7 +144,7 @@ func TestLateSessionOpenAppliesInitialRouting(t *testing.T) {
 	sess := channel.newSession("message", nil, false, strategy)
 	defer sess.Close()
 	channel.sessions = map[MessageID]*session[*testChunk, *testRouting]{"message": sess}
-	bitmap := []byte{0b0000_0101} // The late peer advertises chunks 0 and 2.
+	bitmap := []byte{0b0000_0101}
 
 	channel.handleSessionOpen(channelSessionOpen{
 		peerID: "late",
@@ -211,17 +200,13 @@ func TestPeerSessionEndDisposesIdleRelayWithoutTTL(t *testing.T) {
 	})
 }
 
-// A session open stalled in the control writer must not stop the channel actor
-// routing an independent chunk for an existing session.
-func TestChannelRoutesChunkWhileSessionOpenStalled(t *testing.T) {
+// Even with control openings backed up in outState, the channel actor routes
+// an independent chunk for an existing session without blocking.
+func TestChannelRoutesChunkWhileSessionOpensQueued(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	p := testPeer("peer")
 	defer p.Close()
-	opener := &stalledSessionOpener{entered: make(chan struct{})}
-	p.handle = opener
-	ctrlOut, _ := newTestBcastStreams(p.ctx)
-	peerDone := startActorWriters(t, p, ctrlOut)
 
 	inbox := make(chan channelEvent, 64)
 	tr := newTestChannel(inbox)
@@ -247,7 +232,7 @@ func TestChannelRoutesChunkWhileSessionOpenStalled(t *testing.T) {
 			}
 		}
 	}()
-	capacityTake(t, opener.entered)
+
 	f := newOutcomeFixture(t)
 	raw, stream := f.incoming(t, bytes.NewReader(frame.Append(nil, dataFrame, []byte("data"))))
 	_ = raw.out.Close()
@@ -260,7 +245,6 @@ func TestChannelRoutesChunkWhileSessionOpenStalled(t *testing.T) {
 	cancel()
 	p.Close()
 	capacityTake(t, actorDone)
-	capacityTake(t, peerDone)
 	for _, s := range tr.sessions {
 		s.Close()
 	}
@@ -274,8 +258,11 @@ func TestChannelRejectsFullParkedChunkQueueAsUnspecified(t *testing.T) {
 		},
 	}
 	raw, stream := newOutcomeFixture(t).incoming(t, nil)
-	chunk := newFakeChunk("peer1", messageID, nil)
-	chunk.stream = stream
+	chunk := channelChunkStream{
+		peerID: "peer1",
+		frame:  &bcastpb.Chunk_Header{ObjectId: string(messageID)},
+		stream: stream,
+	}
 
 	channel.handleChunk(chunk)
 
@@ -333,8 +320,6 @@ func TestStoppedChannelReleasesInbox(t *testing.T) {
 		_ = raw.out.Close()
 		p.routeChunk(ch, in, &bcastpb.Chunk_Header{Channel: "channel", ObjectId: "m", DataLength: 1})
 	}
-	// Race unread payload producers with termination while earlier completed
-	// headers remain buffered. The peer and QUIC connection stay alive.
 	var producers sync.WaitGroup
 	start := make(chan struct{})
 	var probes []*wireReceiveProbe

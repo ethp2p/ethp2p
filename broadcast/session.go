@@ -10,6 +10,7 @@ import (
 	"github.com/ethp2p/ethp2p/identity"
 	"github.com/ethp2p/ethp2p/internal/streamio"
 	"github.com/ethp2p/ethp2p/wire"
+	"github.com/quic-go/quic-go"
 )
 
 const (
@@ -21,14 +22,7 @@ type pendingChunkRead[CI ChunkIdent] struct {
 	peer    identity.PeerID
 	chunk   CI
 	dataLen uint32
-	stream  ethp2p.ReceiveStream
-}
-
-// outboundKey identifies an in-flight outbound chunk send to a specific peer.
-// handle is the strategy-assigned opaque token from ChunkID.Handle().
-type outboundKey struct {
-	peer   identity.PeerID
-	handle ChunkHandle
+	stream  *quic.ReceiveStream
 }
 
 // dedupGroup tracks a shared cancellation context for concurrent reads
@@ -45,9 +39,6 @@ type sessionPeer struct {
 	completed bool
 }
 
-// session is the per-message state struct, generic on chunk identifier CI and
-// routing type R. All Strategy mutations happen inside the owning
-// Channel's run() goroutine.
 // sessionStage tracks the lifecycle of a session as a linear progression.
 // Integer comparison is intentional: s.stage >= stageDecoding means
 // "complete or beyond, including origin".
@@ -60,6 +51,9 @@ const (
 	stageOrigin                            // origin, has the payload from the start
 )
 
+// session is the per-message state struct, generic on chunk identifier CI and
+// routing type R. All Strategy mutations happen inside the owning
+// Channel's run() goroutine.
 type session[CI ChunkIdent, R Wire] struct {
 	channelID ChannelID
 	messageID MessageID
@@ -80,11 +74,6 @@ type session[CI ChunkIdent, R Wire] struct {
 	channelInbox chan<- channelEvent
 	observer     Observer
 
-	// outboundCancels tracks cancel functions for in-flight chunk sends.
-	// When a routing update reveals the peer already has the chunk, the
-	// send is cancelled via this map.
-	outboundCancels map[outboundKey]context.CancelFunc
-
 	// activeReads bounds the number of concurrent inbound data reads.
 	activeReads int
 	readQueue   []pendingChunkRead[CI]
@@ -97,9 +86,9 @@ type session[CI ChunkIdent, R Wire] struct {
 	wg sync.WaitGroup
 
 	// sessCtx is a child of the channel context. Cancelling it cancels this
-	// session's inbound reads and drops its queued outbound chunk sends. It
-	// does not cancel a chunk write already in progress: doSendChunk bounds
-	// that write by the peer context and chunkWriteTimeout only.
+	// session's inbound reads. It does not cancel a chunk write already in
+	// progress: doSendChunk bounds that write by the peer context and
+	// chunkWriteTimeout only.
 	sessCtx    context.Context
 	sessCancel context.CancelCauseFunc
 }
@@ -124,7 +113,7 @@ func (s *session[CI, R]) closeWithCode(code wire.Code) {
 	}
 	s.sessCancel(cause)
 	for _, pending := range s.readQueue {
-		pending.stream.CancelRead(code)
+		ethp2p.CancelRead(pending.stream, code)
 	}
 	s.readQueue = nil
 	s.wg.Wait()
@@ -135,8 +124,9 @@ func (s *session[CI, R]) closeWithCode(code wire.Code) {
 // telling it we no longer need chunks. Called as soon as the strategy signals
 // completeness (before decode), since decode failure is non-recoverable.
 func (s *session[CI, R]) notifyPeersComplete() {
+	key := sessionKey{s.channelID, s.messageID}
 	for _, sp := range s.peers {
-		sp.conn.sendCmd(s.sessCtx.Done(), peerCloseStream{channelID: s.channelID, messageID: s.messageID})
+		sp.conn.out.closeSessionStream(key)
 	}
 }
 
@@ -145,14 +135,15 @@ func (s *session[CI, R]) notifyPeersComplete() {
 // too: notifyPeersComplete ended only their session stream, and their chunk slot
 // stays registered until this close.
 func (s *session[CI, R]) notifyPeersSessionDone() {
+	key := sessionKey{s.channelID, s.messageID}
 	for _, sp := range s.peers {
-		sp.conn.sendCmd(s.sessCtx.Done(), peerCloseSession{channelID: s.channelID, messageID: s.messageID})
+		sp.conn.out.closeSession(key)
 	}
 }
 
 // handleChunkStream decodes chunkID once, validates dataLen, and either starts
 // an inbound payload read or queues the stream when activeReads is at cap.
-func (s *session[CI, R]) handleChunkStream(peer identity.PeerID, chunkID []byte, dataLen uint32, stream ethp2p.ReceiveStream) {
+func (s *session[CI, R]) handleChunkStream(peer identity.PeerID, chunkID []byte, dataLen uint32, stream *quic.ReceiveStream) {
 	chunk := s.newCI()
 	if err := chunk.Unmarshal(chunkID); err != nil {
 		s.observer.OnChunkError(ChunkProcessError{
@@ -161,7 +152,7 @@ func (s *session[CI, R]) handleChunkStream(peer identity.PeerID, chunkID []byte,
 			MessageID: s.messageID,
 			Err:       fmt.Errorf("unmarshal chunk id: %w", err),
 		})
-		stream.CancelRead(wire.Unspecified)
+		ethp2p.CancelRead(stream, wire.Unspecified)
 		return
 	}
 	if dataLen > maxChunkDataSize {
@@ -171,7 +162,7 @@ func (s *session[CI, R]) handleChunkStream(peer identity.PeerID, chunkID []byte,
 			MessageID: s.messageID,
 			Err:       fmt.Errorf("chunk data length %d exceeds max %d", dataLen, maxChunkDataSize),
 		})
-		stream.CancelRead(wire.Unspecified)
+		ethp2p.CancelRead(stream, wire.Unspecified)
 		return
 	}
 	s.enqueueOrStartRead(peer, chunk, dataLen, stream)
@@ -187,13 +178,13 @@ func (s *session[CI, R]) redundantVerdict() Verdict {
 	return VerdictRedundant
 }
 
-func (s *session[CI, R]) enqueueOrStartRead(peer identity.PeerID, chunk CI, dataLen uint32, stream ethp2p.ReceiveStream) {
+func (s *session[CI, R]) enqueueOrStartRead(peer identity.PeerID, chunk CI, dataLen uint32, stream *quic.ReceiveStream) {
 	// The strategy is frozen for Decode once the session leaves stageConsuming,
 	// so HaveChunk is consulted only before that.
 	haveChunk := s.stage < stageDecoding && s.strategy.HaveChunk(chunk)
 	if s.stage >= stageDecoding || haveChunk {
 		s.observer.OnChunkRcvd(peer, s.channelID, s.messageID, s.redundantVerdict())
-		stream.CancelRead(Redundant)
+		ethp2p.CancelRead(stream, Redundant)
 		return
 	}
 
@@ -238,7 +229,9 @@ func (s *session[CI, R]) enqueueOrStartRead(peer identity.PeerID, chunk CI, data
 			}
 		}()
 
-		err := streamio.WithRead(readCtx, stream, chunkReadTimeout, streamCancellationCode, func() error {
+		err := streamio.Do(readCtx, chunkReadTimeout, stream.SetReadDeadline, func(cause error) {
+			ethp2p.CancelRead(stream, streamCancellationCode(cause))
+		}, func() error {
 			var readErr error
 			buf, readErr = readChunkData(stream, dataLen)
 			return readErr
@@ -246,7 +239,7 @@ func (s *session[CI, R]) enqueueOrStartRead(peer identity.PeerID, chunk CI, data
 		if err != nil {
 			if readCtx.Err() == nil {
 				// Reads never cancel a side, so end it here with the read error's code.
-				stream.CancelRead(streamCancellationCode(err))
+				ethp2p.CancelRead(stream, streamCancellationCode(err))
 			}
 			buf = nil
 			return
@@ -362,6 +355,15 @@ func (s *session[CI, R]) buildDedupCancel(chunk CI) *DedupCancel {
 	}}
 }
 
+func (s *session[CI, R]) cancelPeerHandles(sp *sessionPeer, peer identity.PeerID, handles []ChunkHandle) {
+	for _, handle := range handles {
+		if sp.inflight > 0 {
+			sp.inflight--
+		}
+		s.strategy.ChunkSent(peer, handle, ErrChunkCancelled)
+	}
+}
+
 func (s *session[CI, R]) handleRoutingUpdate(peer identity.PeerID, data []byte) {
 	update := s.newR()
 	if err := update.Unmarshal(data); err != nil {
@@ -373,11 +375,10 @@ func (s *session[CI, R]) handleRoutingUpdate(peer identity.PeerID, data []byte) 
 		s.observer.OnChunkError(ChunkProcessError{Peer: peer, ChannelID: s.channelID, MessageID: s.messageID, Err: err})
 	}
 	s.observer.OnRoutingUpdate(peer, s.channelID, s.messageID)
-	for _, handle := range cancelHandles {
-		key := outboundKey{peer: peer, handle: handle}
-		if cancel, ok := s.outboundCancels[key]; ok {
-			cancel()
-			delete(s.outboundCancels, key)
+	if len(cancelHandles) > 0 {
+		if sp := s.peers[peer]; sp != nil {
+			key := sessionKey{s.channelID, s.messageID}
+			s.cancelPeerHandles(sp, peer, sp.conn.out.cancelChunks(key, cancelHandles))
 		}
 	}
 	s.drainPolls()
@@ -386,11 +387,6 @@ func (s *session[CI, R]) handleRoutingUpdate(peer identity.PeerID, data []byte) 
 func (s *session[CI, R]) handleSendComplete(peer identity.PeerID, handle ChunkHandle, err error, size int) {
 	if sp := s.peers[peer]; sp != nil && sp.inflight > 0 {
 		sp.inflight--
-	}
-	key := outboundKey{peer: peer, handle: handle}
-	if cancel, exists := s.outboundCancels[key]; exists {
-		cancel()
-		delete(s.outboundCancels, key)
 	}
 	s.strategy.ChunkSent(peer, handle, err)
 	if err == nil {
@@ -421,7 +417,7 @@ func (s *session[CI, R]) handlePeerAttached(p *PeerConn) {
 		initialRouting, _ = routing.Marshal()
 		s.observer.OnRoutingUpdate(p.id, s.channelID, s.messageID)
 	}
-	p.sendCmd(s.sessCtx.Done(), peerOpenSession{
+	p.out.openSession(peerOpenSession{
 		channelID:      s.channelID,
 		messageID:      s.messageID,
 		preamble:       s.preamble,
@@ -432,12 +428,13 @@ func (s *session[CI, R]) handlePeerAttached(p *PeerConn) {
 
 func (s *session[CI, R]) handlePeerDropped(peer identity.PeerID) {
 	if sp := s.peers[peer]; sp != nil {
-		sp.conn.sendCmd(s.sessCtx.Done(), peerCloseSession{channelID: s.channelID, messageID: s.messageID})
+		key := sessionKey{s.channelID, s.messageID}
+		s.cancelPeerHandles(sp, peer, sp.conn.out.closeSession(key))
 	}
 	kept := s.readQueue[:0]
 	for _, pending := range s.readQueue {
 		if pending.peer == peer {
-			pending.stream.CancelRead(wire.Unspecified)
+			ethp2p.CancelRead(pending.stream, wire.Unspecified)
 		} else {
 			kept = append(kept, pending)
 		}
@@ -449,19 +446,7 @@ func (s *session[CI, R]) handlePeerDropped(peer identity.PeerID) {
 		s.readQueue = kept
 	}
 	delete(s.peers, peer)
-	s.cancelOutbound(peer)
 	s.strategy.DetachPeer(peer, false)
-}
-
-// cancelOutbound cancels every in-flight chunk send to peer. DetachPeer's
-// contract requires it before the strategy forgets the peer.
-func (s *session[CI, R]) cancelOutbound(peer identity.PeerID) {
-	for key, cancel := range s.outboundCancels {
-		if key.peer == peer {
-			cancel()
-			delete(s.outboundCancels, key)
-		}
-	}
 }
 
 func (s *session[CI, R]) handlePeerCompleted(peer identity.PeerID) {
@@ -470,27 +455,12 @@ func (s *session[CI, R]) handlePeerCompleted(peer identity.PeerID) {
 		return
 	}
 	sp.completed = true
-	s.cancelOutbound(peer)
+	key := sessionKey{s.channelID, s.messageID}
+	s.cancelPeerHandles(sp, peer, sp.conn.out.dropSessionChunks(key))
 	s.strategy.DetachPeer(peer, true)
 }
 
 // idle reports that the session has no remaining work.
-//
-// A session is either "decoded" (origin, or relay that has reconstructed)
-// or "not decoded" (relay still receiving chunks):
-//
-//   - Decoded: dispose when every peer has completed (decoded) or been
-//     dropped. A non-completed peer still needs chunks from us.
-//   - Not decoded: dispose when all peers have been dropped (removed from
-//     map). Completed peers stay in the map because they may still send
-//     us chunks on separate streams; only a drop (disconnection, or the
-//     end of their session stream other than Reconstructed) removes them. If
-//     all peers are gone, the session can't make progress.
-//
-// The channel checks it after a peer drops or completes and after decode,
-// and disposes the session in the same event. Sessions with no peers ever
-// attached (e.g. relay decoded from buffered chunks before any peer joined)
-// are left for TTL cleanup.
 func (s *session[CI, R]) idle() bool {
 	if !s.everHadPeers {
 		return false
@@ -536,8 +506,6 @@ func (s *session[CI, R]) sendChunk(peer identity.PeerID, chunkID CI, data []byte
 		s.strategy.ChunkSent(peer, handle, ErrChunkSlotFull)
 		return
 	}
-	ctx, cancel := context.WithCancel(s.sessCtx)
-	key := outboundKey{peer: peer, handle: handle}
 	chunk := peerSendChunk{
 		peerID:      peer,
 		channelID:   s.channelID,
@@ -545,17 +513,14 @@ func (s *session[CI, R]) sendChunk(peer identity.PeerID, chunkID CI, data []byte
 		handle:      handle,
 		chunkID:     chunkIDBytes,
 		payload:     data,
-		ctx:         ctx,
 		resultCh:    s.channelInbox,
 		sessionDone: s.sessCtx.Done(),
 	}
-	if !sp.conn.sendCmd(s.sessCtx.Done(), chunk) {
-		cancel()
+	if !sp.conn.out.enqueueChunk(chunk) {
 		s.strategy.ChunkSent(peer, handle, ErrChunkPeerGone)
 		return
 	}
 	sp.inflight++
-	s.outboundCancels[key] = cancel
 }
 
 func (s *session[CI, R]) broadcastRouting(update R) {
@@ -567,7 +532,7 @@ func (s *session[CI, R]) broadcastRouting(update R) {
 		if sp.completed {
 			continue
 		}
-		if sp.conn.sendCmd(s.sessCtx.Done(), peerSendRouting{
+		if sp.conn.out.setRouting(peerSendRouting{
 			channelID: s.channelID,
 			messageID: s.messageID,
 			update:    data,

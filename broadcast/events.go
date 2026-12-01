@@ -1,13 +1,11 @@
 package broadcast
 
 import (
-	"context"
 	"time"
-
-	ethp2p "github.com/ethp2p/ethp2p"
 
 	bcastpb "github.com/ethp2p/ethp2p/broadcast/pb"
 	"github.com/ethp2p/ethp2p/identity"
+	"github.com/quic-go/quic-go"
 )
 
 // channelEvent is the marker interface for events sent to a Channel inbox.
@@ -27,7 +25,7 @@ type parkedGroup struct {
 type channelChunkStream struct {
 	peerID identity.PeerID
 	frame  *bcastpb.Chunk_Header
-	stream ethp2p.ReceiveStream
+	stream *quic.ReceiveStream
 }
 
 // channelChunkReadDone is posted by a read goroutine (spawned by session) when
@@ -129,7 +127,8 @@ func (channelRoutingUpdate) channelEvent()     {}
 func (channelVerifyResult[CI]) channelEvent()  {}
 func (channelDecoded) channelEvent()           {}
 
-// peerCtrlEvent is a control event from Session to PeerConn's outbound loop.
+// peerCtrlEvent is a control transition produced by outState for PeerConn's
+// control writer.
 type peerCtrlEvent interface {
 	peerCtrlEvent()
 }
@@ -139,7 +138,7 @@ type peerOpenSession struct {
 	messageID      MessageID
 	preamble       []byte
 	initialRouting []byte // embedded in SessionOpen proto message
-	openGen        uint64 // internal PeerConn generation matching evCtrlDone
+	openGen        uint64 // outState generation matching markOpened
 }
 
 type peerSubscribe struct {
@@ -161,9 +160,9 @@ type peerCloseSession struct {
 	messageID MessageID
 }
 
-// peerCloseStream tells PeerConn to close the outbound session
-// stream (signaling we no longer need chunks) but keep the chunk slot
-// alive so we can continue serving chunks to this peer.
+// peerCloseStream tells PeerConn to close the outbound session stream
+// (signaling we no longer need chunks) while keeping the session entry alive so
+// we can continue serving chunks to this peer.
 type peerCloseStream struct {
 	channelID ChannelID
 	messageID MessageID
@@ -176,16 +175,7 @@ func (peerUnsubscribe) peerCtrlEvent()  {}
 func (peerCloseSession) peerCtrlEvent() {}
 func (peerCloseStream) peerCtrlEvent()  {}
 
-func (peerOpenSession) peerCmd()  {}
-func (peerSendRouting) peerCmd()  {}
-func (peerCloseSession) peerCmd() {}
-func (peerCloseStream) peerCmd()  {}
-func (peerSendChunk) peerCmd()    {}
-
-// peerSendChunk is a chunk send request from Session to PeerConn.
-// Each event carries its return address (resultCh) so PeerConn does not
-// maintain a session-to-inbox map. handle is threaded back in
-// channelChunkSent for correlation; chunkID carries the wire bytes.
+// peerSendChunk is a chunk send request queued in outState for a peer.
 type peerSendChunk struct {
 	peerID      identity.PeerID
 	channelID   ChannelID
@@ -193,7 +183,6 @@ type peerSendChunk struct {
 	handle      ChunkHandle
 	chunkID     []byte
 	payload     []byte
-	ctx         context.Context
 	resultCh    chan<- channelEvent
 	sessionDone <-chan struct{}
 }

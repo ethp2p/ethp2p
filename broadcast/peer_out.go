@@ -12,6 +12,7 @@ import (
 	"github.com/ethp2p/ethp2p/frame"
 	"github.com/ethp2p/ethp2p/internal/streamio"
 	"github.com/ethp2p/ethp2p/wire"
+	"github.com/quic-go/quic-go"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -25,7 +26,7 @@ type sessionKey struct {
 // runCtrlReader reads and dispatches control messages from the peer's inbound
 // control stream. When the stream ends, it stops this broadcast binding, with
 // a violation cause if the peer sent a bad frame.
-func (p *PeerConn) runCtrlReader(ctrlIn ethp2p.ReceiveStream) {
+func (p *PeerConn) runCtrlReader(ctrlIn *quic.ReceiveStream) {
 	var cause error
 	defer func() { p.cancel(cause) }()
 	for {
@@ -33,7 +34,9 @@ func (p *PeerConn) runCtrlReader(ctrlIn ethp2p.ReceiveStream) {
 			typ  frame.Type
 			data []byte
 		)
-		err := streamio.WithRead(p.ctx, ctrlIn, 0, streamFailureCode, func() error {
+		err := streamio.Do(p.ctx, 0, ctrlIn.SetReadDeadline, func(c error) {
+			ethp2p.CancelRead(ctrlIn, streamFailureCode(c))
+		}, func() error {
 			var readErr error
 			typ, data, readErr = frame.Read(ctrlIn, maxBroadcastFrame)
 			return readErr
@@ -46,7 +49,7 @@ func (p *PeerConn) runCtrlReader(ctrlIn ethp2p.ReceiveStream) {
 			if !errors.Is(err, io.EOF) && isPeerFault(err) {
 				cause = peerViolation(fmt.Errorf("control stream: %w", err))
 			}
-			ctrlIn.CancelRead(streamCancellationCode(err))
+			ethp2p.CancelRead(ctrlIn, streamCancellationCode(err))
 			return
 		}
 		var (
@@ -68,56 +71,66 @@ func (p *PeerConn) runCtrlReader(ctrlIn ethp2p.ReceiveStream) {
 		}
 		if err != nil {
 			cause = peerViolation(fmt.Errorf("control stream: %w", err))
-			ctrlIn.CancelRead(wire.Refused)
+			ethp2p.CancelRead(ctrlIn, wire.Refused)
 			return
 		}
 		channelID := ChannelID(channel)
 		if isSub {
-			p.engine.sendCmd(p.ctx.Done(), cmdPeerSub{peer: p, channelID: channelID})
+			p.engine.onPeerSub(p, channelID)
 		} else {
-			p.engine.sendCmd(p.ctx.Done(), cmdPeerUnsub{peer: p, channelID: channelID})
+			p.engine.onPeerUnsub(p, channelID)
 		}
 	}
 }
 
-// runCtrlWriter executes one control write at a time received on ctrlTx (cap 1),
-// reporting evCtrlDone after each transition so PeerConn.run can schedule the next.
-func (p *PeerConn) runCtrlWriter(ctrlOut ethp2p.SendStream, ctrlTx <-chan peerCtrlEvent) {
-	sessions := make(map[sessionKey]ethp2p.SendStream)
+// runCtrlWriter drains coalesced outbound control transitions in phase order
+// and sleeps on p.out.ctrlWake when idle.
+func (p *PeerConn) runCtrlWriter(ctrlOut *quic.SendStream) {
+	sessions := make(map[sessionKey]*quic.SendStream)
 	defer func() {
 		if ctrlOut != nil {
-			ctrlOut.CancelWrite(wire.Unspecified)
+			ethp2p.CancelWrite(ctrlOut, wire.Unspecified)
 		}
 		for _, s := range sessions {
-			s.CancelWrite(wire.Unspecified)
+			ethp2p.CancelWrite(s, wire.Unspecified)
 		}
 	}()
 
 	for {
-		select {
-		case evt := <-ctrlTx:
-			ok, openedKey, openGen := p.handleCtrl(evt, ctrlOut, sessions)
-			if !p.sendEvent(evCtrlDone{openedKey: openedKey, openGen: openGen, ok: ok}) {
+		evt, ok := p.out.nextCtrl()
+		if !ok {
+			select {
+			case <-p.out.ctrlWake:
+				continue
+			case <-p.ctx.Done():
 				return
 			}
-		case <-p.ctx.Done():
+		}
+		ok = p.handleCtrl(evt, ctrlOut, sessions)
+		if open, isOpen := evt.(peerOpenSession); isOpen {
+			p.out.markOpened(sessionKey{channelID: open.channelID, messageID: open.messageID}, open.openGen, ok)
+		}
+		if p.ctx.Err() != nil {
 			return
 		}
 	}
 }
 
-// runChunkWriter executes one chunk send at a time received on chunkTx (cap 1),
-// posting channelChunkSent directly to the session's channel and evChunkDone back
-// to PeerConn.run.
-func (p *PeerConn) runChunkWriter(chunkTx <-chan peerSendChunk) {
+// runChunkWriter drains ready chunk sends in round-robin order and sleeps on
+// p.out.chunkWake when idle.
+func (p *PeerConn) runChunkWriter() {
 	for {
-		select {
-		case chunk := <-chunkTx:
-			p.handleSendChunk(chunk)
-			if !p.sendEvent(evChunkDone{}) {
+		chunk, ok := p.out.nextChunk()
+		if !ok {
+			select {
+			case <-p.out.chunkWake:
+				continue
+			case <-p.ctx.Done():
 				return
 			}
-		case <-p.ctx.Done():
+		}
+		p.handleSendChunk(chunk)
+		if p.ctx.Err() != nil {
 			return
 		}
 	}
@@ -125,47 +138,44 @@ func (p *PeerConn) runChunkWriter(chunkTx <-chan peerSendChunk) {
 
 func (p *PeerConn) handleCtrl(
 	evt peerCtrlEvent,
-	ctrlOut ethp2p.SendStream,
-	sessions map[sessionKey]ethp2p.SendStream,
-) (ok bool, openedKey *sessionKey, openGen uint64) {
+	ctrlOut *quic.SendStream,
+	sessions map[sessionKey]*quic.SendStream,
+) bool {
 	switch e := evt.(type) {
 	case peerOpenSession:
-		if p.handleSessionOpen(e, sessions) {
-			return true, new(sessionKey{channelID: e.channelID, messageID: e.messageID}), e.openGen
-		}
-		return false, nil, 0
+		return p.handleSessionOpen(e, sessions)
 	case peerSendRouting:
 		p.handleSendRoutingUpdate(e, sessions)
-		return true, nil, 0
+		return true
 	case peerSubscribe:
-		return p.writeCtrl(ctrlOut, subscribeFrame, &bcastpb.Bcast_Subscribe{Channel: string(e.channelID)}), nil, 0
+		return p.writeCtrl(ctrlOut, subscribeFrame, &bcastpb.Bcast_Subscribe{Channel: string(e.channelID)})
 	case peerUnsubscribe:
-		return p.writeCtrl(ctrlOut, unsubscribeFrame, &bcastpb.Bcast_Unsubscribe{Channel: string(e.channelID)}), nil, 0
+		return p.writeCtrl(ctrlOut, unsubscribeFrame, &bcastpb.Bcast_Unsubscribe{Channel: string(e.channelID)})
 	case peerCloseSession:
 		key := sessionKey(e)
 		if s := sessions[key]; s != nil {
 			if err := s.Close(); err != nil {
-				s.CancelWrite(streamFailureCode(err))
+				ethp2p.CancelWrite(s, streamFailureCode(err))
 			}
 			delete(sessions, key)
 		}
-		return true, nil, 0
+		return true
 	case peerCloseStream:
 		key := sessionKey(e)
 		if s := sessions[key]; s != nil {
-			s.CancelWrite(Reconstructed)
+			ethp2p.CancelWrite(s, Reconstructed)
 			delete(sessions, key)
 		}
-		return true, nil, 0
+		return true
 	}
-	return true, nil, 0
+	return true
 }
 
-func (p *PeerConn) handleSessionOpen(e peerOpenSession, sessions map[sessionKey]ethp2p.SendStream) bool {
+func (p *PeerConn) handleSessionOpen(e peerOpenSession, sessions map[sessionKey]*quic.SendStream) bool {
 	key := sessionKey{e.channelID, e.messageID}
 	if previous := sessions[key]; previous != nil {
 		if err := previous.Close(); err != nil {
-			previous.CancelWrite(streamFailureCode(err))
+			ethp2p.CancelWrite(previous, streamFailureCode(err))
 		}
 		delete(sessions, key)
 	}
@@ -186,14 +196,16 @@ func (p *PeerConn) handleSessionOpen(e peerOpenSession, sessions map[sessionKey]
 		frames, err = appendFrame(frames, preambleFrame, &bcastpb.Sess_Preamble{Data: e.preamble})
 	}
 	if err == nil {
-		err = streamio.WithWrite(p.ctx, s, 0, streamFailureCode, func() error {
+		err = streamio.Do(p.ctx, 0, s.SetWriteDeadline, func(cause error) {
+			ethp2p.CancelWrite(s, streamFailureCode(cause))
+		}, func() error {
 			_, werr := s.Write(frames)
 			return werr
 		})
 	}
 	if err != nil {
 		if p.ctx.Err() == nil {
-			s.CancelWrite(streamFailureCode(err))
+			ethp2p.CancelWrite(s, streamFailureCode(err))
 		}
 		p.cancel(nil)
 		return false
@@ -203,15 +215,15 @@ func (p *PeerConn) handleSessionOpen(e peerOpenSession, sessions map[sessionKey]
 	return true
 }
 
-// writeCtrl writes a frame of type typ to ctrlOut. On failure, cancels the peer
-// context so all goroutines shut down.
-func (p *PeerConn) writeCtrl(ctrlOut ethp2p.SendStream, typ frame.Type, msg proto.Message) bool {
-	err := streamio.WithWrite(p.ctx, ctrlOut, 0, streamFailureCode, func() error {
+func (p *PeerConn) writeCtrl(ctrlOut *quic.SendStream, typ frame.Type, msg proto.Message) bool {
+	err := streamio.Do(p.ctx, 0, ctrlOut.SetWriteDeadline, func(cause error) {
+		ethp2p.CancelWrite(ctrlOut, streamFailureCode(cause))
+	}, func() error {
 		return writeFrame(ctrlOut, typ, msg)
 	})
 	if err != nil {
 		if p.ctx.Err() == nil {
-			ctrlOut.CancelWrite(streamFailureCode(err))
+			ethp2p.CancelWrite(ctrlOut, streamFailureCode(err))
 		}
 		p.cancel(nil)
 		return false
@@ -219,19 +231,21 @@ func (p *PeerConn) writeCtrl(ctrlOut ethp2p.SendStream, typ frame.Type, msg prot
 	return true
 }
 
-func (p *PeerConn) handleSendRoutingUpdate(e peerSendRouting, sessions map[sessionKey]ethp2p.SendStream) {
+func (p *PeerConn) handleSendRoutingUpdate(e peerSendRouting, sessions map[sessionKey]*quic.SendStream) {
 	key := sessionKey{e.channelID, e.messageID}
 	stream := sessions[key]
 	if stream == nil {
 		return
 	}
 	upd := &bcastpb.Sess_Update{Data: e.update}
-	err := streamio.WithWrite(p.ctx, stream, 0, streamFailureCode, func() error {
+	err := streamio.Do(p.ctx, 0, stream.SetWriteDeadline, func(cause error) {
+		ethp2p.CancelWrite(stream, streamFailureCode(cause))
+	}, func() error {
 		return writeFrame(stream, updateFrame, upd)
 	})
 	if err != nil {
 		if p.ctx.Err() == nil {
-			stream.CancelWrite(streamFailureCode(err))
+			ethp2p.CancelWrite(stream, streamFailureCode(err))
 		}
 		delete(sessions, key)
 	}
@@ -248,14 +262,26 @@ func (p *PeerConn) handleSendChunk(e peerSendChunk) {
 	}
 }
 
+func encodeChunkHead(e peerSendChunk) ([]byte, error) {
+	header, err := proto.Marshal(&bcastpb.Chunk_Header{
+		Channel:    string(e.channelID),
+		ObjectId:   string(e.messageID),
+		ChunkId:    e.chunkID,
+		DataLength: uint32(len(e.payload)),
+	})
+	if err != nil {
+		return nil, err
+	}
+	// HEADER and the DATA frame's type and length go in one write; the
+	// payload follows uncopied.
+	head := frame.Append(nil, headerFrame, header)
+	return frame.AppendHead(head, dataFrame, len(e.payload)), nil
+}
+
 func (p *PeerConn) doSendChunk(e peerSendChunk) (int, error) {
-	// This check is load-bearing, not a shortcut: e.ctx is a per-chunk
-	// context derived from the session ctx, cancelled individually via the
-	// session's outboundCancels. It is not derived from p.ctx, and nothing
-	// below consults it, so without this check a chunk cancelled on its own
-	// would still be sent.
-	if e.ctx.Err() != nil {
-		return 0, ErrChunkCancelled
+	head, err := encodeChunkHead(e)
+	if err != nil {
+		return 0, ErrChunkWriteFail
 	}
 
 	ctx, cancel := context.WithTimeout(p.ctx, chunkWriteTimeout)
@@ -265,23 +291,8 @@ func (p *PeerConn) doSendChunk(e peerSendChunk) (int, error) {
 		return 0, ErrChunkWriteFail
 	}
 
-	header, err := proto.Marshal(&bcastpb.Chunk_Header{
-		Channel:    string(e.channelID),
-		ObjectId:   string(e.messageID),
-		ChunkId:    e.chunkID,
-		DataLength: uint32(len(e.payload)),
-	})
-	if err != nil {
-		s.CancelWrite(wire.Unspecified)
-		return 0, ErrChunkWriteFail
-	}
-	// HEADER and the DATA frame's type and length go in one write; the
-	// payload follows uncopied.
-	head := frame.Append(nil, headerFrame, header)
-	head = frame.AppendHead(head, dataFrame, len(e.payload))
-
-	err = streamio.WithWrite(ctx, s, 0, func(cause error) wire.Code {
-		return streamFailureCode(errors.Join(cause, p.ctx.Err()))
+	err = streamio.Do(ctx, 0, s.SetWriteDeadline, func(cause error) {
+		ethp2p.CancelWrite(s, streamFailureCode(errors.Join(cause, p.ctx.Err())))
 	}, func() error {
 		if _, err := s.Write(head); err != nil {
 			return err
@@ -293,7 +304,7 @@ func (p *PeerConn) doSendChunk(e peerSendChunk) (int, error) {
 	})
 	if err != nil {
 		if ctx.Err() == nil {
-			s.CancelWrite(streamFailureCode(err))
+			ethp2p.CancelWrite(s, streamFailureCode(err))
 		}
 		return 0, ErrChunkWriteFail
 	}

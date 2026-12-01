@@ -6,15 +6,12 @@ import (
 	"runtime"
 	"sync/atomic"
 	"testing"
-	"time"
 
-	ethp2p "github.com/ethp2p/ethp2p"
 	"github.com/ethp2p/ethp2p/identity"
-	"github.com/ethp2p/ethp2p/wire"
 )
 
 // BenchmarkSessionDispatchFanout measures the throughput of the session
-// dispatch path: drainPolls -> sendChunk -> PeerConn slot enqueue.
+// dispatch path: drainPolls -> sendChunk -> outState enqueue.
 func BenchmarkSessionDispatchFanout(b *testing.B) {
 	for _, numPeers := range []int{1, 10, 50} {
 		b.Run(fmt.Sprintf("peers=%d", numPeers), func(b *testing.B) {
@@ -23,69 +20,73 @@ func BenchmarkSessionDispatchFanout(b *testing.B) {
 	}
 }
 
-// BenchmarkOutboundLoopChunkThroughput measures the throughput of PeerConn's
-// actor loop scheduling and writing chunks via runChunkWriter.
+// BenchmarkOutboundLoopChunkThroughput measures the throughput of outState
+// scheduling, head encoding, and completion posting via the chunk writer path.
 func BenchmarkOutboundLoopChunkThroughput(b *testing.B) {
-	ctx, cancel := context.WithCancelCause(b.Context())
-	defer cancel(nil)
+	p := testPeer("bench-peer")
+	defer p.Close()
 
-	streams := &blackholeOpener{}
-	bcastOut := &blackholeStream{}
-	p := &PeerConn{
-		engine: &Engine{},
-		id:     "bench-peer",
-		handle: streams,
-		cmds:   make(chan peerCmd, peerInboxCap),
-		events: make(chan peerEvent, peerInboxCap),
-		ctx:    ctx,
-		cancel: cancel,
-		done:   make(chan struct{}),
+	p.out.openSession(peerOpenSession{
+		channelID: "bench-channel",
+		messageID: "bench-msg",
+	})
+	open, ok := p.out.nextCtrl()
+	if !ok {
+		b.Fatal("missing peerOpenSession")
 	}
+	o := open.(peerOpenSession)
+	p.out.markOpened(sessionKey{channelID: o.channelID, messageID: o.messageID}, o.openGen, true)
 
 	var processed atomic.Int64
 	resultCh := make(chan channelEvent, 1024)
-	go func() {
-		for range resultCh {
-			processed.Add(1)
-		}
-	}()
+	ctx, cancel := context.WithCancel(b.Context())
+	defer cancel()
 
-	st := newPeerLoopState()
-	st.handshook = true
-	st.ctrlOut = bcastOut
-	p.wg.Go(func() { p.runCtrlWriter(bcastOut, st.ctrlTx) })
-	p.wg.Go(func() { p.runChunkWriter(st.chunkTx) })
-	done := make(chan struct{})
+	doneResult := make(chan struct{})
 	go func() {
-		defer close(done)
-		timer := time.NewTimer(time.Hour)
-		defer timer.Stop()
-		timer.Stop()
+		defer close(doneResult)
 		for {
 			select {
+			case <-resultCh:
+				processed.Add(1)
 			case <-ctx.Done():
-				p.wg.Wait()
 				return
-			case cmd := <-p.cmds:
-				p.handleCmd(st, cmd)
-			case evt := <-p.events:
-				p.handleEvent(st, evt, func() {}, timer)
 			}
 		}
 	}()
 
-	p.sendCmd(ctx.Done(), peerOpenSession{
-		channelID: "bench-channel",
-		messageID: "bench-msg",
-	})
+	doneWriter := make(chan struct{})
+	go func() {
+		defer close(doneWriter)
+		for {
+			chunk, ok := p.out.nextChunk()
+			if !ok {
+				select {
+				case <-p.out.chunkWake:
+					continue
+				case <-ctx.Done():
+					return
+				}
+			}
+			_, _ = encodeChunkHead(chunk)
+			select {
+			case resultCh <- channelChunkSent{
+				messageID: chunk.messageID,
+				peerID:    chunk.peerID,
+				handle:    chunk.handle,
+				size:      len(chunk.payload),
+			}:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
 
-	b.ResetTimer()
 	b.ReportAllocs()
-
 	sessionDone := make(chan struct{})
-	for i := range b.N {
-		p.sendCmd(ctx.Done(), peerSendChunk{
-			ctx:         ctx,
+	var sent int64
+	for i := 0; b.Loop(); i++ {
+		p.out.enqueueChunk(peerSendChunk{
 			peerID:      "bench-peer",
 			channelID:   "bench-channel",
 			messageID:   "bench-msg",
@@ -94,16 +95,17 @@ func BenchmarkOutboundLoopChunkThroughput(b *testing.B) {
 			resultCh:    resultCh,
 			sessionDone: sessionDone,
 		})
+		sent++
 	}
 
 	spinUntil(func() bool {
-		return processed.Load() >= int64(b.N)
+		return processed.Load() >= sent
 	})
 
 	b.StopTimer()
-	cancel(nil)
-	<-done
-	close(resultCh)
+	cancel()
+	<-doneWriter
+	<-doneResult
 }
 
 type dispatchStrategy struct {
@@ -111,29 +113,20 @@ type dispatchStrategy struct {
 }
 
 func (cs *dispatchStrategy) HaveChunk(_ *testChunk) bool { return false }
-
 func (cs *dispatchStrategy) VerifyChunk(_ identity.PeerID, _ *testChunk, _ []byte) Verdict {
 	return VerdictAccepted
 }
-
 func (cs *dispatchStrategy) Verified() <-chan VerifyResult[*testChunk] { return nil }
-
-func (cs *dispatchStrategy) DedupKey(_ *testChunk) []byte { return nil }
-
-func (cs *dispatchStrategy) AttachPeer(identity.PeerID) {}
-
-func (cs *dispatchStrategy) DetachPeer(identity.PeerID, bool) {}
-
+func (cs *dispatchStrategy) DedupKey(_ *testChunk) []byte              { return nil }
+func (cs *dispatchStrategy) AttachPeer(identity.PeerID)                {}
+func (cs *dispatchStrategy) DetachPeer(identity.PeerID, bool)          {}
 func (cs *dispatchStrategy) TakeChunk(_ identity.PeerID, _ *testChunk, _ []byte, _ *DedupCancel) (Verdict, bool, error) {
 	return VerdictAccepted, false, nil
 }
-
 func (cs *dispatchStrategy) Decode() ([]byte, error) { return nil, nil }
-
 func (cs *dispatchStrategy) RoutingUpdate(_ identity.PeerID, _ *testRouting) ([]ChunkHandle, error) {
 	return nil, nil
 }
-
 func (cs *dispatchStrategy) PollChunks() []ChunkDispatch[*testChunk] {
 	if len(cs.pollQueue) == 0 {
 		return nil
@@ -142,46 +135,13 @@ func (cs *dispatchStrategy) PollChunks() []ChunkDispatch[*testChunk] {
 	cs.pollQueue = nil
 	return chunks
 }
-
-func (cs *dispatchStrategy) PollRouting(force bool) (*testRouting, bool) {
-	return nil, false
-}
-
+func (cs *dispatchStrategy) PollRouting(bool) (*testRouting, bool)               { return nil, false }
 func (cs *dispatchStrategy) ChunkSent(_ identity.PeerID, _ ChunkHandle, _ error) {}
-
-func (cs *dispatchStrategy) Progress() (have, need int) { return 0, 0 }
-
-func (cs *dispatchStrategy) Close() error { return nil }
-
-// blackholeOpener discards stream writes to benchmark outbound loop overhead.
-type blackholeOpener struct{}
-
-func (*blackholeOpener) OpenUniStream(context.Context) (ethp2p.SendStream, error) {
-	return &blackholeStream{}, nil
-}
-
-func (*blackholeOpener) AcceptUniStream(ctx context.Context) (ethp2p.ReceiveStream, error) {
-	<-ctx.Done()
-	return nil, ctx.Err()
-}
-
-func (*blackholeOpener) Close(wire.Code) {}
-
-func (*blackholeOpener) Context() context.Context { return context.Background() }
-
-type blackholeStream struct{}
-
-func (s *blackholeStream) Write(p []byte) (int, error) { return len(p), nil }
-
-func (s *blackholeStream) Close() error { return nil }
-
-func (s *blackholeStream) CancelWrite(_ wire.Code) {}
-
-func (s *blackholeStream) SetWriteDeadline(_ time.Time) error { return nil }
+func (cs *dispatchStrategy) Progress() (have, need int)                          { return 0, 0 }
+func (cs *dispatchStrategy) Close() error                                        { return nil }
 
 func benchmarkSessionDispatchFanout(b *testing.B, numPeers int) {
 	strat := &dispatchStrategy{}
-
 	channelInbox := make(chan channelEvent, 4096)
 
 	tr := &Channel[*testChunk, *testRouting]{
@@ -206,24 +166,31 @@ func benchmarkSessionDispatchFanout(b *testing.B, numPeers int) {
 		peerIDs[i] = pid
 		peer := testPeer(pid)
 		s.handlePeerAttached(peer)
+		open, ok := peer.out.nextCtrl()
+		if !ok {
+			b.Fatal("missing peerOpenSession")
+		}
+		o := open.(peerOpenSession)
+		peer.out.markOpened(sessionKey{channelID: o.channelID, messageID: o.messageID}, o.openGen, true)
+
 		go func(p *PeerConn) {
 			for {
-				select {
-				case cmd := <-p.cmds:
-					sc, ok := cmd.(peerSendChunk)
-					if !ok {
-						continue
-					}
+				sc, ok := p.out.nextChunk()
+				if !ok {
 					select {
-					case sc.resultCh <- channelChunkSent{
-						messageID: sc.messageID,
-						peerID:    sc.peerID,
-						handle:    sc.handle,
-						size:      len(sc.payload),
-					}:
+					case <-p.out.chunkWake:
+						continue
 					case <-ctx.Done():
 						return
 					}
+				}
+				select {
+				case sc.resultCh <- channelChunkSent{
+					messageID: sc.messageID,
+					peerID:    sc.peerID,
+					handle:    sc.handle,
+					size:      len(sc.payload),
+				}:
 				case <-ctx.Done():
 					return
 				}

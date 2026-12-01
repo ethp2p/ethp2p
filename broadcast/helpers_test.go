@@ -5,7 +5,8 @@ import (
 	"context"
 	"errors"
 	"io"
-	"os"
+	"maps"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -34,28 +35,6 @@ const (
 	testDataType        frame.Type = 7
 )
 
-var _ ethp2p.Stream = (*testStream)(nil)
-
-type stalledSessionOpener struct {
-	entered chan struct{}
-	once    sync.Once
-}
-
-func (*stalledSessionOpener) Close(wire.Code) {}
-
-func (s *stalledSessionOpener) OpenUniStream(ctx context.Context) (ethp2p.SendStream, error) {
-	s.once.Do(func() { close(s.entered) })
-	<-ctx.Done()
-	return nil, ctx.Err()
-}
-
-func (*stalledSessionOpener) AcceptUniStream(ctx context.Context) (ethp2p.ReceiveStream, error) {
-	<-ctx.Done()
-	return nil, ctx.Err()
-}
-
-func (*stalledSessionOpener) Context() context.Context { return context.Background() }
-
 // goneObserver records OnPeerGone. The tests that use it call the engine's
 // handlers from their own goroutine, which is the only one that reports.
 type goneObserver struct {
@@ -64,16 +43,6 @@ type goneObserver struct {
 }
 
 func (o *goneObserver) OnPeerGone(id identity.PeerID, _ error) { o.gone <- id }
-
-// fakeReceiveStream wraps a bytes.Reader to satisfy ethp2p.ReceiveStream
-// in tests. CancelRead and SetReadDeadline are no-ops.
-type fakeReceiveStream struct {
-	*bytes.Reader
-}
-
-func (f *fakeReceiveStream) CancelRead(wire.Code) {}
-
-func (f *fakeReceiveStream) SetReadDeadline(time.Time) error { return nil }
 
 type sessionDisposedEvent struct {
 	channelID ChannelID
@@ -196,45 +165,6 @@ func (r *rawBroadcastPeer) awaitRelease(t *testing.T) {
 	}
 }
 
-// codeStream is a receive stream whose peer never sends: Read blocks until
-// the read deadline, or forever when none is set.
-type codeStream struct {
-	deadline time.Time
-	codes    []wire.Code
-}
-
-func (s *codeStream) Read([]byte) (int, error) {
-	if s.deadline.IsZero() {
-		select {}
-	}
-	time.Sleep(time.Until(s.deadline))
-	return 0, os.ErrDeadlineExceeded
-}
-
-func (s *codeStream) CancelRead(code wire.Code) { s.codes = append(s.codes, code) }
-
-func (s *codeStream) SetReadDeadline(t time.Time) error {
-	s.deadline = t
-	return nil
-}
-
-type recordingReceiveStream struct {
-	*bytes.Reader
-	codes []wire.Code
-}
-
-func (s *recordingReceiveStream) CancelRead(code wire.Code) { s.codes = append(s.codes, code) }
-
-func (*recordingReceiveStream) SetReadDeadline(time.Time) error { return nil }
-
-func (s *recordingReceiveStream) CancelReadCodes() []uint64 {
-	codes := make([]uint64, len(s.codes))
-	for i, code := range s.codes {
-		codes[i] = code.Wire()
-	}
-	return codes
-}
-
 type outcomeFixture struct {
 	ctx  context.Context
 	conn *transport.Conn
@@ -256,7 +186,7 @@ func (f *outcomeFixture) openIncoming(t *testing.T, payload []byte) *wireReceive
 	return &wireReceiveProbe{out: out}
 }
 
-func (f *outcomeFixture) incoming(t *testing.T, reader io.Reader) (*wireReceiveProbe, ethp2p.ReceiveStream) {
+func (f *outcomeFixture) incoming(t *testing.T, reader io.Reader) (*wireReceiveProbe, *quic.ReceiveStream) {
 	t.Helper()
 	var payload []byte
 	if reader != nil {
@@ -315,9 +245,7 @@ type testChunk struct {
 	Data []byte
 }
 
-func (c testChunk) Marshal() ([]byte, error) {
-	return c.Data, nil
-}
+func (c testChunk) Marshal() ([]byte, error) { return c.Data, nil }
 
 func (c *testChunk) Unmarshal(data []byte) error {
 	c.Data = data
@@ -337,8 +265,6 @@ type testRouting []byte
 func (r testRouting) Marshal() ([]byte, error) { return []byte(r), nil }
 
 func (r *testRouting) Unmarshal(data []byte) error { *r = testRouting(data); return nil }
-
-// testPreamble is removed from Scheme; helpers_test uses raw preamble bytes.
 
 type mockTakeCall struct {
 	peer    identity.PeerID
@@ -387,14 +313,10 @@ type mockStrategy struct {
 }
 
 func (ms *mockStrategy) HaveChunk(_ *testChunk) bool { return ms.haveChunk }
-
 func (ms *mockStrategy) VerifyChunk(_ identity.PeerID, _ *testChunk, _ []byte) Verdict {
 	return ms.verifyVerdict
 }
-
-func (ms *mockStrategy) Verified() <-chan VerifyResult[*testChunk] {
-	return ms.verifiedCh
-}
+func (ms *mockStrategy) Verified() <-chan VerifyResult[*testChunk] { return ms.verifiedCh }
 
 func (ms *mockStrategy) DedupKey(chunkID *testChunk) []byte {
 	if ms.dedupKeyFn != nil {
@@ -423,9 +345,7 @@ func (ms *mockStrategy) TakeChunk(peer identity.PeerID, chunk *testChunk, data [
 	return ms.takeVerdict, ms.decodeResult != nil, ms.takeErr
 }
 
-func (ms *mockStrategy) Decode() ([]byte, error) {
-	return ms.decodeResult, ms.decodeErr
-}
+func (ms *mockStrategy) Decode() ([]byte, error) { return ms.decodeResult, ms.decodeErr }
 
 func (ms *mockStrategy) RoutingUpdate(peer identity.PeerID, update *testRouting) ([]ChunkHandle, error) {
 	ms.routingCalls = append(ms.routingCalls, mockRoutingCall{peer: peer, update: update})
@@ -442,105 +362,12 @@ func (ms *mockStrategy) PollChunks() []ChunkDispatch[*testChunk] {
 	return chunks
 }
 
-func (ms *mockStrategy) PollRouting(force bool) (*testRouting, bool) {
-	return nil, false
-}
-
+func (ms *mockStrategy) PollRouting(bool) (*testRouting, bool) { return nil, false }
 func (ms *mockStrategy) ChunkSent(peer identity.PeerID, _ ChunkHandle, err error) {
 	ms.sentCalls = append(ms.sentCalls, mockSentCall{peer: peer, ok: err == nil})
 }
-
 func (ms *mockStrategy) Progress() (have, need int) { return 0, 0 }
-
-func (ms *mockStrategy) Close() error {
-	ms.closed = true
-	return nil
-}
-
-// testTransport provides in-process unidirectional streams for peer tests.
-type testTransport struct {
-	streamSend chan []byte
-	streamRecv chan []byte
-	ctx        context.Context
-}
-
-func (t *testTransport) OpenUniStream(ctx context.Context) (ethp2p.SendStream, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	stream := &testStream{send: t.streamSend, recv: t.streamRecv, ctx: t.ctx}
-	if err := wire.WriteHeader(stream, Protocol); err != nil {
-		stream.CancelWrite(wire.Unspecified)
-		return nil, err
-	}
-	return stream, nil
-}
-
-func (*testTransport) Close(wire.Code) {}
-
-func (t *testTransport) AcceptUniStream(context.Context) (ethp2p.ReceiveStream, error) {
-	return &testStream{send: t.streamSend, recv: t.streamRecv, ctx: t.ctx}, nil
-}
-
-func (t *testTransport) Context() context.Context { return t.ctx }
-
-// testStream implements ethp2p.Stream for in-process broadcast testing.
-type testStream struct {
-	send   chan []byte
-	recv   chan []byte
-	ctx    context.Context
-	buf    []byte
-	closed bool
-}
-
-func (s *testStream) Read(p []byte) (int, error) {
-	if s.closed {
-		return 0, io.EOF
-	}
-	if len(s.buf) > 0 {
-		n := copy(p, s.buf)
-		s.buf = s.buf[n:]
-		return n, nil
-	}
-	select {
-	case data := <-s.recv:
-		n := copy(p, data)
-		if n < len(data) {
-			s.buf = data[n:]
-		}
-		return n, nil
-	case <-s.ctx.Done():
-		return 0, s.ctx.Err()
-	}
-}
-
-func (s *testStream) Write(p []byte) (int, error) {
-	if s.closed {
-		return 0, io.ErrClosedPipe
-	}
-	cp := bytes.Clone(p)
-	select {
-	case s.send <- cp:
-		return len(p), nil
-	case <-s.ctx.Done():
-		return 0, s.ctx.Err()
-	}
-}
-
-func (s *testStream) Close() error {
-	s.closed = true
-	return nil
-}
-
-func (s *testStream) CancelRead(wire.Code) {}
-
-func (s *testStream) CancelWrite(wire.Code) {}
-
-func (s *testStream) SetDeadline(t time.Time) error { return nil }
-
-func (s *testStream) SetReadDeadline(t time.Time) error { return nil }
-
-func (s *testStream) SetWriteDeadline(t time.Time) error { return nil }
+func (ms *mockStrategy) Close() error               { ms.closed = true; return nil }
 
 func capacityTake[T any](t *testing.T, ch <-chan T) T {
 	t.Helper()
@@ -554,24 +381,6 @@ func capacityTake[T any](t *testing.T, ch <-chan T) T {
 	}
 }
 
-// newFakeChunk builds a channelChunkStream with a fakeReceiveStream backed by
-// the given payload. Convenience helper for tests that need to send
-// inbound chunks through the channel inbox.
-func newFakeChunk(peer identity.PeerID, msgID MessageID, payload []byte) channelChunkStream {
-	return channelChunkStream{
-		peerID: peer,
-		frame: &bcastpb.Chunk_Header{
-			ObjectId:   string(msgID),
-			ChunkId:    append([]byte(nil), payload...),
-			DataLength: uint32(len(payload)),
-		},
-		stream: &fakeReceiveStream{bytes.NewReader(frame.Append(nil, dataFrame, payload))},
-	}
-}
-
-// newMockScheme returns a Scheme factory that creates mockStrategy
-// instances for both origin and relay sessions. The relay coder
-// decodes on first receive by default.
 func newMockScheme() Scheme[*testChunk, *testRouting] {
 	return newMockSchemeWithFactories(nil, nil)
 }
@@ -585,8 +394,7 @@ func newMockSchemeWithFactories(
 			if originHook != nil {
 				return originHook(msgID, payload)
 			}
-			ms := newMockStrategy()
-			return ms, []byte("mock-preamble"), nil
+			return newMockStrategy(), []byte("mock-preamble"), nil
 		},
 		NewRelay: func(msgID MessageID, preamble []byte) (Strategy[*testChunk, *testRouting], error) {
 			if relayHook != nil {
@@ -616,17 +424,13 @@ func testFrame(t *testing.T, typ frame.Type, msg proto.Message) []byte {
 	return frame.Append(nil, typ, raw)
 }
 
-func nextCtrlEvent(t *testing.T, state *ctrlOutState) peerCtrlEvent {
+func nextCtrlEvent(t *testing.T, out *outState) peerCtrlEvent {
 	t.Helper()
-	event, ok := state.next()
+	event, ok := out.nextCtrl()
 	if !ok {
 		t.Fatal("control state has no next event")
 	}
 	return event
-}
-
-func ctrlStateCounts(state *ctrlOutState) (channels, sessions int) {
-	return len(state.channels), len(state.sessions)
 }
 
 func newOpeningObserver() *openingObserver {
@@ -689,32 +493,17 @@ func requireViolation(t *testing.T, err error) {
 	}
 }
 
-// awaitHeld waits until the sole binding holds n openings read before its
-// handshake, so the test's HANDSHAKE stream is the last to be read.
+// awaitHeld waits until the engine's live peers hold n openings parked before
+// their handshake completes.
 func awaitHeld(t *testing.T, r *rawBroadcastPeer, n int) {
 	t.Helper()
 	for {
-		peersReply := make(chan []*PeerConn, 1)
-		if !r.engine.sendCmd(r.ctx.Done(), cmdInspectPeers{reply: peersReply}) {
-			t.Fatalf("binding did not hold %d openings", n)
-		}
-		var peers []*PeerConn
-		select {
-		case peers = <-peersReply:
-		case <-r.ctx.Done():
-			t.Fatalf("binding did not hold %d openings", n)
-		}
+		r.engine.mu.Lock()
+		peers := slices.Collect(maps.Keys(r.engine.livePeers))
+		r.engine.mu.Unlock()
 		count := 0
 		for _, p := range peers {
-			heldReply := make(chan int, 1)
-			if p.sendCmd(r.ctx.Done(), cmdInspectHeldCount{reply: heldReply}) {
-				select {
-				case c := <-heldReply:
-					count += c
-				case <-r.ctx.Done():
-					t.Fatalf("binding did not hold %d openings", n)
-				}
-			}
+			count += len(p.earlySem)
 		}
 		if count == n {
 			return
@@ -779,55 +568,13 @@ func requireCode(t *testing.T, got []uint64, want uint64) {
 }
 
 func newMockStrategy() *mockStrategy {
-	return &mockStrategy{
-		takeVerdict: VerdictAccepted,
-	}
+	return &mockStrategy{takeVerdict: VerdictAccepted}
 }
 
 func testPeer(peerID identity.PeerID) *PeerConn {
-	ctx, cancel := context.WithCancelCause(context.Background())
-	return &PeerConn{
-		id:     peerID,
-		handle: newHighCapTransport(ctx),
-		cmds:   make(chan peerCmd, peerInboxCap),
-		events: make(chan peerEvent, peerInboxCap),
-		ctx:    ctx,
-		cancel: cancel,
-	}
-}
-
-// startActorWriters starts PeerConn's cmd/event actor loop with ctrl and chunk
-// writers already handshook (skipping network handshake) for unit tests.
-func startActorWriters(t *testing.T, p *PeerConn, ctrlOut ethp2p.SendStream) <-chan struct{} {
-	t.Helper()
-	st := newPeerLoopState()
-	st.handshook = true
-	st.ctrlOut = ctrlOut
-	done := make(chan struct{})
-	p.done = done
-	p.wg.Go(func() { p.runCtrlWriter(ctrlOut, st.ctrlTx) })
-	p.wg.Go(func() { p.runChunkWriter(st.chunkTx) })
-	go func() {
-		defer close(done)
-		timer := time.NewTimer(time.Hour)
-		defer timer.Stop()
-		timer.Stop()
-		defer func() {
-			p.cancel(nil)
-			p.wg.Wait()
-		}()
-		for {
-			select {
-			case <-p.ctx.Done():
-				return
-			case cmd := <-p.cmds:
-				p.handleCmd(st, cmd)
-			case evt := <-p.events:
-				p.handleEvent(st, evt, func() {}, timer)
-			}
-		}
-	}()
-	return done
+	p := newPeerConn(nil, context.Background(), peerID, nil)
+	close(p.handshook)
+	return p
 }
 
 func newTestChannel(inbox chan channelEvent) *Channel[*testChunk, *testRouting] {
@@ -850,21 +597,4 @@ func newTestSession(strat *mockStrategy, inbox chan channelEvent) *session[*test
 func newTestSessionWithRole(strat *mockStrategy, inbox chan channelEvent, isOrigin bool) *session[*testChunk, *testRouting] {
 	tr := newTestChannel(inbox)
 	return tr.newSession("msg1", []byte("preamble"), isOrigin, strat)
-}
-
-func newHighCapTransport(ctx context.Context) *testTransport {
-	return &testTransport{
-		streamSend: make(chan []byte, 4096),
-		streamRecv: make(chan []byte, 4096),
-		ctx:        ctx,
-	}
-}
-
-// newTestBcastStreams returns a pair of streams suitable for use as ctrlOut/ctrlIn
-// in tests where no real control I/O is needed.
-func newTestBcastStreams(ctx context.Context) (ethp2p.SendStream, ethp2p.ReceiveStream) {
-	ch := make(chan []byte, 256)
-	out := &testStream{send: ch, recv: ch, ctx: ctx}
-	in := &testStream{send: ch, recv: ch, ctx: ctx}
-	return out, in
 }
