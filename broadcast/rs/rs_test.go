@@ -1278,3 +1278,142 @@ func TestRSPieceSizerRejectsBadHeaderBeforeBodyRead(t *testing.T) {
 		t.Fatal("missing FaultBadPieceProof for existing session")
 	}
 }
+
+func TestRSRelayCreditReleaseWakesIdlePeer(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	// Topology: origin -> relay -> {rejector (raw peer returning Redundant), receiver}.
+	// Relay has ForwardMultiplier = 1, k = 1, p = 0 (single shard).
+	// When rejector cancels the in-flight shard with Redundant, relay's credit drops
+	// from 1 back to 0 and MUST wake receiver even if receiver's outbound loop already
+	// went idle while ForwardMultiplier was saturated.
+	origin := newLiveNode(t)
+	relay := newLiveNode(t)
+	receiver := newLiveNode(t)
+
+	cfg := rs.Config{DataShards: 1, ParityShards: 0, ForwardMultiplier: 1}
+	scO, err := rs.NewScheme(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scR, err := rs.NewScheme(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scRecv, err := rs.NewScheme(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	admit := func(context.Context, broadcast.Offer) (time.Time, error) {
+		return time.Now().Add(30 * time.Second), nil
+	}
+	tOrigin, err := origin.eng.Join("credit-wake", broadcast.TopicConfig{Scheme: scO, Relay: broadcast.VerifiedCutThrough, Admit: admit})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tRelay, err := relay.eng.Join("credit-wake", broadcast.TopicConfig{Scheme: scR, Relay: broadcast.VerifiedCutThrough, Admit: admit})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tRecv, err := receiver.eng.Join("credit-wake", broadcast.TopicConfig{Scheme: scRecv, Relay: broadcast.VerifiedCutThrough, Admit: admit})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rawKey, err := identity.GenPrivKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawPC, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawEP, err := transport.NewEndpoint(rawKey, rawPC, transport.Interop())
+	if err != nil {
+		_ = rawPC.Close()
+		t.Fatal(err)
+	}
+	if err := rawEP.Start(); err != nil {
+		_ = rawEP.Close()
+		_ = rawPC.Close()
+		t.Fatal(err)
+	}
+	rawStack, err := ethp2p.NewStack(rawEP, ethp2p.Config{PrivKey: rawKey})
+	if err != nil {
+		_ = rawEP.Close()
+		_ = rawPC.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = rawStack.Close()
+		_ = rawEP.Close()
+		_ = rawPC.Close()
+	})
+	reg, err := rawStack.Register(broadcast.Protocol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawStack.Dial(ctx, relay.addr, relay.stack.PeerID()); err != nil {
+		t.Fatal(err)
+	}
+	rawPeer, err := reg.AcceptPeer(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrl, err := rawPeer.OpenUniStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ctrl.Write(frame.Append(wire.AppendHeader(nil, 0), 1, []byte("credit-wake"))); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := origin.stack.Dial(ctx, relay.addr, relay.stack.PeerID()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := relay.stack.Dial(ctx, receiver.addr, receiver.stack.PeerID()); err != nil {
+		t.Fatal(err)
+	}
+	waitPeers(t, ctx, tOrigin, 1)
+	waitPeers(t, ctx, tRelay, 3)
+	waitPeers(t, ctx, tRecv, 1)
+
+	// Reject every inbound data shard on rawPeer with broadcast.Redundant so its credit releases.
+	go func() {
+		for {
+			s, err := rawPeer.AcceptUniStream(ctx)
+			if err != nil {
+				return
+			}
+			kind, err := wire.ReadHeader(s)
+			if err != nil || kind == 0 {
+				continue
+			}
+			s.CancelRead(quic.StreamErrorCode(broadcast.Redundant.Wire()))
+		}
+	}()
+
+	// Publish several large-ish objects so at least some hit rawPeer first while ForwardMultiplier=1;
+	// every single one must reach receiver promptly without waiting for a subsequent publish.
+	for i := range 8 {
+		payload := make([]byte, 512<<10)
+		for j := range payload {
+			payload[j] = byte((j + i*31) & 0xff)
+		}
+		id := sha256.Sum256(payload)
+		if err := tOrigin.Publish(ctx, broadcast.Object{ID: id, Data: payload}, broadcast.PublishOptions{}); err != nil {
+			t.Fatalf("publish %d: %v", i, err)
+		}
+		d, err := tRecv.Receive(ctx)
+		if err != nil {
+			t.Fatalf("receiver missed object %d after relay credit release: %v", i, err)
+		}
+		if d.ID != id || !bytes.Equal(d.Data, payload) {
+			t.Fatalf("receiver object %d mismatch", i)
+		}
+		if err := d.Accept(); err != nil {
+			t.Fatalf("accept %d: %v", i, err)
+		}
+	}
+}

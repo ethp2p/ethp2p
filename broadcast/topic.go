@@ -396,6 +396,9 @@ func (t *Topic) onPeerLeave(key PeerKey) {
 	for _, sess := range t.sessions {
 		delete(sess.peerDone, key)
 		sess.schemeSess.Detach(key)
+		if sess.serveable {
+			t.wakeEligible(sess)
+		}
 	}
 }
 
@@ -592,7 +595,7 @@ func (t *Topic) onPieceVerified(sessID uint64, objID ObjectID, p *peer, piece Pi
 		sess.suppliers[fromID] = struct{}{}
 		if t.cfg.Relay == VerifiedCutThrough {
 			sess.serveable = true
-			t.wakeAllMembers()
+			t.wakeEligible(sess)
 		}
 	}
 	if decodable {
@@ -677,8 +680,14 @@ func (t *Topic) onSendDone(sessID uint64, objID ObjectID, toKey PeerKey, toID id
 			sess.peerDone[toKey] = true
 		}
 		sess.schemeSess.Sent(toKey, header, res)
-		if m := t.members[toKey]; m != nil && sess.serveable && !sess.peerDone[toKey] {
-			m.notifyTopicReady(t)
+		if sess.serveable {
+			if res.Outcome != SendWritten {
+				// Releasing an in-flight credit may unblock other peers whose
+				// outbound loops went idle while ForwardMultiplier was full.
+				t.wakeEligible(sess)
+			} else if m := t.members[toKey]; m != nil && !sess.peerDone[toKey] {
+				m.notifyTopicReady(t)
+			}
 		}
 	}
 }
@@ -855,6 +864,14 @@ func (t *Topic) markRetired(id ObjectID, exp time.Time) {
 func (t *Topic) wakeAllMembers() {
 	for _, m := range t.members {
 		m.notifyTopicReady(t)
+	}
+}
+
+func (t *Topic) wakeEligible(sess *objSession) {
+	for key, m := range t.members {
+		if !sess.peerDone[key] {
+			m.notifyTopicReady(t)
+		}
 	}
 }
 
