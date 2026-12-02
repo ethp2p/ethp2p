@@ -7,10 +7,10 @@ import (
 	"log/slog"
 	"net"
 	"sync"
+	"time"
 
 	"github.com/ethp2p/ethp2p"
 	"github.com/ethp2p/ethp2p/broadcast"
-	"github.com/ethp2p/ethp2p/broadcast/rs"
 	"github.com/ethp2p/ethp2p/identity"
 	"github.com/ethp2p/ethp2p/transport"
 	"github.com/ethp2p/ethp2p/wire"
@@ -34,8 +34,8 @@ type Node interface {
 	Close() error
 }
 
-// BroadcastNode owns a pure-ethp2p QUIC endpoint, stack, RS engine, channel,
-// message subscription, and Serve goroutines.
+// BroadcastNode owns a pure-ethp2p v2 QUIC endpoint, stack, broadcast engine,
+// joined topic, and Serve goroutines.
 //
 // Peer identity comes from the transport's authenticated handshake rather than
 // from the topology.
@@ -45,9 +45,8 @@ type BroadcastNode struct {
 	packet   net.PacketConn
 	stack    *ethp2p.Stack
 	engine   *broadcast.Engine
-
-	channel *broadcast.Channel[*rs.ChunkIdent, *rs.Bitmap]
-	recvCh  chan broadcast.FullMessage
+	topic    *broadcast.Topic
+	logger   *slog.Logger
 
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -58,7 +57,6 @@ type BroadcastNode struct {
 	baseSent  int // cumulative baseline for ResetBandwidthStats
 	baseRecv  int
 
-	ready       *peerReadyTracker
 	warmup      warmupTracker
 	warmupPeers map[identity.PeerID]*ethp2p.Peer
 	warmupCh    chan struct{}
@@ -72,37 +70,42 @@ func (n *BroadcastNode) Addr() net.Addr {
 	return n.packet.LocalAddr()
 }
 
-// Start satisfies Node; construction already starts the stack and Serve loops.
+// Start satisfies Node; construction already starts the endpoint and Serve loops.
 func (n *BroadcastNode) Start(context.Context) {}
 
 func (n *BroadcastNode) Close() error {
 	n.closeOnce.Do(func() {
 		n.cancel()
-		stackErr := n.stack.Close()
-		n.channel.Stop()
+		topicErr := n.topic.Close()
 		engineErr := n.engine.Close()
+		stackErr := n.stack.Close()
 		endpointErr := n.endpoint.Close()
 		packetErr := n.packet.Close()
 		n.wg.Wait()
-		n.closeErr = errors.Join(stackErr, engineErr, endpointErr, packetErr)
+		n.closeErr = errors.Join(topicErr, engineErr, stackErr, endpointErr, packetErr)
 	})
 	return n.closeErr
 }
 
 func (n *BroadcastNode) Publish(messageID string, data []byte) {
-	_ = n.channel.Publish(broadcast.MessageID(messageID), data)
+	id := objectIDFromMessageID(messageID)
+	err := n.topic.Publish(n.ctx, broadcast.Object{ID: id, Data: data}, broadcast.PublishOptions{
+		ServeUntil: time.Now().Add(defaultBroadcastServeTTL),
+	})
+	if err != nil && n.logger != nil {
+		n.logger.Error("failed to publish message", "message-id", messageID, "err", err)
+	}
 }
 
 func (n *BroadcastNode) Receive(ctx context.Context) (string, []byte, error) {
-	select {
-	case msg, ok := <-n.recvCh:
-		if !ok {
-			return "", nil, errors.New("subscription closed")
-		}
-		return string(msg.MessageID), msg.Data, nil
-	case <-ctx.Done():
-		return "", nil, ctx.Err()
+	d, err := n.topic.Receive(ctx)
+	if err != nil {
+		return "", nil, err
 	}
+	if err := d.Accept(); err != nil && !errors.Is(err, broadcast.ErrExpired) && !errors.Is(err, broadcast.ErrRetired) {
+		return "", nil, err
+	}
+	return messageIDFromObjectID(d.ID), d.Data, nil
 }
 
 func (n *BroadcastNode) DialPeer(ctx context.Context, p int, addr net.Addr) error {
@@ -110,14 +113,12 @@ func (n *BroadcastNode) DialPeer(ctx context.Context, p int, addr net.Addr) erro
 	if err != nil {
 		return err
 	}
-	return n.stack.Dial(ctx, rec)
+	_, err = ethp2p.DialRecord(ctx, n.stack, rec)
+	return err
 }
 
 func (n *BroadcastNode) AwaitReady(ctx context.Context, peers []int) error {
-	if n.ready == nil {
-		return nil
-	}
-	return n.ready.await(ctx, peers)
+	return awaitTopicPeers(ctx, n.topic, peers)
 }
 
 func (n *BroadcastNode) WarmupPeer(ctx context.Context, p int, byteCount int) error {
@@ -215,8 +216,8 @@ func (n *BroadcastNode) ResetBandwidthStats() (bytesSent, bytesReceived int) {
 
 func newParticipant(s Strategy, nodeNum int, conn net.PacketConn, logger *slog.Logger, obs broadcast.Observer, tw *TraceWriter) (Node, error) {
 	switch s.Name {
-	case "RS":
-		return newBroadcastNode(s.RS, conn, nodeNum, obs)
+	case "RS", "Whole":
+		return newBroadcastNode(s, conn, nodeNum, logger, obs)
 	case "gossipsub":
 		return NewGossipsubNode(conn, nodeNum, logger, tw)
 	default:
@@ -224,16 +225,25 @@ func newParticipant(s Strategy, nodeNum int, conn net.PacketConn, logger *slog.L
 	}
 }
 
-// newBroadcastNode builds a pure-ethp2p endpoint and stack, registers broadcast,
-// attaches and subscribes the RS channel, starts the stack and Serve loops.
+// newBroadcastNode builds a pure-ethp2p v2 endpoint and stack, creates the
+// broadcast engine, joins the configured topic, and starts Serve loops.
 // The returned node owns their shutdown and conn; on failure, the caller owns
 // conn.
 func newBroadcastNode(
-	cfg rs.Config,
+	s Strategy,
 	conn net.PacketConn,
 	nodeNum int,
+	logger *slog.Logger,
 	obs broadcast.Observer,
 ) (*BroadcastNode, error) {
+	scheme, err := s.BuildScheme()
+	if err != nil {
+		return nil, err
+	}
+	relayMode, err := s.ParseRelayMode()
+	if err != nil {
+		return nil, err
+	}
 	key, _, err := nodeIdentity(nodeNum)
 	if err != nil {
 		return nil, err
@@ -244,31 +254,31 @@ func newBroadcastNode(
 	}
 	ok := false
 	var (
-		stack   *ethp2p.Stack
-		engine  *broadcast.Engine
-		channel *broadcast.Channel[*rs.ChunkIdent, *rs.Bitmap]
+		stack  *ethp2p.Stack
+		engine *broadcast.Engine
+		topic  *broadcast.Topic
 	)
 	defer func() {
 		if ok {
 			return
 		}
-		if stack != nil {
-			_ = stack.Close()
-		}
-		if channel != nil {
-			channel.Stop()
+		if topic != nil {
+			_ = topic.Close()
 		}
 		if engine != nil {
 			_ = engine.Close()
 		}
+		if stack != nil {
+			_ = stack.Close()
+		}
 		_ = endpoint.Close()
 	}()
 
-	stack, err = ethp2p.NewStack(endpoint.Ethp2p(), ethp2p.Config{PrivKey: key})
+	stack, err = ethp2p.NewStack(endpoint, ethp2p.Config{PrivKey: key})
 	if err != nil {
 		return nil, err
 	}
-	bcastReg, err := stack.Register(broadcast.Protocol)
+	engine, err = broadcast.New(stack, broadcast.Limits{Observer: obs})
 	if err != nil {
 		return nil, err
 	}
@@ -276,27 +286,18 @@ func newBroadcastNode(
 	if err != nil {
 		return nil, err
 	}
-	if err := endpoint.Start(); err != nil {
-		return nil, err
-	}
-	if err := stack.Start(); err != nil {
-		return nil, err
-	}
-
-	ready := newPeerReadyTracker(broadcastChannelID)
-	if obs == nil {
-		obs = broadcast.NoOpObserver{}
-	}
-	obs = &readinessObserver{Observer: obs, ready: ready}
-
-	engine = broadcast.NewEngine(broadcast.EngineConfig{Observer: obs})
-	channel, err = broadcast.AttachChannel(engine, broadcastChannelID, rs.NewScheme(cfg))
+	topic, err = engine.Join(broadcastTopicID, broadcast.TopicConfig{
+		Scheme: scheme,
+		Relay:  relayMode,
+		Admit: func(context.Context, broadcast.Offer) (time.Time, error) {
+			return time.Now().Add(defaultBroadcastServeTTL), nil
+		},
+	})
 	if err != nil {
 		return nil, err
 	}
-	recvCh := make(chan broadcast.FullMessage, 64)
-	if err := channel.Subscribe(recvCh); err != nil {
-		return nil, fmt.Errorf("failed to subscribe: %w", err)
+	if err := endpoint.Start(); err != nil {
+		return nil, err
 	}
 	ok = true
 
@@ -307,16 +308,14 @@ func newBroadcastNode(
 		packet:      conn,
 		stack:       stack,
 		engine:      engine,
-		channel:     channel,
-		recvCh:      recvCh,
+		topic:       topic,
+		logger:      logger,
 		ctx:         ctx,
 		cancel:      cancel,
-		ready:       ready,
 		warmupPeers: make(map[identity.PeerID]*ethp2p.Peer),
 		warmupCh:    make(chan struct{}),
 	}
-	n.wg.Go(func() { _ = ethp2p.Serve(ctx, stack, nil) })
-	n.wg.Go(func() { _ = engine.Serve(ctx, bcastReg) })
+	n.wg.Go(func() { _ = ethp2p.Serve(ctx, stack, ethp2p.ServeOptions{}) })
 	n.wg.Go(func() { n.serveWarmup(ctx, warmupReg) })
 	return n, nil
 }

@@ -59,9 +59,9 @@ jobs:
         working-directory: compat/libp2p
         run: go test -race ./...
 
-      - name: Run sim trace tests
+      - name: Run sim unit and trace tests
         working-directory: sim
-        run: go test -race -run 'TestTraceWriter|TestTracingObserver|TestGossipsubTrace|TestBuildTraceHeaderOptions|TestNodeIdentity' ./...
+        run: go test -race -run 'TestTraceWriter|TestTracingObserver|TestGossipsubTrace|TestBuildTraceHeaderOptions|TestNodeIdentity|TestObserver|TestCollector|TestScenario|TestTypes' ./...
 
   sim-cli-python:
     runs-on: ubuntu-latest
@@ -84,9 +84,9 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Run RS simnet tests
+      - name: Run RS and Whole simnet tests
         working-directory: sim
-        run: go test -race -v -run 'TestNetwork/RS' ./...
+        run: go test -race -v -run 'TestNetwork/(RS|Whole)' ./...
 
   simnet-gossipsub:
     runs-on: ubuntu-latest

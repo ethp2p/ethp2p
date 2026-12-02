@@ -24,6 +24,14 @@ class StrategyConfigTests(unittest.TestCase):
             "RS-d16-p16-bm0-t100-n10-100000",
         )
 
+    def test_whole_strategy_and_relay_mode_are_supported(self) -> None:
+        strategy = StrategyConfig(name="Whole", relay_mode="AfterValidation")
+
+        self.assertEqual(
+            get_strategy_dir_name(strategy, num_nodes=10, msg_size=65_536),
+            "Whole-aftervalidation-n10-65536",
+        )
+
     def test_unsupported_strategy_name_is_rejected(self) -> None:
         with self.assertRaises(ValidationError):
             StrategyConfig(name="unsupported")  # type: ignore[arg-type]

@@ -8,6 +8,8 @@ import (
 	"log/slog"
 	"sync"
 	"time"
+
+	"github.com/ethp2p/ethp2p/broadcast"
 )
 
 // Scenario orchestrates simulation test scenarios.
@@ -179,7 +181,7 @@ func (s *Scenario) receiveMessages(ctx context.Context, nodeNum int, node Node) 
 	for range s.NumMessages {
 		messageID, _, err := node.Receive(ctx)
 		if err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, broadcast.ErrClosed) {
 				return
 			}
 			panic(err)

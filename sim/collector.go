@@ -4,8 +4,6 @@ import (
 	"context"
 	"log/slog"
 	"time"
-
-	"github.com/ethp2p/ethp2p/broadcast"
 )
 
 // NodeEvent represents a publish or receive event from a node.
@@ -27,12 +25,12 @@ type BandwidthEvent struct {
 
 // ScenarioStats holds collected publish/receive data from a simulation run.
 type ScenarioStats struct {
-	PublishedMessages map[broadcast.MessageID]struct{}
-	PublishedAt       map[broadcast.MessageID]time.Time
+	PublishedMessages map[string]struct{}
+	PublishedAt       map[string]time.Time
 
-	ReceivedMessages map[int]map[broadcast.MessageID]struct{}      // nodeNum → messageID
-	ReceivedAt       map[int]map[broadcast.MessageID]time.Time     // nodeNum → messageID → time
-	ReceivedLatency  map[int]map[broadcast.MessageID]time.Duration // nodeNum → messageID → latency from PublishedAt
+	ReceivedMessages map[int]map[string]struct{}      // nodeNum → messageID
+	ReceivedAt       map[int]map[string]time.Time     // nodeNum → messageID → time
+	ReceivedLatency  map[int]map[string]time.Duration // nodeNum → messageID → latency from PublishedAt
 
 	OriginBytesSent map[int]int // nodeNum → total bytes sent as origin
 	RelayBytesSent  map[int]int // nodeNum → total bytes sent as relay
@@ -80,25 +78,25 @@ type StatsCollector struct {
 
 func (c *StatsCollector) Run(ctx context.Context) ScenarioStats {
 	stats := ScenarioStats{
-		PublishedMessages: make(map[broadcast.MessageID]struct{}),
-		PublishedAt:       make(map[broadcast.MessageID]time.Time),
-		ReceivedMessages:  make(map[int]map[broadcast.MessageID]struct{}),
-		ReceivedAt:        make(map[int]map[broadcast.MessageID]time.Time),
-		ReceivedLatency:   make(map[int]map[broadcast.MessageID]time.Duration),
+		PublishedMessages: make(map[string]struct{}),
+		PublishedAt:       make(map[string]time.Time),
+		ReceivedMessages:  make(map[int]map[string]struct{}),
+		ReceivedAt:        make(map[int]map[string]time.Time),
+		ReceivedLatency:   make(map[int]map[string]time.Duration),
 	}
 	for {
 		select {
 		case <-ctx.Done():
 			return stats
 		case ev := <-c.published:
-			stats.PublishedMessages[broadcast.MessageID(ev.MessageID)] = struct{}{}
-			stats.PublishedAt[broadcast.MessageID(ev.MessageID)] = ev.At
+			stats.PublishedMessages[ev.MessageID] = struct{}{}
+			stats.PublishedAt[ev.MessageID] = ev.At
 		case ev := <-c.received:
-			mid := broadcast.MessageID(ev.MessageID)
+			mid := ev.MessageID
 			if _, ok := stats.ReceivedMessages[ev.NodeNum]; !ok {
-				stats.ReceivedMessages[ev.NodeNum] = make(map[broadcast.MessageID]struct{})
-				stats.ReceivedAt[ev.NodeNum] = make(map[broadcast.MessageID]time.Time)
-				stats.ReceivedLatency[ev.NodeNum] = make(map[broadcast.MessageID]time.Duration)
+				stats.ReceivedMessages[ev.NodeNum] = make(map[string]struct{})
+				stats.ReceivedAt[ev.NodeNum] = make(map[string]time.Time)
+				stats.ReceivedLatency[ev.NodeNum] = make(map[string]time.Duration)
 			}
 			stats.ReceivedMessages[ev.NodeNum][mid] = struct{}{}
 			stats.ReceivedAt[ev.NodeNum][mid] = ev.At

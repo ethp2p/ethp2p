@@ -18,7 +18,10 @@ class SimulationConfig(BaseModel):
 
 class StrategyConfig(BaseModel):
     """Strategy-specific configuration."""
-    name: Literal["RS", "gossipsub"]
+    name: Literal["RS", "Whole", "gossipsub"]
+
+    # Relay mode for ethp2p broadcast strategies (RS / Whole)
+    relay_mode: Literal["AfterValidation", "VerifiedCutThrough"] | None = None
 
     # RS options
     data_shards: int = 16
@@ -44,6 +47,7 @@ class WorkloadConfig(BaseModel):
     message_size: int = 100_000
     publish_wait_seconds: float = 10.0
     stop_time_minutes: float = 30.0
+    warmup: Literal["auto", "off"] | None = None
 
 
 class TopologyGenerate(BaseModel):
@@ -101,9 +105,12 @@ def get_strategy_dir_name(strat: StrategyConfig, num_nodes: int, msg_size: int) 
     if strat.name == "RS" and strat.chunk_len is not None:
         parts.append(f"cl{strat.chunk_len}")
 
-    if strat.name != "gossipsub":
+    if strat.name == "RS":
         parts.append(f"bm{int(not strat.disable_bitmap)}")
         parts.append(f"t{strat.bitmap_threshold}")
+
+    if strat.relay_mode is not None:
+        parts.append(strat.relay_mode.lower())
 
     parts.append(f"n{num_nodes}")
     parts.append(str(msg_size))

@@ -3,48 +3,13 @@ package sim
 import (
 	"context"
 	"fmt"
-	"sync"
 	"time"
 
 	"github.com/ethp2p/ethp2p/broadcast"
 	"github.com/ethp2p/ethp2p/identity"
 )
 
-type readinessObserver struct {
-	broadcast.Observer
-	ready *peerReadyTracker
-}
-
-func (o *readinessObserver) OnPeerSubscribed(peerID identity.PeerID, channelID broadcast.ChannelID) {
-	o.Observer.OnPeerSubscribed(peerID, channelID)
-	if o.ready != nil {
-		o.ready.mark(peerID, channelID)
-	}
-}
-
-type peerReadyTracker struct {
-	channelID broadcast.ChannelID
-	mu        sync.Mutex
-	peers     map[identity.PeerID]struct{}
-}
-
-func newPeerReadyTracker(channelID broadcast.ChannelID) *peerReadyTracker {
-	return &peerReadyTracker{
-		channelID: channelID,
-		peers:     make(map[identity.PeerID]struct{}),
-	}
-}
-
-func (t *peerReadyTracker) mark(peerID identity.PeerID, channelID broadcast.ChannelID) {
-	if channelID != t.channelID {
-		return
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.peers[peerID] = struct{}{}
-}
-
-func (t *peerReadyTracker) await(ctx context.Context, peers []int) error {
+func awaitTopicPeers(ctx context.Context, topic *broadcast.Topic, peers []int) error {
 	expected := make(map[identity.PeerID]struct{}, len(peers))
 	for _, p := range peers {
 		_, pid, err := nodeIdentity(p)
@@ -60,7 +25,7 @@ func (t *peerReadyTracker) await(ctx context.Context, peers []int) error {
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		if t.has(expected) {
+		if hasAllTopicPeers(topic.Peers(), expected) {
 			return nil
 		}
 		select {
@@ -71,11 +36,16 @@ func (t *peerReadyTracker) await(ctx context.Context, peers []int) error {
 	}
 }
 
-func (t *peerReadyTracker) has(expected map[identity.PeerID]struct{}) bool {
-	t.mu.Lock()
-	defer t.mu.Unlock()
+func hasAllTopicPeers(got []identity.PeerID, expected map[identity.PeerID]struct{}) bool {
+	if len(got) < len(expected) {
+		return false
+	}
+	seen := make(map[identity.PeerID]struct{}, len(got))
+	for _, p := range got {
+		seen[p] = struct{}{}
+	}
 	for p := range expected {
-		if _, ok := t.peers[p]; !ok {
+		if _, ok := seen[p]; !ok {
 			return false
 		}
 	}

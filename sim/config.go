@@ -1,6 +1,7 @@
 package sim
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -10,12 +11,14 @@ import (
 
 	"github.com/ethp2p/ethp2p/broadcast"
 	"github.com/ethp2p/ethp2p/broadcast/rs"
+	"github.com/ethp2p/ethp2p/broadcast/whole"
 	"gopkg.in/yaml.v3"
 )
 
 const (
-	broadcastChannelID = broadcast.ChannelID("broadcast")
-	autoWarmupDrain    = 10 * time.Second
+	broadcastTopicID         = broadcast.TopicID("broadcast")
+	defaultBroadcastServeTTL = 2 * time.Minute
+	autoWarmupDrain          = 10 * time.Second
 )
 
 // RunConfig is the unified YAML configuration for a simulation run.
@@ -42,9 +45,77 @@ type TopologyGenerate struct {
 	SuperNodeFraction float64 `yaml:"super_node_fraction"`
 }
 
+// Strategy selects the broadcast strategy ("RS", "Whole", or "gossipsub") and
+// its coding and relay parameters.
 type Strategy struct {
-	Name string    `yaml:"name"`
-	RS   rs.Config `yaml:",inline"`
+	Name              string `yaml:"name" json:"name"`
+	RelayMode         string `yaml:"relay_mode,omitempty" json:"relay_mode,omitempty"`
+	DataShards        int    `yaml:"data_shards,omitempty" json:"data_shards,omitempty"`
+	ParityShards      int    `yaml:"parity_shards,omitempty" json:"parity_shards,omitempty"`
+	ForwardMultiplier int    `yaml:"forward_multiplier,omitempty" json:"forward_multiplier,omitempty"`
+}
+
+// RSConfig resolves RS coding parameters, applying defaults for omitted fields.
+func (s Strategy) RSConfig() rs.Config {
+	def := rs.DefaultConfig()
+	cfg := rs.Config{
+		DataShards:        s.DataShards,
+		ParityShards:      s.ParityShards,
+		ForwardMultiplier: cmp.Or(s.ForwardMultiplier, def.ForwardMultiplier),
+	}
+	if cfg.DataShards == 0 && cfg.ParityShards == 0 {
+		cfg.DataShards = def.DataShards
+		cfg.ParityShards = def.ParityShards
+	}
+	return cfg
+}
+
+// ParseRelayMode resolves the configured relay mode for ethp2p broadcast
+// strategies. RS defaults to VerifiedCutThrough; Whole defaults to AfterValidation.
+func (s Strategy) ParseRelayMode() (broadcast.RelayMode, error) {
+	switch s.RelayMode {
+	case "":
+		if s.Name == "Whole" {
+			return broadcast.AfterValidation, nil
+		}
+		return broadcast.VerifiedCutThrough, nil
+	case "AfterValidation", "after_validation":
+		return broadcast.AfterValidation, nil
+	case "VerifiedCutThrough", "verified_cut_through":
+		return broadcast.VerifiedCutThrough, nil
+	default:
+		return 0, fmt.Errorf("unknown relay_mode: %s", s.RelayMode)
+	}
+}
+
+// BuildScheme constructs the v2 broadcast.Scheme for s.
+func (s Strategy) BuildScheme() (broadcast.Scheme, error) {
+	switch s.Name {
+	case "RS":
+		return rs.NewScheme(s.RSConfig())
+	case "Whole":
+		return whole.NewScheme(), nil
+	default:
+		return nil, fmt.Errorf("strategy %q does not use a broadcast scheme", s.Name)
+	}
+}
+
+// Validate checks that s names a supported strategy with valid parameters.
+func (s Strategy) Validate() error {
+	switch s.Name {
+	case "RS", "Whole":
+		if _, err := s.ParseRelayMode(); err != nil {
+			return err
+		}
+		if _, err := s.BuildScheme(); err != nil {
+			return fmt.Errorf("invalid %s strategy config: %w", s.Name, err)
+		}
+		return nil
+	case "gossipsub":
+		return nil
+	default:
+		return fmt.Errorf("unknown strategy: %s", s.Name)
+	}
 }
 
 // SimulationConfig holds runtime/infrastructure settings.
@@ -94,18 +165,12 @@ func LoadRunConfig(path string) (*RunConfig, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read config: %w", err)
 	}
-	rc := RunConfig{Strategy: Strategy{RS: rs.DefaultConfig()}}
+	var rc RunConfig
 	if err := yaml.Unmarshal(data, &rc); err != nil {
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
-	switch rc.Strategy.Name {
-	case "RS":
-		if err := rc.Strategy.RS.Validate(); err != nil {
-			return nil, fmt.Errorf("invalid RS strategy config: %w", err)
-		}
-	case "gossipsub":
-	default:
-		return nil, fmt.Errorf("unknown strategy: %s", rc.Strategy.Name)
+	if err := rc.Strategy.Validate(); err != nil {
+		return nil, err
 	}
 	return &rc, nil
 }
@@ -143,7 +208,7 @@ func (rc *RunConfig) BuildTraceHeaderOptions(topo Topology) (TraceHeaderOptions,
 			}
 			opts.PeerIDs[i] = pid.String()
 		}
-	case "RS":
+	case "RS", "Whole":
 		opts.DecoderName = "ethp2p"
 		// ethp2p peer IDs are transport identities, not node numbers, so the
 		// header must carry the mapping for consumers to resolve events to nodes.

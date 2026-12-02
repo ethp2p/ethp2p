@@ -8,83 +8,90 @@ import (
 )
 
 type sessionKey struct {
-	channelID broadcast.ChannelID
-	messageID broadcast.MessageID
+	topicID  broadcast.TopicID
+	objectID broadcast.ObjectID
 }
 
-// ChunkStats holds per-node chunk reception verdict counts.
+type roleBytes struct {
+	origin int
+	relay  int
+}
+
+// ChunkStats holds per-node piece reception verdict counts.
 type ChunkStats struct {
 	Accepted  int
 	Redundant int
-	Decoding  int
-	Surplus   int
+	Invalid   int
 }
 
-// Observer tracks bytes sent bucketed by session role (origin vs relay) and
-// chunk reception verdicts, scoped per message. Embed NoOpObserver for methods
-// we don't override.
+// Observer implements broadcast.Observer, tracking bytes sent bucketed by
+// session role (origin vs relay) and piece reception verdicts, scoped per object.
 type Observer struct {
-	broadcast.NoOpObserver
-
-	mu                sync.RWMutex
-	roles             map[sessionKey]broadcast.SessionRole
-	sent              map[broadcast.SessionRole]int
-	sentByMessage     map[broadcast.MessageID]map[broadcast.SessionRole]int
-	verdictsByMessage map[broadcast.MessageID][5]int // indexed by Verdict iota
+	mu               sync.RWMutex
+	origins          map[sessionKey]bool
+	originSent       int
+	relaySent        int
+	sentByObject     map[broadcast.ObjectID]roleBytes
+	verdictsByObject map[broadcast.ObjectID][3]int // indexed by Verdict iota
 }
+
+var _ broadcast.Observer = (*Observer)(nil)
 
 func NewObserver() *Observer {
 	return &Observer{
-		roles:             make(map[sessionKey]broadcast.SessionRole),
-		sent:              make(map[broadcast.SessionRole]int),
-		sentByMessage:     make(map[broadcast.MessageID]map[broadcast.SessionRole]int),
-		verdictsByMessage: make(map[broadcast.MessageID][5]int),
+		origins:          make(map[sessionKey]bool),
+		sentByObject:     make(map[broadcast.ObjectID]roleBytes),
+		verdictsByObject: make(map[broadcast.ObjectID][3]int),
 	}
 }
 
-func (o *Observer) OnSessionStarted(channelID broadcast.ChannelID, messageID broadcast.MessageID, role broadcast.SessionRole) {
+func (o *Observer) OnPublish(topic broadcast.TopicID, id broadcast.ObjectID, _ int) {
 	o.mu.Lock()
-	o.roles[sessionKey{channelID, messageID}] = role
+	o.origins[sessionKey{topic, id}] = true
 	o.mu.Unlock()
 }
 
-func (o *Observer) OnChunkSent(_ identity.PeerID, channelID broadcast.ChannelID, messageID broadcast.MessageID, bytesSent int) {
+func (o *Observer) OnPieceSent(topic broadcast.TopicID, id broadcast.ObjectID, _ identity.PeerID, _ broadcast.SendOutcome, bytes int) {
 	o.mu.Lock()
-	role := o.roles[sessionKey{channelID, messageID}]
-	o.sent[role] += bytesSent
-	byRole := o.sentByMessage[messageID]
-	if byRole == nil {
-		byRole = make(map[broadcast.SessionRole]int)
-		o.sentByMessage[messageID] = byRole
+	isOrigin := o.origins[sessionKey{topic, id}]
+	rb := o.sentByObject[id]
+	if isOrigin {
+		o.originSent += bytes
+		rb.origin += bytes
+	} else {
+		o.relaySent += bytes
+		rb.relay += bytes
 	}
-	byRole[role] += bytesSent
+	o.sentByObject[id] = rb
 	o.mu.Unlock()
 }
 
-func (o *Observer) OnChunkRcvd(_ identity.PeerID, _ broadcast.ChannelID, messageID broadcast.MessageID, verdict broadcast.Verdict) {
+func (o *Observer) OnPieceRecv(_ broadcast.TopicID, id broadcast.ObjectID, _ identity.PeerID, verdict broadcast.Verdict, _ int) {
 	o.mu.Lock()
-	if int(verdict) < len([5]int{}) {
-		verdicts := o.verdictsByMessage[messageID]
+	if int(verdict) < len([3]int{}) {
+		verdicts := o.verdictsByObject[id]
 		verdicts[verdict]++
-		o.verdictsByMessage[messageID] = verdicts
+		o.verdictsByObject[id] = verdicts
 	}
 	o.mu.Unlock()
 }
 
-// Stats returns total bytes sent as origin and as relay.
+func (o *Observer) OnDecoded(_ broadcast.TopicID, _ broadcast.ObjectID, _ int) {}
+
+// Stats returns total payload bytes sent as origin and as relay.
 func (o *Observer) Stats() (originSent, relaySent int) {
 	o.mu.RLock()
 	defer o.mu.RUnlock()
-	return o.sent[broadcast.SessionRoleOrigin], o.sent[broadcast.SessionRoleRelay]
+	return o.originSent, o.relaySent
 }
 
-// Chunks returns chunk reception verdict counts aggregated across messages.
+// Chunks returns piece reception verdict counts aggregated across objects.
 func (o *Observer) Chunks() ChunkStats {
 	o.mu.RLock()
 	defer o.mu.RUnlock()
-	var verdicts [5]int
-	for _, msgVerdicts := range o.verdictsByMessage {
-		for i, count := range msgVerdicts {
+	var verdicts [3]int
+	for _, objVerdicts := range o.verdictsByObject {
+		for i, count := range objVerdicts {
 			verdicts[i] += count
 		}
 	}
@@ -102,46 +109,50 @@ type ObserverSnapshot struct {
 func (o *Observer) Reset() ObserverSnapshot {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	var verdicts [5]int
-	for _, msgVerdicts := range o.verdictsByMessage {
-		for i, count := range msgVerdicts {
+	var verdicts [3]int
+	for _, objVerdicts := range o.verdictsByObject {
+		for i, count := range objVerdicts {
 			verdicts[i] += count
 		}
 	}
 	snap := ObserverSnapshot{
 		Chunks:     chunkStatsFromVerdicts(verdicts),
-		OriginSent: o.sent[broadcast.SessionRoleOrigin],
-		RelaySent:  o.sent[broadcast.SessionRoleRelay],
+		OriginSent: o.originSent,
+		RelaySent:  o.relaySent,
 	}
-	clear(o.verdictsByMessage)
-	clear(o.sentByMessage)
-	o.sent[broadcast.SessionRoleOrigin] = 0
-	o.sent[broadcast.SessionRoleRelay] = 0
+	clear(o.verdictsByObject)
+	clear(o.sentByObject)
+	o.originSent = 0
+	o.relaySent = 0
 	return snap
 }
 
-// ResetMessage snapshots and zeros counters for one message.
-func (o *Observer) ResetMessage(messageID broadcast.MessageID) ObserverSnapshot {
+// ResetObject snapshots and zeros counters for one broadcast object.
+func (o *Observer) ResetObject(id broadcast.ObjectID) ObserverSnapshot {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	byRole := o.sentByMessage[messageID]
+	rb := o.sentByObject[id]
 	snap := ObserverSnapshot{
-		Chunks:     chunkStatsFromVerdicts(o.verdictsByMessage[messageID]),
-		OriginSent: byRole[broadcast.SessionRoleOrigin],
-		RelaySent:  byRole[broadcast.SessionRoleRelay],
+		Chunks:     chunkStatsFromVerdicts(o.verdictsByObject[id]),
+		OriginSent: rb.origin,
+		RelaySent:  rb.relay,
 	}
-	delete(o.verdictsByMessage, messageID)
-	delete(o.sentByMessage, messageID)
-	o.sent[broadcast.SessionRoleOrigin] -= snap.OriginSent
-	o.sent[broadcast.SessionRoleRelay] -= snap.RelaySent
+	delete(o.verdictsByObject, id)
+	delete(o.sentByObject, id)
+	o.originSent -= snap.OriginSent
+	o.relaySent -= snap.RelaySent
 	return snap
 }
 
-func chunkStatsFromVerdicts(verdicts [5]int) ChunkStats {
+// ResetMessage snapshots and zeros counters for one simulation message ID.
+func (o *Observer) ResetMessage(messageID string) ObserverSnapshot {
+	return o.ResetObject(objectIDFromMessageID(messageID))
+}
+
+func chunkStatsFromVerdicts(verdicts [3]int) ChunkStats {
 	return ChunkStats{
 		Accepted:  verdicts[broadcast.VerdictAccepted],
 		Redundant: verdicts[broadcast.VerdictRedundant],
-		Decoding:  verdicts[broadcast.VerdictDecoding],
-		Surplus:   verdicts[broadcast.VerdictSurplus],
+		Invalid:   verdicts[broadcast.VerdictInvalid],
 	}
 }

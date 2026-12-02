@@ -54,6 +54,15 @@ func TestAutoWarmupBytesClampsToMessageSize(t *testing.T) {
 	}
 }
 
+func TestTypesMessageObjectIDRoundTrip(t *testing.T) {
+	for _, msgID := range []string{"msg-0", "msg-42", "msg-999999"} {
+		objID := objectIDFromMessageID(msgID)
+		if got := messageIDFromObjectID(objID); got != msgID {
+			t.Fatalf("messageIDFromObjectID(objectIDFromMessageID(%q)) = %q", msgID, got)
+		}
+	}
+}
+
 func assertIntsEqual(t *testing.T, got, want []int) {
 	t.Helper()
 	if !slices.Equal(got, want) {
