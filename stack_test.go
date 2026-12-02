@@ -1741,3 +1741,134 @@ func mustClientTLSConfig(t *testing.T, key *identity.PrivKey, _ identity.PeerID)
 		NextProtos:             []string{transport.AlpnLibp2p},
 	}
 }
+
+func waitUntil(t *testing.T, ctx context.Context, pred func() bool) {
+	t.Helper()
+	for !pred() {
+		if ctx.Err() != nil {
+			t.Fatalf("condition not met before context done: %v", ctx.Err())
+		}
+		runtime.Gosched()
+	}
+}
+
+func TestPerRouteStreamQueueBoundedAndIdleRegPurgesRetired(t *testing.T) {
+	ctx := testCtx(t)
+	srv := newTestStack(t, transport.Interop(), Config{}, false)
+	cli := newTestStack(t, transport.Interop(), Config{}, false)
+	srvReg := mustRegister(t, srv.st, 1)
+	cliReg := mustRegister(t, cli.st, 1)
+
+	// 1. Connect, disconnect, reconnect while srvReg is idle: retired Peer MUST be purged.
+	for range 3 {
+		accErr := make(chan error, 1)
+		go func() { _, err := srv.st.Accept(ctx, nil); accErr <- err }()
+		info, err := cli.st.Dial(ctx, srv.addr, srv.st.PeerID())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := <-accErr; err != nil {
+			t.Fatal(err)
+		}
+		if !cli.st.Disconnect(srv.st.PeerID(), info.Conn) {
+			t.Fatal("disconnect failed")
+		}
+		waitUntil(t, ctx, func() bool { return len(srv.st.Peers()) == 0 })
+	}
+
+	// Final live connection: idle srvReg must deliver ONLY this live peer (not 3 dead ones).
+	accErr := make(chan error, 1)
+	go func() { _, err := srv.st.Accept(ctx, nil); accErr <- err }()
+	if _, err := cli.st.Dial(ctx, srv.addr, srv.st.PeerID()); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-accErr; err != nil {
+		t.Fatal(err)
+	}
+	cliPeer, err := cliReg.AcceptPeer(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvPeer, err := srvReg.AcceptPeer(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if srvPeer.Context().Err() != nil {
+		t.Fatal("srvReg delivered a retired closed Peer instead of the live Peer")
+	}
+
+	// 2. Flood more than maxQueuedUniStreams empty header+FIN uni streams while srvPeer is idle.
+	// Dispatcher MUST bound the per-route queue rather than growing unboundedly.
+	for range maxQueuedUniStreams + 64 {
+		s, err := cliPeer.OpenUniStream(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = s.Close()
+	}
+	waitUntil(t, ctx, func() bool { return srvPeer.uniQ.droppedCount() > 0 })
+}
+
+func TestAdmissionCancelsOnCandidateDisconnectAndDialEnforcesMaxPeers(t *testing.T) {
+	ctx := testCtx(t)
+	srv := newTestStack(t, transport.Interop(), Config{}, false)
+	c1 := newTestStack(t, transport.Interop(), Config{}, false)
+	c2 := newTestStack(t, transport.Interop(), Config{}, false)
+	mustRegister(t, srv.st, 1)
+	mustRegister(t, c1.st, 1)
+	mustRegister(t, c2.st, 1)
+
+	// 1. Candidate disconnects while Admit is waiting -> Admit ctx cancels promptly.
+	admitEntered := make(chan struct{})
+	admitCancelled := make(chan error, 1)
+	accDone := make(chan error, 1)
+	go func() {
+		_, err := srv.st.Accept(ctx, func(aCtx context.Context, _ Candidate) error {
+			close(admitEntered)
+			<-aCtx.Done()
+			admitCancelled <- aCtx.Err()
+			return aCtx.Err()
+		})
+		accDone <- err
+	}()
+	dialDone := make(chan error, 1)
+	go func() {
+		_, err := c1.st.Dial(ctx, srv.addr, srv.st.PeerID())
+		dialDone <- err
+	}()
+	<-admitEntered
+	_ = c1.ep.Close()
+	if err := <-admitCancelled; err == nil {
+		t.Fatal("expected Admit context to cancel on candidate disconnect")
+	}
+	if ctx.Err() != nil {
+		t.Fatalf("outer test ctx expired before candidate disconnect cancelled Admit: %v", ctx.Err())
+	}
+	<-accDone
+	<-dialDone
+
+	// 2. Active Serve(MaxPeers: 1) also bounds explicit Stack.Dial for a 2nd distinct peer.
+	c3 := newTestStack(t, transport.Interop(), Config{}, false)
+	mustRegister(t, c3.st, 1)
+	serveCtx, cancelServe := context.WithCancel(ctx)
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- Serve(serveCtx, srv.st, ServeOptions{MaxPeers: 1})
+	}()
+	if _, err := c2.st.Dial(ctx, srv.addr, srv.st.PeerID()); err != nil {
+		t.Fatalf("first peer dial: %v", err)
+	}
+	waitUntil(t, ctx, func() bool { return len(srv.st.Peers()) == 1 })
+
+	accC3 := make(chan error, 1)
+	go func() { _, err := c3.st.Accept(ctx, nil); accC3 <- err }()
+	if _, err := srv.st.Dial(ctx, c3.addr, c3.st.PeerID()); err == nil {
+		t.Fatal("expected srv.st.Dial to refuse 2nd distinct peer while MaxPeers=1")
+	}
+	<-accC3
+	if got := len(srv.st.Peers()); got != 1 {
+		t.Fatalf("srv.st.Peers() = %d, want 1", got)
+	}
+	cancelServe()
+	<-serveDone
+}

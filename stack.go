@@ -218,7 +218,7 @@ func (s *Stack) Accept(ctx context.Context, admit Admission) (PeerInfo, error) {
 	if err != nil {
 		return PeerInfo{}, s.opErr(ctx, err)
 	}
-	return s.handshakeAndCommit(acceptCtx, ctx, conn, protos, admit, false)
+	return s.handshakeAndCommit(acceptCtx, ctx, conn, protos, admit, true)
 }
 
 // Disconnect closes id's active connection if and only if its [ConnID] matches conn.
@@ -229,7 +229,7 @@ func (s *Stack) Disconnect(id identity.PeerID, conn ConnID) bool {
 		s.mu.Unlock()
 		return false
 	}
-	uni, bidi := s.retireLocked(pc, wrapPeerCause(&transport.ConnClosedError{Code: wire.Closing}))
+	uni, bidi := s.retireLocked(pc, wrapPeerCause(&transport.ConnClosedError{Code: wire.Closing}), true)
 	s.mu.Unlock()
 
 	resetQueuedStreams(uni, bidi, wire.Closing)
@@ -286,7 +286,7 @@ func (s *Stack) Close() error {
 	var uni []*quic.ReceiveStream
 	var bidi []*quic.Stream
 	for _, pc := range s.peers {
-		u, b := s.retireLocked(pc, cause)
+		u, b := s.retireLocked(pc, cause, false)
 		uni, bidi = append(uni, u...), append(bidi, b...)
 		conns = append(conns, pc)
 	}
@@ -318,13 +318,20 @@ func (s *Stack) activate() ([]wire.Protocol, error) {
 	return s.protocols, nil
 }
 
-func (s *Stack) retireLocked(pc *peerConn, cause error) ([]*quic.ReceiveStream, []*quic.Stream) {
+func (s *Stack) retireLocked(pc *peerConn, cause error, updateCap bool) ([]*quic.ReceiveStream, []*quic.Stream) {
 	if s.peers[pc.peerID] == pc {
 		sent, recv := pc.conn.Traffic()
 		s.closedSent += sent
 		s.closedReceived += recv
 		delete(s.peers, pc.peerID)
-		s.updateCapacityLocked()
+		if updateCap {
+			s.updateCapacityLocked()
+		}
+	}
+	for _, p := range pc.handles {
+		if reg := s.regs[p.proto]; reg != nil {
+			reg.peers.removeFunc(func(queued *Peer) bool { return queued == p })
+		}
 	}
 	return pc.closeRoutes(cause)
 }

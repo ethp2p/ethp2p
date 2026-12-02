@@ -464,7 +464,10 @@
 
 ## 5. Reproducibility
 
+The full Phase 1 benchmark harness (running on the frozen `v1-baseline` tree with `quic-go v0.62.0`) is tagged at `phase1-bakeoff` (`1ea15a1e6d035211eb6e467cbf68be63d6c322bb`). Note: the frozen v1 legacy candidate keeps v1's single `runChunkWriter` goroutine per peer (capped at 8 in-flight allocations) rather than rewriting v1's outbound engine; Phase 3 verification re-benchmarks the production v2 `broadcast` implementation on `quic-go v0.64.1` (including paired RFC 9218 `SetPriority(urgency, false)` vs default checks and a 100-node Shadow run).
+
 ```bash
+git checkout phase1-bakeoff
 cd sim
 # Regenerate BAKEOFF.md (sequential for isolated per-cell peak heap)
 go test -v -count=1 -run TestBakeoffMatrix . -bakeoff.write-report

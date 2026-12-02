@@ -176,6 +176,5 @@ func authenticateCert(rawCerts [][]byte, allowAnyLibp2p bool) (*identity.PubKey,
 		pid = append(pid, binding.PubKey...)
 		return nil, identity.PeerID(pid), nil
 	}
-	// RSA/ECDSA legacy libp2p keys are verified downstream by go-libp2p's listener.
-	return nil, "", nil
+	return nil, "", fmt.Errorf("unmarshal identity key: %w", err)
 }

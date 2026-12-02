@@ -36,7 +36,7 @@ func (s *Stack) Dial(ctx context.Context, addr netip.AddrPort, expected identity
 	if err != nil {
 		return PeerInfo{}, s.opErr(ctx, err)
 	}
-	return s.handshakeAndCommit(dialCtx, ctx, conn, protos, nil, false)
+	return s.handshakeAndCommit(dialCtx, ctx, conn, protos, nil, true)
 }
 
 // DialRecord dials rec with per-peer single-flight coalescing on s. If the peer

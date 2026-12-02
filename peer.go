@@ -39,13 +39,18 @@ type Peer struct {
 	dgrams *waitQueue[[]byte]
 }
 
+const (
+	maxQueuedUniStreams  = 256
+	maxQueuedBidiStreams = 64
+)
+
 func newPeer(pc *peerConn, proto wire.Protocol) *Peer {
 	ctx, cancel := context.WithCancelCause(context.Background())
 	return &Peer{
 		pc: pc, proto: proto, header: wire.AppendHeader(nil, proto),
 		ctx: ctx, cancel: cancel,
-		uniQ:   newWaitQueue[*quic.ReceiveStream](0),
-		bidiQ:  newWaitQueue[*quic.Stream](0),
+		uniQ:   newWaitQueue[*quic.ReceiveStream](maxQueuedUniStreams),
+		bidiQ:  newWaitQueue[*quic.Stream](maxQueuedBidiStreams),
 		dgrams: newWaitQueue[[]byte](datagramRingSize),
 	}
 }
@@ -245,6 +250,24 @@ func (q *waitQueue[T]) pop(ctx, ownerCtx context.Context, closedErr func() error
 			return zero, ctx.Err()
 		}
 	}
+}
+
+func (q *waitQueue[T]) removeFunc(match func(T) bool) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	var zero T
+	for i, item := range q.items {
+		if match(item) {
+			copy(q.items[i:], q.items[i+1:])
+			q.items[len(q.items)-1] = zero
+			q.items = q.items[:len(q.items)-1]
+			if len(q.items) == 0 {
+				q.items = nil
+			}
+			return true
+		}
+	}
+	return false
 }
 
 func (q *waitQueue[T]) close() []T {

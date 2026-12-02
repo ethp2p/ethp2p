@@ -184,9 +184,8 @@ func (e *Endpoint) cancelLiveConns() {
 	}
 	clear(e.conns)
 	e.connsMu.Unlock()
-	cause := &ConnClosedError{Code: wire.Closing}
 	for _, c := range live {
-		c.cancel(cause)
+		_ = c.CloseWithCode(wire.Closing)
 	}
 }
 
@@ -209,6 +208,11 @@ func newConn(raw *quic.Conn, ep *Endpoint, remote identity.PeerID, profile Profi
 		}
 	}
 	c.cancel = cancelEth
+	c.maxDatagram.Store(defaultMaxDatagramSize)
+	if !ep.registerConn(c) {
+		cancelEth(&ConnClosedError{Code: wire.Closing})
+		return c
+	}
 	stop := context.AfterFunc(raw.Context(), func() {
 		if ep.ctx.Err() != nil {
 			cancelEth(&ConnClosedError{Code: wire.Closing})
@@ -217,10 +221,11 @@ func newConn(raw *quic.Conn, ep *Endpoint, remote identity.PeerID, profile Profi
 		cancelEth(ConnError(context.Cause(raw.Context())))
 	})
 	stopRaw.Store(&stop)
-	if !ep.registerConn(c) {
-		cancelEth(&ConnClosedError{Code: wire.Closing})
+	if c.ctx.Err() != nil {
+		if fn := stopRaw.Swap(nil); fn != nil {
+			(*fn)()
+		}
 	}
-	c.maxDatagram.Store(defaultMaxDatagramSize)
 	return c
 }
 

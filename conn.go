@@ -93,16 +93,26 @@ func (s *Stack) handshakeAndCommit(
 		return PeerInfo{}, s.opErr(callerCtx, err)
 	}
 	if admit != nil {
+		admitCtx, cleanupAdmit := joinContext(ctx, conn.Context())
 		cand := Candidate{ID: remoteID, Record: remoteRec, Protocols: slices.Clone(shared), Outbound: conn.Outbound()}
-		if err := admit(ctx, cand); err != nil {
+		admitErr := admit(admitCtx, cand)
+		cleanupAdmit()
+		if admitErr != nil {
 			_ = conn.CloseWithCode(wire.Refused)
 			if s.ctx.Err() != nil {
 				return PeerInfo{}, ErrStackClosed
 			}
-			return PeerInfo{}, err
+			return PeerInfo{}, admitErr
+		}
+		if ctx.Err() != nil {
+			_ = conn.CloseWithCode(wire.Closing)
+			return PeerInfo{}, s.opErr(callerCtx, ctx.Err())
+		}
+		if conn.Context().Err() != nil {
+			return PeerInfo{}, context.Cause(conn.Context())
 		}
 	}
-	return s.commitConn(conn, remoteID, remoteRec, shared, enforceCap)
+	return s.commitConn(conn, remoteID, remoteRec, shared)
 }
 
 func (s *Stack) checkOpenCapacity(remoteID identity.PeerID) error {
@@ -122,7 +132,6 @@ func (s *Stack) commitConn(
 	remoteID identity.PeerID,
 	remoteRec *enr.Record,
 	shared []wire.Protocol,
-	enforceCap bool,
 ) (PeerInfo, error) {
 	s.mu.Lock()
 	if s.closed {
@@ -136,7 +145,7 @@ func (s *Stack) commitConn(
 	}
 
 	incumbent := s.peers[remoteID]
-	if incumbent == nil && enforceCap && s.maxPeers > 0 && len(s.peers) >= s.maxPeers {
+	if incumbent == nil && s.maxPeers > 0 && len(s.peers) >= s.maxPeers {
 		s.mu.Unlock()
 		_ = conn.CloseWithCode(wire.Refused)
 		return PeerInfo{}, &transport.ConnClosedError{Code: wire.Refused}
@@ -151,7 +160,7 @@ func (s *Stack) commitConn(
 			_ = conn.CloseWithCode(wire.Duplicate)
 			return PeerInfo{}, &transport.ConnClosedError{Code: wire.Duplicate}
 		}
-		oldUni, oldBidi = s.retireLocked(incumbent, wrapPeerCause(&transport.ConnClosedError{Code: wire.Duplicate}))
+		oldUni, oldBidi = s.retireLocked(incumbent, wrapPeerCause(&transport.ConnClosedError{Code: wire.Duplicate}), false)
 		replaced = incumbent
 	}
 
@@ -159,17 +168,40 @@ func (s *Stack) commitConn(
 	pc := newPeerConn(s, s.nextID, remoteID, conn, remoteRec, shared)
 	s.peers[remoteID] = pc
 	s.updateCapacityLocked()
+	info := pc.info()
+	if replaced == nil {
+		for _, p := range pc.handles {
+			s.regs[p.proto].peers.push(p)
+		}
+		s.wg.Go(pc.run)
+		s.mu.Unlock()
+		conn.ReleaseLibp2p()
+		return info, nil
+	}
+	s.mu.Unlock()
+
+	// Close the replaced physical connection BEFORE publishing the new peer
+	// handles so consumers never observe the replacement while an old stream
+	// or libp2p view is still live.
+	resetQueuedStreams(oldUni, oldBidi, wire.Duplicate)
+	_ = replaced.conn.CloseWithCode(wire.Duplicate)
+
+	s.mu.Lock()
+	if s.closed || s.peers[remoteID] != pc {
+		s.mu.Unlock()
+		return info, nil
+	}
+	if pc.conn.Context().Err() != nil {
+		uni, bidi := s.retireLocked(pc, wrapPeerCause(context.Cause(pc.conn.Context())), true)
+		s.mu.Unlock()
+		resetQueuedStreams(uni, bidi, wire.Closing)
+		return PeerInfo{}, context.Cause(pc.conn.Context())
+	}
 	for _, p := range pc.handles {
 		s.regs[p.proto].peers.push(p)
 	}
 	s.wg.Go(pc.run)
-	info := pc.info()
 	s.mu.Unlock()
-
-	if replaced != nil {
-		resetQueuedStreams(oldUni, oldBidi, wire.Duplicate)
-		_ = replaced.conn.CloseWithCode(wire.Duplicate)
-	}
 	conn.ReleaseLibp2p()
 	return info, nil
 }
@@ -177,7 +209,7 @@ func (s *Stack) commitConn(
 func (s *Stack) onConnClosed(pc *peerConn) {
 	cause := cmpOrErr(context.Cause(pc.conn.Context()), &transport.ConnClosedError{Code: wire.Closing})
 	s.mu.Lock()
-	uni, bidi := s.retireLocked(pc, wrapPeerCause(cause))
+	uni, bidi := s.retireLocked(pc, wrapPeerCause(cause), true)
 	s.mu.Unlock()
 	resetQueuedStreams(uni, bidi, wire.Closing)
 }
