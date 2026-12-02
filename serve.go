@@ -2,42 +2,91 @@ package ethp2p
 
 import (
 	"context"
+	"errors"
 	"sync"
 
-	"github.com/ethp2p/ethp2p/wire"
+	"github.com/ethp2p/ethp2p/transport"
 )
 
-// Serve accepts inbound connections on s and runs each control handshake
-// concurrently until ctx is cancelled or s closes, then waits for all in-flight
-// handshakes to finish. If admit is non-nil and returns a code other than
-// [wire.Unspecified], the pending connection is rejected with that code before
-// any protocol sees it; otherwise it is admitted.
-func Serve(ctx context.Context, s *Stack, admit func(*PendingConn) wire.Code) error {
-	if err := s.ensureStarted(); err != nil {
+const defaultMaxInFlight = 32
+
+// ServeOptions configures [Serve].
+type ServeOptions struct {
+	MaxPeers    int         // > 0 enforces capacity & toggles ep.SetNativeAtCapacity
+	MaxInFlight int         // default 32 bounded concurrent handshakes
+	Admit       Admission   // nil admits all valid peers
+	OnError     func(error) // optional non-fatal attempt reporter
+}
+
+// Serve runs a bounded concurrent accept loop over s until ctx cancels, s closes,
+// or the underlying endpoint closes, joining all in-flight handshakes on exit.
+func Serve(ctx context.Context, s *Stack, opts ServeOptions) error {
+	if s == nil {
+		return errors.New("ethp2p: nil stack")
+	}
+	protos, err := s.activate()
+	if err != nil {
 		return err
 	}
-	bound, cleanup := joinContext(ctx, s.ctx)
+	maxInFlight := opts.MaxInFlight
+	if maxInFlight <= 0 {
+		maxInFlight = defaultMaxInFlight
+	}
+	enforceCap := opts.MaxPeers > 0
+	if enforceCap {
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			return ErrStackClosed
+		}
+		s.maxPeers = opts.MaxPeers
+		s.updateCapacityLocked()
+		s.mu.Unlock()
+		defer func() {
+			s.mu.Lock()
+			s.maxPeers = 0
+			s.updateCapacityLocked()
+			s.mu.Unlock()
+		}()
+	}
+
+	serveCtx, cleanup := joinContext(ctx, s.ctx)
 	defer cleanup()
 
+	sem := make(chan struct{}, maxInFlight)
 	var wg sync.WaitGroup
+	defer wg.Wait()
+
 	for {
-		conn, err := s.transport.Accept(bound)
+		select {
+		case sem <- struct{}{}:
+		case <-serveCtx.Done():
+			return s.opErr(ctx, serveCtx.Err())
+		}
+		conn, err := s.ep.Accept(serveCtx)
 		if err != nil {
-			wg.Wait()
-			return s.acceptErr(ctx, err)
+			<-sem
+			if s.ctx.Err() != nil {
+				return ErrStackClosed
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if errors.Is(err, transport.ErrClosed) {
+				return err
+			}
+			if opts.OnError != nil {
+				opts.OnError(err)
+			}
+			continue
 		}
 		wg.Go(func() {
-			pending, err := s.handshakeInbound(bound, conn)
-			if err != nil {
-				return
-			}
-			if admit != nil {
-				if code := admit(pending); code != wire.Unspecified {
-					pending.Reject(code)
-					return
+			defer func() { <-sem }()
+			if _, err := s.handshakeAndCommit(serveCtx, ctx, conn, protos, opts.Admit, enforceCap); err != nil {
+				if opts.OnError != nil && serveCtx.Err() == nil {
+					opts.OnError(err)
 				}
 			}
-			_ = pending.Admit()
 		})
 	}
 }
