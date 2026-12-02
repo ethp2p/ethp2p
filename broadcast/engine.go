@@ -71,6 +71,8 @@ type Offer struct {
 	ID         ObjectID
 	Size       uint32
 	Commitment [32]byte
+	SchemeID   uint8
+	Params     []byte
 	Evidence   []byte
 }
 
@@ -78,11 +80,11 @@ type Offer struct {
 type TopicConfig struct {
 	Scheme     Scheme
 	Relay      RelayMode
-	Admit      func(context.Context, Offer) (serveUntil time.Time, err error) // nil = admit with default 30s TTL
+	Admit      func(context.Context, Offer) (serveUntil time.Time, err error) // required for VerifiedCutThrough; nil = default 30s TTL for AfterValidation
 	MaxPending int                                                            // default 32
 	MaxBytes   int                                                            // default 64 MiB
 	Priority   int                                                            // higher = strictly preferred on busy peers
-	OnFault    func(Fault)                                                    // optional reliable fault callback (invoked off-actor)
+	OnFault    func(Fault)                                                    // optional reliable fault callback (invoked off-actor; must not call Topic.Close synchronously)
 }
 
 // PublishOptions configures one [Topic.Publish] call.
@@ -157,6 +159,9 @@ func (e *Engine) Join(id TopicID, cfg TopicConfig) (*Topic, error) {
 		(cfg.Relay != AfterValidation && cfg.Relay != VerifiedCutThrough) ||
 		cfg.MaxPending < 0 || cfg.MaxBytes < 0 {
 		return nil, fmt.Errorf("broadcast: invalid topic config for %q", id)
+	}
+	if cfg.Relay == VerifiedCutThrough && cfg.Admit == nil {
+		return nil, fmt.Errorf("broadcast: VerifiedCutThrough for %q requires non-nil Admit", id)
 	}
 	cfg.MaxPending = cmp.Or(cfg.MaxPending, defaultMaxPending)
 	cfg.MaxBytes = cmp.Or(cfg.MaxBytes, defaultMaxBytes)

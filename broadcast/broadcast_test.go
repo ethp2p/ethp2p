@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/ethp2p/ethp2p"
 	"github.com/ethp2p/ethp2p/broadcast"
@@ -576,6 +577,7 @@ func TestWholeObjectPublishReceiveAndRetire(t *testing.T) {
 	c := newTestNode(t, broadcast.Limits{})
 
 	var gotEvidence atomic.Value
+	var gotScheme atomic.Uint32
 	tA, err := a.eng.Join("blocks", broadcast.TopicConfig{Scheme: testWholeScheme{hashCommitment: true}})
 	if err != nil {
 		t.Fatal(err)
@@ -584,6 +586,7 @@ func TestWholeObjectPublishReceiveAndRetire(t *testing.T) {
 		Scheme: testWholeScheme{hashCommitment: true},
 		Admit: func(_ context.Context, off broadcast.Offer) (time.Time, error) {
 			gotEvidence.Store(bytes.Clone(off.Evidence))
+			gotScheme.Store(uint32(off.SchemeID))
 			return time.Now().Add(10 * time.Second), nil
 		},
 	})
@@ -641,6 +644,9 @@ func TestWholeObjectPublishReceiveAndRetire(t *testing.T) {
 	}
 	if ev, _ := gotEvidence.Load().([]byte); !bytes.Equal(ev, wantEv) {
 		t.Fatalf("evidence mismatch: got %q want %q", ev, wantEv)
+	}
+	if gotScheme.Load() != 1 {
+		t.Fatalf("Offer.SchemeID = %d, want 1", gotScheme.Load())
 	}
 	if err := d.Accept(); err != nil {
 		t.Fatalf("Accept: %v", err)
@@ -757,9 +763,16 @@ func TestVerifiedCutThroughForwardsValidShardsAndRejectsTamperedShard(t *testing
 
 	scheme := testCodedScheme{k: 4, n: 6}
 	faultCh := make(chan broadcast.Fault, 8)
+	cutAdmit := func(_ context.Context, off broadcast.Offer) (time.Time, error) {
+		if off.SchemeID != 2 || len(off.Params) != 4 || !bytes.Equal(off.Evidence, off.Commitment[:]) {
+			return time.Time{}, broadcast.Invalid(errors.New("unauthenticated offer"))
+		}
+		return time.Now().Add(10 * time.Second), nil
+	}
 	tB, err := b.eng.Join("cut", broadcast.TopicConfig{
 		Scheme:  scheme,
 		Relay:   broadcast.VerifiedCutThrough,
+		Admit:   cutAdmit,
 		OnFault: func(f broadcast.Fault) { faultCh <- f },
 	})
 	if err != nil {
@@ -768,12 +781,14 @@ func TestVerifiedCutThroughForwardsValidShardsAndRejectsTamperedShard(t *testing
 	tC, err := c.eng.Join("cut", broadcast.TopicConfig{
 		Scheme: scheme,
 		Relay:  broadcast.VerifiedCutThrough,
+		Admit:  cutAdmit,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	connectNodes(t, ctx, b, c)
-	waitPeers(t, ctx, tB, 1)
+	subscribeRawPeer(t, ctx, rawPeer, "cut")
+	waitPeers(t, ctx, tB, 2)
 	waitPeers(t, ctx, tC, 1)
 
 	id, data := makePayload(21, 4096)
@@ -793,7 +808,8 @@ func TestVerifiedCutThroughForwardsValidShardsAndRejectsTamperedShard(t *testing
 	}
 
 	// 1) Send ONLY shard 0 to B (not decodable yet). B must cut-through shard 0 to C!
-	sendRawShard(t, ctx, rawPeer, "cut", m, nil, pieces[0].hdr, pieces[0].body)
+	evBytes := m.Commitment[:]
+	sendRawShard(t, ctx, rawPeer, "cut", m, evBytes, pieces[0].hdr, pieces[0].body)
 	ev := waitRecvEvent(t, ctx, c.obs.recvCh, "cut", id)
 	if ev.verdict != broadcast.VerdictAccepted {
 		t.Fatalf("C expected accepted cut-through shard, got verdict %d", ev.verdict)
@@ -805,7 +821,7 @@ func TestVerifiedCutThroughForwardsValidShardsAndRejectsTamperedShard(t *testing
 	// 2) Send a TAMPERED shard 1 to B. B must reject it, emit FaultBadPieceProof, and never forward it.
 	tampered := bytes.Clone(pieces[1].body)
 	tampered[0] ^= 0xaa
-	sendRawShard(t, ctx, rawPeer, "cut", m, nil, pieces[1].hdr, tampered)
+	sendRawShard(t, ctx, rawPeer, "cut", m, evBytes, pieces[1].hdr, tampered)
 	select {
 	case f := <-faultCh:
 		if f.Kind != broadcast.FaultBadPieceProof || f.Peer != rawA.PeerID() || f.Object != id {
@@ -817,7 +833,7 @@ func TestVerifiedCutThroughForwardsValidShardsAndRejectsTamperedShard(t *testing
 
 	// 3) Send valid shards 1, 2, 3 -> both B and C reconstruct exact payload cleanly.
 	for i := 1; i < 4; i++ {
-		sendRawShard(t, ctx, rawPeer, "cut", m, nil, pieces[i].hdr, pieces[i].body)
+		sendRawShard(t, ctx, rawPeer, "cut", m, evBytes, pieces[i].hdr, pieces[i].body)
 	}
 	dB, err := tB.Receive(ctx)
 	if err != nil {
@@ -1774,7 +1790,8 @@ func TestLocalPublishUpgradesInProgressReceive(t *testing.T) {
 	tB, _ := b.eng.Join("upg", broadcast.TopicConfig{Scheme: scheme, Relay: broadcast.AfterValidation})
 	tC, _ := c.eng.Join("upg", broadcast.TopicConfig{Scheme: scheme, Relay: broadcast.AfterValidation})
 	connectNodes(t, ctx, b, c)
-	waitPeers(t, ctx, tB, 1)
+	subscribeRawPeer(t, ctx, rawPeer, "upg")
+	waitPeers(t, ctx, tB, 2)
 	waitPeers(t, ctx, tC, 1)
 
 	id, data := makePayload(121, 4096)
@@ -1799,5 +1816,611 @@ func TestLocalPublishUpgradesInProgressReceive(t *testing.T) {
 	}
 	if dC.ID != id || !bytes.Equal(dC.Data, data) {
 		t.Fatalf("C payload mismatch after Publish upgrade")
+	}
+}
+
+func subscribeRawPeer(t *testing.T, ctx context.Context, p *ethp2p.Peer, topics ...broadcast.TopicID) *quic.SendStream {
+	t.Helper()
+	ctrl, err := p.OpenUniStream(ctx)
+	if err != nil {
+		t.Fatalf("open raw control stream: %v", err)
+	}
+	buf := wire.AppendHeader(nil, 0)
+	for _, topic := range topics {
+		buf = frame.Append(buf, 1, []byte(topic))
+	}
+	if _, err := ctrl.Write(buf); err != nil {
+		t.Fatalf("write raw SUB frames: %v", err)
+	}
+	return ctrl
+}
+
+func TestJoinRejectsVerifiedCutThroughWithNilAdmit(t *testing.T) {
+	a := newTestNode(t, broadcast.Limits{})
+	if _, err := a.eng.Join("cut-nil", broadcast.TopicConfig{
+		Scheme: testCodedScheme{k: 2, n: 4},
+		Relay:  broadcast.VerifiedCutThrough,
+	}); err == nil {
+		t.Fatal("Join succeeded for VerifiedCutThrough with nil Admit, want error")
+	}
+	// AfterValidation with nil Admit still succeeds (default 30s TTL).
+	if _, err := a.eng.Join("av-nil", broadcast.TopicConfig{
+		Scheme: testWholeScheme{hashCommitment: true},
+		Relay:  broadcast.AfterValidation,
+	}); err != nil {
+		t.Fatalf("Join AfterValidation with nil Admit: %v", err)
+	}
+}
+
+func TestExpiredAndRetiredDeliveriesReleaseActorReference(t *testing.T) {
+	ctx := testCtx(t)
+	a := newTestNode(t, broadcast.Limits{})
+	b := newTestNode(t, broadcast.Limits{})
+
+	var shortID broadcast.ObjectID
+	var idMu sync.Mutex
+	tA, _ := a.eng.Join("rel", broadcast.TopicConfig{Scheme: testWholeScheme{hashCommitment: true}})
+	tB, _ := b.eng.Join("rel", broadcast.TopicConfig{
+		Scheme: testWholeScheme{hashCommitment: true},
+		Admit: func(_ context.Context, off broadcast.Offer) (time.Time, error) {
+			idMu.Lock()
+			isShort := off.ID == shortID
+			idMu.Unlock()
+			if isShort {
+				return time.Now().Add(40 * time.Millisecond), nil
+			}
+			return time.Now().Add(15 * time.Second), nil
+		},
+	})
+	connectNodes(t, ctx, a, b)
+	waitPeers(t, ctx, tA, 1)
+	waitPeers(t, ctx, tB, 1)
+
+	// 1) Dropped expired Delivery must be GC-collectible immediately after expiry.
+	idDrop, dataDrop := makePayload(131, 64<<10)
+	idMu.Lock()
+	shortID = idDrop
+	idMu.Unlock()
+	if err := tA.Publish(ctx, broadcast.Object{ID: idDrop, Data: dataDrop}, broadcast.PublishOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	var wp weak.Pointer[byte]
+	func() {
+		d, err := tB.Receive(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wp = weak.Make(&d.Data[0])
+	}()
+	waitUntil(t, ctx, "dropped delivery expired", func() bool {
+		return tB.Stats().ExpiredUnresolved == 1 && tB.Stats().UnresolvedDeliveries == 0
+	})
+	waitUntil(t, ctx, "expired delivery payload reclaimed by GC", func() bool {
+		runtime.GC()
+		return wp.Value() == nil
+	})
+
+	// 2) Retired Delivery still reports ErrRetired on Accept and keeps Data intact for caller.
+	idRet, dataRet := makePayload(132, 64<<10)
+	if err := tA.Publish(ctx, broadcast.Object{ID: idRet, Data: dataRet}, broadcast.PublishOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	dRet, err := tB.Receive(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tB.Retire(idRet)
+	if st := tB.Stats(); st.UnresolvedDeliveries != 0 || st.ActiveSessions != 0 {
+		t.Fatalf("unexpected stats after Retire: %+v", st)
+	}
+	if err := dRet.Accept(); !errors.Is(err, broadcast.ErrRetired) {
+		t.Fatalf("Accept after Retire = %v, want ErrRetired", err)
+	}
+	if !bytes.Equal(dRet.Data, dataRet) {
+		t.Fatal("retired delivery Data corrupted")
+	}
+}
+
+func TestReceiveCancelRaceNeverExceedsMaxPendingOrMaxBytes(t *testing.T) {
+	ctx := testCtx(t)
+	a := newTestNode(t, broadcast.Limits{})
+	b := newTestNode(t, broadcast.Limits{})
+
+	const objSize = 1024
+	tA, _ := a.eng.Join("racebp", broadcast.TopicConfig{Scheme: testWholeScheme{hashCommitment: true}})
+	tB, _ := b.eng.Join("racebp", broadcast.TopicConfig{
+		Scheme:     testWholeScheme{hashCommitment: true},
+		MaxPending: 1,
+		MaxBytes:   objSize,
+	})
+	connectNodes(t, ctx, a, b)
+	waitPeers(t, ctx, tA, 1)
+	waitPeers(t, ctx, tB, 1)
+
+	for iter := range 25 {
+		rctx, rcancel := context.WithCancel(ctx)
+		recvDone := make(chan *broadcast.Delivery, 1)
+		go func() {
+			d, err := tB.Receive(rctx)
+			if err != nil {
+				recvDone <- nil
+				return
+			}
+			recvDone <- d
+		}()
+
+		id1, d1 := makePayload(byte(iter*2+1), objSize)
+		id2, d2 := makePayload(byte(iter*2+2), objSize)
+		if err := tA.Publish(ctx, broadcast.Object{ID: id1, Data: d1}, broadcast.PublishOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		rcancel()
+		if err := tA.Publish(ctx, broadcast.Object{ID: id2, Data: d2}, broadcast.PublishOptions{}); err != nil {
+			t.Fatal(err)
+		}
+
+		got := <-recvDone
+		for range 5 {
+			st := tB.Stats()
+			if st.PendingDeliveries > 1 || st.PendingBytes > objSize {
+				t.Fatalf("iter %d over-admitted: PendingDeliveries=%d PendingBytes=%d", iter, st.PendingDeliveries, st.PendingBytes)
+			}
+		}
+
+		if got != nil {
+			got.Ignore()
+		}
+		waitUntil(t, ctx, "at least one delivery processed or pending", func() bool {
+			return got != nil || tB.Stats().PendingDeliveries > 0
+		})
+		for tB.Stats().PendingDeliveries > 0 {
+			d, err := tB.Receive(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			d.Ignore()
+		}
+		tA.Retire(id1)
+		tA.Retire(id2)
+		tB.Retire(id1)
+		tB.Retire(id2)
+	}
+}
+
+func TestBodyReadDeadlineAndTopicCloseCancelsStalledStream(t *testing.T) {
+	t.Run("ServeUntilBoundsBodyDeadline", func(t *testing.T) {
+		ctx := testCtx(t)
+		b := newTestNode(t, broadcast.Limits{})
+		_, rawPeer := newRawBroadcastPeer(t, ctx, b)
+
+		tB, err := b.eng.Join("dl", broadcast.TopicConfig{
+			Scheme: testWholeScheme{hashCommitment: true},
+			Admit: func(context.Context, broadcast.Offer) (time.Time, error) {
+				return time.Now().Add(60 * time.Millisecond), nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		subscribeRawPeer(t, ctx, rawPeer, "dl")
+		waitPeers(t, ctx, tB, 1)
+
+		id, data := makePayload(141, 4096)
+		s, err := rawPeer.OpenUniStream(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var body []byte
+		body = binary.AppendUvarint(body, uint64(len("dl")))
+		body = append(body, "dl"...)
+		body = append(body, id[:]...)
+		body = binary.AppendUvarint(body, uint64(len(data)))
+		body = binary.AppendUvarint(body, 0)
+		head := frame.Append(wire.AppendHeader(nil, 1), 1, body)
+		if _, err := s.Write(head); err != nil {
+			t.Fatal(err)
+		}
+
+		dlCtx, dlCancel := context.WithTimeout(ctx, 2*time.Second)
+		defer dlCancel()
+		select {
+		case <-s.Context().Done():
+			se, ok := errors.AsType[*quic.StreamError](context.Cause(s.Context()))
+			if !ok || wire.ParseCode(uint64(se.ErrorCode)) != wire.Timeout {
+				t.Fatalf("stalled body cancel = %v, want wire.Timeout", context.Cause(s.Context()))
+			}
+		case <-dlCtx.Done():
+			t.Fatal("stalled body stream did not time out at serveUntil")
+		}
+	})
+
+	t.Run("TopicCloseCancelsStalledBodyRead", func(t *testing.T) {
+		ctx := testCtx(t)
+		b := newTestNode(t, broadcast.Limits{})
+		_, rawPeer := newRawBroadcastPeer(t, ctx, b)
+
+		admitEntered := make(chan struct{}, 1)
+		tB, err := b.eng.Join("dlclose", broadcast.TopicConfig{
+			Scheme: testWholeScheme{hashCommitment: true},
+			Admit: func(context.Context, broadcast.Offer) (time.Time, error) {
+				select {
+				case admitEntered <- struct{}{}:
+				default:
+				}
+				return time.Now().Add(30 * time.Second), nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		subscribeRawPeer(t, ctx, rawPeer, "dlclose")
+		waitPeers(t, ctx, tB, 1)
+
+		id, data := makePayload(142, 4096)
+		s, err := rawPeer.OpenUniStream(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var body []byte
+		body = binary.AppendUvarint(body, uint64(len("dlclose")))
+		body = append(body, "dlclose"...)
+		body = append(body, id[:]...)
+		body = binary.AppendUvarint(body, uint64(len(data)))
+		body = binary.AppendUvarint(body, 0)
+		head := frame.Append(wire.AppendHeader(nil, 1), 1, body)
+		if _, err := s.Write(head); err != nil {
+			t.Fatal(err)
+		}
+		<-admitEntered
+
+		if err := tB.Close(); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-s.Context().Done():
+			se, ok := errors.AsType[*quic.StreamError](context.Cause(s.Context()))
+			if !ok || wire.ParseCode(uint64(se.ErrorCode)) != broadcast.NotInterested {
+				t.Fatalf("Topic.Close body cancel = %v, want NotInterested", context.Cause(s.Context()))
+			}
+		case <-ctx.Done():
+			t.Fatal("Topic.Close did not cancel stalled body stream")
+		}
+	})
+}
+
+type gatedVerifyScheme struct {
+	base     testWholeScheme
+	entered  chan struct{}
+	release  chan struct{}
+	addCalls *atomic.Int32
+}
+
+func (s gatedVerifyScheme) ID() uint8 { return s.base.ID() }
+func (s gatedVerifyScheme) Encode(id broadcast.ObjectID, data []byte) (broadcast.Manifest, broadcast.Session, error) {
+	return s.base.Encode(id, data)
+}
+func (s gatedVerifyScheme) Open(m broadcast.Manifest) (broadcast.Session, error) {
+	inner, err := s.base.Open(m)
+	if err != nil {
+		return nil, err
+	}
+	return &gatedVerifySession{Session: inner, entered: s.entered, release: s.release, addCalls: s.addCalls}, nil
+}
+
+type gatedVerifySession struct {
+	broadcast.Session
+	entered  chan struct{}
+	release  chan struct{}
+	addCalls *atomic.Int32
+}
+
+func (s *gatedVerifySession) Verify(header, body []byte) (broadcast.Piece, error) {
+	select {
+	case s.entered <- struct{}{}:
+	default:
+	}
+	<-s.release
+	return s.Session.Verify(header, body)
+}
+
+func (s *gatedVerifySession) Add(from broadcast.PeerKey, p broadcast.Piece) (broadcast.Verdict, bool) {
+	s.addCalls.Add(1)
+	return s.Session.Add(from, p)
+}
+
+func TestStaleInboundAdmitAndVerifyFencedOnPeerDisconnect(t *testing.T) {
+	t.Run("StaleAdmitDropsAndReleasesReservation", func(t *testing.T) {
+		ctx := testCtx(t)
+		b := newTestNode(t, broadcast.Limits{})
+		a := newTestNode(t, broadcast.Limits{})
+		rawStack, rawPeer := newRawBroadcastPeer(t, ctx, b)
+
+		admitEntered := make(chan struct{}, 1)
+		admitRelease := make(chan struct{})
+		rawID := rawStack.PeerID()
+
+		tB, err := b.eng.Join("fence", broadcast.TopicConfig{
+			Scheme:     testWholeScheme{hashCommitment: true},
+			MaxPending: 1,
+			Admit: func(_ context.Context, off broadcast.Offer) (time.Time, error) {
+				if off.From == rawID {
+					admitEntered <- struct{}{}
+					<-admitRelease
+				}
+				return time.Now().Add(10 * time.Second), nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		subscribeRawPeer(t, ctx, rawPeer, "fence")
+		waitPeers(t, ctx, tB, 1)
+
+		idStale, dataStale := makePayload(151, 512)
+		s, err := rawPeer.OpenUniStream(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var body []byte
+		body = binary.AppendUvarint(body, uint64(len("fence")))
+		body = append(body, "fence"...)
+		body = append(body, idStale[:]...)
+		body = binary.AppendUvarint(body, uint64(len(dataStale)))
+		body = binary.AppendUvarint(body, 0)
+		if _, err := s.Write(frame.Append(wire.AppendHeader(nil, 1), 1, body)); err != nil {
+			t.Fatal(err)
+		}
+		<-admitEntered
+
+		_ = rawStack.Close()
+		waitUntil(t, ctx, "rawPeer disconnected on B", func() bool {
+			return len(b.stack.Peers()) == 0
+		})
+		close(admitRelease)
+
+		tA, _ := a.eng.Join("fence", broadcast.TopicConfig{Scheme: testWholeScheme{hashCommitment: true}})
+		connectNodes(t, ctx, a, b)
+		waitPeers(t, ctx, tA, 1)
+		waitPeers(t, ctx, tB, 1)
+
+		idGood, dataGood := makePayload(152, 512)
+		if err := tA.Publish(ctx, broadcast.Object{ID: idGood, Data: dataGood}, broadcast.PublishOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		d, err := tB.Receive(ctx)
+		if err != nil || d.ID != idGood || !bytes.Equal(d.Data, dataGood) {
+			t.Fatalf("expected healthy delivery after stale Admit fenced: d=%v err=%v", d, err)
+		}
+		if st := tB.Stats(); st.RefusedOverloaded != 0 {
+			t.Fatalf("stale Admit leaked reservation: RefusedOverloaded=%d", st.RefusedOverloaded)
+		}
+	})
+
+	t.Run("StaleVerifySkipsSessionAdd", func(t *testing.T) {
+		ctx := testCtx(t)
+		b := newTestNode(t, broadcast.Limits{})
+		rawStack, rawPeer := newRawBroadcastPeer(t, ctx, b)
+
+		entered := make(chan struct{}, 1)
+		release := make(chan struct{})
+		var addCalls atomic.Int32
+		sc := gatedVerifyScheme{
+			base:     testWholeScheme{hashCommitment: true},
+			entered:  entered,
+			release:  release,
+			addCalls: &addCalls,
+		}
+		tB, err := b.eng.Join("fencev", broadcast.TopicConfig{Scheme: sc})
+		if err != nil {
+			t.Fatal(err)
+		}
+		subscribeRawPeer(t, ctx, rawPeer, "fencev")
+		waitPeers(t, ctx, tB, 1)
+
+		id, data := makePayload(153, 512)
+		s, err := rawPeer.OpenUniStream(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var body []byte
+		body = binary.AppendUvarint(body, uint64(len("fencev")))
+		body = append(body, "fencev"...)
+		body = append(body, id[:]...)
+		body = binary.AppendUvarint(body, uint64(len(data)))
+		body = binary.AppendUvarint(body, 0)
+		if _, err := s.Write(frame.Append(wire.AppendHeader(nil, 1), 1, body)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Write(data); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		<-entered
+		_ = rawStack.Close()
+		waitUntil(t, ctx, "rawPeer connection closed on B", func() bool {
+			return len(b.stack.Peers()) == 0
+		})
+		close(release)
+
+		waitUntil(t, ctx, "B drops stale peer", func() bool {
+			return len(tB.Peers()) == 0
+		})
+		_ = tB.Stats()
+		if n := addCalls.Load(); n != 0 {
+			t.Fatalf("stale Verify called Session.Add %d times, want 0", n)
+		}
+	})
+}
+
+func TestStopSendingNotInterestedSuppressesRetriesAndEnoughReportsCancelled(t *testing.T) {
+	t.Run("NotInterestedSuppressesObject", func(t *testing.T) {
+		ctx := testCtx(t)
+		a := newTestNode(t, broadcast.Limits{MaxOutboundPerPeer: 1})
+		_, rawPeer := newRawBroadcastPeer(t, ctx, a)
+
+		scheme := testCodedScheme{k: 4, n: 12}
+		tA, err := a.eng.Join("ni", broadcast.TopicConfig{Scheme: scheme})
+		if err != nil {
+			t.Fatal(err)
+		}
+		subscribeRawPeer(t, ctx, rawPeer, "ni")
+		waitPeers(t, ctx, tA, 1)
+
+		declinedID, declinedData := makePayload(161, 4*(128<<10))
+		if err := tA.Publish(ctx, broadcast.Object{ID: declinedID, Data: declinedData}, broadcast.PublishOptions{}); err != nil {
+			t.Fatal(err)
+		}
+
+		acceptedData := make(chan struct{}, 16)
+		go func() {
+			for {
+				rs, err := rawPeer.AcceptUniStream(ctx)
+				if err != nil {
+					return
+				}
+				kind, err := wire.ReadHeader(rs)
+				if err != nil {
+					continue
+				}
+				if kind == 0 {
+					continue
+				}
+				rs.CancelRead(quic.StreamErrorCode(broadcast.NotInterested.Wire()))
+				select {
+				case acceptedData <- struct{}{}:
+				default:
+				}
+			}
+		}()
+
+		select {
+		case <-acceptedData:
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for first shard")
+		}
+		waitUntil(t, ctx, "A observes SendCancelled from NotInterested", func() bool {
+			a.obs.mu.Lock()
+			defer a.obs.mu.Unlock()
+			for _, ev := range a.obs.sent {
+				if ev.topic == "ni" && ev.id == declinedID && ev.outcome == broadcast.SendCancelled {
+					return true
+				}
+			}
+			return false
+		})
+
+		markerID, markerData := makePayload(162, 1024)
+		if err := tA.Publish(ctx, broadcast.Object{ID: markerID, Data: markerData}, broadcast.PublishOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		waitUntil(t, ctx, "markerID sent", func() bool {
+			return a.obs.sentCount("ni", markerID) >= 1
+		})
+		if c := a.obs.sentCount("ni", declinedID); c >= 6 {
+			t.Fatalf("sender kept retrying after STOP_SENDING(NotInterested): sent %d/12 shards", c)
+		}
+	})
+
+	t.Run("EnoughReportsSendCancelled", func(t *testing.T) {
+		ctx := testCtx(t)
+		a := newTestNode(t, broadcast.Limits{MaxOutboundPerPeer: 1})
+		_, rawPeer := newRawBroadcastPeer(t, ctx, a)
+
+		scheme := testCodedScheme{k: 4, n: 12}
+		tA, err := a.eng.Join("en", broadcast.TopicConfig{Scheme: scheme})
+		if err != nil {
+			t.Fatal(err)
+		}
+		subscribeRawPeer(t, ctx, rawPeer, "en")
+		waitPeers(t, ctx, tA, 1)
+
+		objID, objData := makePayload(163, 4*(512<<10))
+		if err := tA.Publish(ctx, broadcast.Object{ID: objID, Data: objData}, broadcast.PublishOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		for {
+			rs, err := rawPeer.AcceptUniStream(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			kind, err := wire.ReadHeader(rs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if kind != 0 {
+				break
+			}
+		}
+		sendRawEnough(t, rawPeer, "en", objID)
+
+		waitUntil(t, ctx, "ENOUGH cancels in-flight send as SendCancelled", func() bool {
+			a.obs.mu.Lock()
+			defer a.obs.mu.Unlock()
+			for _, ev := range a.obs.sent {
+				if ev.topic == "en" && ev.id == objID {
+					if ev.outcome == broadcast.SendRemoteRedundant {
+						t.Errorf("ENOUGH reported SendRemoteRedundant, want SendCancelled")
+					}
+					if ev.outcome == broadcast.SendCancelled {
+						return true
+					}
+				}
+			}
+			return false
+		})
+	})
+}
+
+func TestTopicCloseDrainsQueuedFaults(t *testing.T) {
+	ctx := testCtx(t)
+	b := newTestNode(t, broadcast.Limits{})
+	_, rawPeer := newRawBroadcastPeer(t, ctx, b)
+
+	firstEntered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var faultCount atomic.Int32
+	tB, err := b.eng.Join("fdrain", broadcast.TopicConfig{
+		Scheme: testWholeScheme{hashCommitment: true},
+		OnFault: func(broadcast.Fault) {
+			if faultCount.Add(1) == 1 {
+				firstEntered <- struct{}{}
+				<-release
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	subscribeRawPeer(t, ctx, rawPeer, "fdrain")
+	waitPeers(t, ctx, tB, 1)
+
+	for i := range 3 {
+		s, err := rawPeer.OpenUniStream(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		head := encodeRawShardHead("fdrain", broadcast.ObjectID{byte(i + 1)}, [32]byte{}, 99, 64, nil, nil, nil)
+		if _, err := s.Write(head); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-s.Context().Done():
+		case <-ctx.Done():
+			t.Fatalf("fault stream %d not reset", i)
+		}
+	}
+	<-firstEntered
+
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- tB.Close() }()
+	close(release)
+	if err := <-closeDone; err != nil {
+		t.Fatal(err)
+	}
+	if got := faultCount.Load(); got != 3 {
+		t.Fatalf("Close drained %d faults, want 3", got)
 	}
 }

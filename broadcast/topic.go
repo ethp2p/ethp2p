@@ -40,8 +40,15 @@ type objSession struct {
 	reserved      bool
 	reservedBytes int
 	serveUntil    time.Time
+	stopped       atomic.Bool
 	peerDone      map[PeerKey]bool
 	suppliers     map[identity.PeerID]struct{}
+}
+
+type unresolvedEntry struct {
+	id         ObjectID
+	serveUntil time.Time
+	state      *atomic.Uint32
 }
 
 type admitEntry struct {
@@ -65,6 +72,7 @@ type inboundCheck struct {
 	sessID     uint64
 	admitToken uint64
 	verifier   Session
+	serveUntil time.Time
 	waitCh     chan struct{}
 	code       wire.Code
 	faultKind  FaultKind
@@ -78,11 +86,12 @@ type Topic struct {
 	cfg     TopicConfig
 	urgency atomic.Int32
 
-	ctx    context.Context
-	cancel context.CancelFunc
-	stopCh chan struct{}
-	done   chan struct{}
-	inbox  chan func()
+	ctx      context.Context
+	cancel   context.CancelFunc
+	stopCh   chan struct{}
+	done     chan struct{}
+	inbox    chan func()
+	recvWake chan struct{}
 
 	faultWG   sync.WaitGroup
 	faults    *faultDispatcher
@@ -100,8 +109,7 @@ type Topic struct {
 	pendingBytes  int
 	inFlightSlots int
 	inFlightBytes int
-	waiters       []*recvReq
-	deliveries    map[uint64]*Delivery
+	deliveries    map[uint64]unresolvedEntry
 	unresolvedCnt int
 	stats         TopicStats
 }
@@ -110,10 +118,11 @@ func newTopic(e *Engine, id TopicID, cfg TopicConfig) *Topic {
 	ctx, cancel := context.WithCancel(e.ctx)
 	t := &Topic{
 		engine: e, id: id, cfg: cfg, ctx: ctx, cancel: cancel,
-		stopCh: make(chan struct{}), done: make(chan struct{}), inbox: make(chan func(), topicInboxCap),
+		stopCh: make(chan struct{}), done: make(chan struct{}),
+		inbox: make(chan func(), topicInboxCap), recvWake: make(chan struct{}, 1),
 		members: make(map[PeerKey]*peer), sessions: make(map[ObjectID]*objSession),
 		admitting: make(map[ObjectID]*admitEntry), retired: make(map[ObjectID]time.Time),
-		deliveries: make(map[uint64]*Delivery),
+		deliveries: make(map[uint64]unresolvedEntry),
 	}
 	t.urgency.Store(3)
 	t.faults = newFaultDispatcher(cfg.OnFault, &t.faultWG)
@@ -171,39 +180,50 @@ func (t *Topic) Publish(ctx context.Context, obj Object, opts PublishOptions) er
 }
 
 // Receive waits for the next decoded inbound [Delivery]. If ctx is cancelled,
-// no queued delivery is dropped.
+// no queued delivery is dropped and its pending reservation remains intact.
 func (t *Topic) Receive(ctx context.Context) (*Delivery, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	req := &recvReq{ctx: ctx, reply: make(chan *Delivery, 1)}
-	if !t.call(ctx, func() { t.enqueueRecv(req) }) {
-		return nil, cmp.Or(ctx.Err(), ErrClosed)
-	}
-	select {
-	case d := <-req.reply:
-		if d == nil {
-			return nil, cmp.Or(ctx.Err(), ErrClosed)
+	woke := false
+	for {
+		if err := ctx.Err(); err != nil {
+			if woke {
+				signalNonBlocking(t.recvWake)
+			}
+			return nil, err
 		}
-		return d, nil
-	case <-t.done:
-		return nil, ErrClosed
-	case <-ctx.Done():
-		t.call(context.Background(), func() {
-			t.waiters = slices.DeleteFunc(t.waiters, func(w *recvReq) bool { return w == req })
-			select {
-			case d := <-req.reply:
-				if d != nil {
-					t.stats.Delivered--
-					if !t.deliverToWaiter(d) {
-						t.pending = append([]*Delivery{d}, t.pending...)
-						t.pendingBytes += d.size
-					}
-				}
-			default:
+		var d *Delivery
+		ok := t.call(ctx, func() {
+			if len(t.pending) == 0 {
+				return
+			}
+			if ctx.Err() != nil {
+				signalNonBlocking(t.recvWake)
+				return
+			}
+			d = popHead(&t.pending)
+			t.pendingBytes -= d.size
+			t.stats.Delivered++
+			if len(t.pending) > 0 {
+				signalNonBlocking(t.recvWake)
 			}
 		})
-		return nil, ctx.Err()
+		if d != nil {
+			return d, nil
+		}
+		if !ok {
+			if woke && t.ctx.Err() == nil {
+				signalNonBlocking(t.recvWake)
+			}
+			return nil, cmp.Or(ctx.Err(), ErrClosed)
+		}
+		woke = false
+		select {
+		case <-t.recvWake:
+			woke = true
+		case <-t.done:
+			return nil, ErrClosed
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
 }
 
@@ -240,8 +260,9 @@ func (t *Topic) Stats() TopicStats {
 	return t.lastStats
 }
 
-// Close unsubscribes from the topic, stops its actor and fault dispatcher, and
-// cancels in-flight sends. It is idempotent.
+// Close unsubscribes from the topic, stops its actor, drains queued faults, and
+// cancels in-flight sends. It is idempotent. Callers must not invoke Close
+// synchronously inside [TopicConfig.OnFault].
 func (t *Topic) Close() error { t.shutdown(true); return nil }
 
 func (t *Topic) shutdown(notifyPeers bool) {
@@ -301,20 +322,23 @@ func (t *Topic) run() {
 		if timer != nil {
 			timer.Stop()
 		}
+		for _, sess := range t.sessions {
+			sess.stopped.Store(true)
+		}
 		for _, ad := range t.admitting {
 			close(ad.done)
 		}
 		clear(t.admitting)
-		for _, w := range t.waiters {
-			w.reply <- nil
-		}
-		t.waiters = nil
 		for _, m := range t.members {
 			m.cancelTopic(t.id)
 		}
 		t.statsMu.Lock()
 		t.lastStats = t.snapshotStats()
 		t.statsMu.Unlock()
+		clear(t.deliveries)
+		clear(t.sessions)
+		t.pending = nil
+		t.pendingBytes = 0
 		close(t.done)
 	}()
 
@@ -428,7 +452,7 @@ func (t *Topic) checkInbound(p *peer, m Manifest, pieceHeader []byte) inboundChe
 		if !sess.schemeSess.Wants(pieceHeader) {
 			return inboundCheck{action: inActionReject, code: Redundant}
 		}
-		return inboundCheck{action: inActionAccept, sessID: sess.id, verifier: sess.schemeSess}
+		return inboundCheck{action: inActionAccept, sessID: sess.id, verifier: sess.schemeSess, serveUntil: sess.serveUntil}
 	}
 	if ad := t.admitting[objID]; ad != nil {
 		return inboundCheck{action: inActionWaitAdmit, waitCh: ad.done}
@@ -449,6 +473,7 @@ func (t *Topic) checkInbound(p *peer, m Manifest, pieceHeader []byte) inboundChe
 }
 
 func (t *Topic) finishAdmit(
+	p *peer,
 	head inboundHead,
 	token uint64,
 	schemeSess Session,
@@ -464,13 +489,17 @@ func (t *Topic) finishAdmit(
 	defer close(ad.done)
 
 	_, retired := t.retired[objID]
-	if err != nil || retired || t.sessions[objID] != nil || !serveUntil.After(time.Now()) {
+	stale := p.ctx.Err() != nil || t.members[p.key] == nil
+	if err != nil || retired || t.sessions[objID] != nil || !serveUntil.After(time.Now()) || stale {
 		t.inFlightSlots--
 		t.inFlightBytes -= ad.reservedBytes
 		if err != nil {
 			return 0, false, wire.Refused
 		}
-		return 0, false, Redundant
+		if retired || t.sessions[objID] != nil || !serveUntil.After(time.Now()) {
+			return 0, false, Redundant
+		}
+		return 0, false, wire.Closing
 	}
 	m := head.manifest
 	m.Params = bytes.Clone(m.Params)
@@ -481,11 +510,15 @@ func (t *Topic) finishAdmit(
 	return sess.id, true, wire.Unspecified
 }
 
-func (t *Topic) onPieceVerified(sessID uint64, objID ObjectID, fromKey PeerKey, fromID identity.PeerID, piece Piece, rawBytes int) {
+func (t *Topic) onPieceVerified(sessID uint64, objID ObjectID, p *peer, piece Piece, rawBytes int) {
+	if p.ctx.Err() != nil || t.members[p.key] == nil {
+		return
+	}
 	sess := t.sessions[objID]
 	if sess == nil || sess.id != sessID {
 		return
 	}
+	fromKey, fromID := p.key, p.id
 	if sess.state != sessReceiving {
 		if m := t.members[fromKey]; m != nil {
 			m.sendEnough(t.id, objID)
@@ -497,9 +530,6 @@ func (t *Topic) onPieceVerified(sessID uint64, objID ObjectID, fromKey PeerKey, 
 	}
 	t.stats.PayloadBytesRecv += uint64(rawBytes)
 	verdict, decodable := sess.schemeSess.Add(fromKey, piece)
-	if _, connected := t.members[fromKey]; !connected {
-		sess.schemeSess.Detach(fromKey)
-	}
 	if t.engine.obs != nil {
 		t.engine.obs.OnPieceRecv(t.id, objID, fromID, verdict, rawBytes)
 	}
@@ -541,26 +571,19 @@ func (t *Topic) onDecodeDone(sessID uint64, objID ObjectID, data []byte, err err
 		t.engine.obs.OnDecoded(t.id, objID, len(data))
 	}
 	sess.state = sessPending
-	d := &Delivery{ID: objID, Data: data, topic: t, sessID: sess.id, size: len(data), serveUntil: sess.serveUntil}
+	state := new(atomic.Uint32)
+	d := &Delivery{ID: objID, Data: data, topic: t, sessID: sess.id, size: len(data), serveUntil: sess.serveUntil, state: state}
 	if !time.Now().Before(sess.serveUntil) {
-		d.state = delivExpired
+		state.Store(delivExpired)
 		t.stats.ExpiredUnresolved++
 		t.dropSession(objID)
 	} else {
 		t.unresolvedCnt++
+		t.deliveries[sess.id] = unresolvedEntry{id: objID, serveUntil: sess.serveUntil, state: state}
 	}
-	if len(t.deliveries) >= maxRetiredEntries {
-		for k, v := range t.deliveries {
-			if v.state != delivUnresolved {
-				delete(t.deliveries, k)
-			}
-		}
-	}
-	t.deliveries[sess.id] = d
-	if !t.deliverToWaiter(d) {
-		t.pending = append(t.pending, d)
-		t.pendingBytes += d.size
-	}
+	t.pending = append(t.pending, d)
+	t.pendingBytes += d.size
+	signalNonBlocking(t.recvWake)
 }
 
 func (t *Topic) pullNext(ctx context.Context, key PeerKey) (sendTask, bool) {
@@ -577,7 +600,7 @@ func (t *Topic) pullNext(ctx context.Context, key PeerKey) (sendTask, bool) {
 			}
 			if header, body, has := sess.schemeSess.Next(key); has {
 				task = sendTask{
-					topic: t, sessID: sess.id, objID: sess.objID, manifest: sess.manifest,
+					topic: t, sessID: sess.id, sessStopped: &sess.stopped, objID: sess.objID, manifest: sess.manifest,
 					evidence: sess.evidence, header: header, body: body, urgency: int8(t.urgency.Load()),
 				}
 				ok = true
@@ -588,7 +611,7 @@ func (t *Topic) pullNext(ctx context.Context, key PeerKey) (sendTask, bool) {
 	return task, ok
 }
 
-func (t *Topic) onSendDone(sessID uint64, objID ObjectID, toKey PeerKey, toID identity.PeerID, header []byte, res SendResult) {
+func (t *Topic) onSendDone(sessID uint64, objID ObjectID, toKey PeerKey, toID identity.PeerID, header []byte, res SendResult, markPeerDone bool) {
 	t.stats.PayloadBytesSent += uint64(res.PayloadBytes)
 	if res.Outcome != SendWritten {
 		t.stats.WastedBytesSent += uint64(res.PayloadBytes)
@@ -597,6 +620,9 @@ func (t *Topic) onSendDone(sessID uint64, objID ObjectID, toKey PeerKey, toID id
 		t.engine.obs.OnPieceSent(t.id, objID, toID, res.Outcome, res.PayloadBytes)
 	}
 	if sess := t.sessions[objID]; sess != nil && sess.id == sessID {
+		if markPeerDone {
+			sess.peerDone[toKey] = true
+		}
 		sess.schemeSess.Sent(toKey, header, res)
 		if m := t.members[toKey]; m != nil && sess.serveable && !sess.peerDone[toKey] {
 			m.notifyTopicReady(t)
@@ -604,36 +630,19 @@ func (t *Topic) onSendDone(sessID uint64, objID ObjectID, toKey PeerKey, toID id
 	}
 }
 
-func (t *Topic) enqueueRecv(req *recvReq) {
-	if req.ctx.Err() != nil {
-		req.reply <- nil
-		return
-	}
-	if len(t.pending) > 0 {
-		d := popHead(&t.pending)
-		t.pendingBytes -= d.size
-		t.stats.Delivered++
-		req.reply <- d
-		return
-	}
-	t.waiters = append(t.waiters, req)
-}
-
-func (t *Topic) applyVerdict(sessID uint64, objID ObjectID, kind verdictKind, rejectErr error) error {
+func (t *Topic) applyVerdict(d *Delivery, kind verdictKind, rejectErr error) error {
 	now := time.Now()
 	t.evictExpired(now)
-	d := t.deliveries[sessID]
-	delete(t.deliveries, sessID)
-	if d == nil || d.state != delivUnresolved {
-		if _, ret := t.retired[objID]; ret || (d != nil && d.state == delivRetired) {
-			return ErrRetired
-		}
-		return ErrExpired
+	_, present := t.deliveries[d.sessID]
+	delete(t.deliveries, d.sessID)
+	if !present {
+		return cmp.Or(d.terminalErr(), ErrExpired)
 	}
 	t.unresolvedCnt--
-	sess := t.sessions[objID]
+	sess := t.sessions[d.ID]
 	if kind == verdictAccept {
-		if sess == nil || sess.id != sessID {
+		if sess == nil || sess.id != d.sessID {
+			d.state.Store(delivRetired)
 			return ErrRetired
 		}
 		sess.state, sess.serveable = sessServing, true
@@ -641,14 +650,14 @@ func (t *Topic) applyVerdict(sessID uint64, objID ObjectID, kind verdictKind, re
 		return nil
 	}
 	var sup map[identity.PeerID]struct{}
-	if sess != nil && sess.id == sessID {
+	if sess != nil && sess.id == d.sessID {
 		sup = sess.suppliers
-		t.dropSession(objID)
+		t.dropSession(d.ID)
 	}
-	t.markRetired(objID, maxTime(d.serveUntil, now.Add(defaultServeTTL)))
+	t.markRetired(d.ID, maxTime(d.serveUntil, now.Add(defaultServeTTL)))
 	if kind == verdictReject {
 		if peerID, ok := singleSupplier(sup); ok {
-			t.emitFault(peerID, objID, FaultInvalidObject, rejectErr)
+			t.emitFault(peerID, d.ID, FaultInvalidObject, rejectErr)
 		}
 	}
 	return nil
@@ -660,18 +669,23 @@ func (t *Topic) retireActor(id ObjectID, now time.Time) {
 		expiry = maxTime(expiry, sess.serveUntil)
 		t.dropSession(id)
 	}
-	for _, d := range t.deliveries {
-		if d.ID != id || d.state != delivUnresolved {
+	for sessID, entry := range t.deliveries {
+		if entry.id != id {
 			continue
 		}
-		expiry = maxTime(expiry, d.serveUntil)
-		d.state = delivRetired
+		expiry = maxTime(expiry, entry.serveUntil)
+		entry.state.Store(delivRetired)
+		delete(t.deliveries, sessID)
 		t.unresolvedCnt--
-		if idx := slices.Index(t.pending, d); idx >= 0 {
-			t.pendingBytes -= d.size
-			t.pending = slices.Delete(t.pending, idx, idx+1)
-		}
 	}
+	t.pending = slices.DeleteFunc(t.pending, func(d *Delivery) bool {
+		if d.ID != id {
+			return false
+		}
+		t.pendingBytes -= d.size
+		d.state.Store(delivRetired)
+		return true
+	})
 	t.markRetired(id, expiry)
 }
 
@@ -704,11 +718,12 @@ func (t *Topic) installSession(
 
 func (t *Topic) dropSession(objID ObjectID) {
 	if sess := t.sessions[objID]; sess != nil {
+		sess.stopped.Store(true)
 		t.releaseReservation(sess)
 		delete(t.sessions, objID)
 	}
 	for _, m := range t.members {
-		m.cancelObject(t.id, objID, SendCancelled, wire.Closing)
+		m.cancelObject(t.id, objID, SendCancelled, wire.Closing, false)
 	}
 }
 
@@ -721,29 +736,16 @@ func (t *Topic) releaseReservation(sess *objSession) {
 	}
 }
 
-func (t *Topic) deliverToWaiter(d *Delivery) bool {
-	for len(t.waiters) > 0 {
-		w := popHead(&t.waiters)
-		if w.ctx.Err() != nil {
-			w.reply <- nil
-			continue
-		}
-		t.stats.Delivered++
-		w.reply <- d
-		return true
-	}
-	return false
-}
-
 func (t *Topic) evictExpired(now time.Time) {
 	for objID, sess := range t.sessions {
 		if !now.Before(sess.serveUntil) {
 			t.dropSession(objID)
 		}
 	}
-	for _, d := range t.deliveries {
-		if d.state == delivUnresolved && !now.Before(d.serveUntil) {
-			d.state = delivExpired
+	for sessID, entry := range t.deliveries {
+		if !now.Before(entry.serveUntil) {
+			entry.state.Store(delivExpired)
+			delete(t.deliveries, sessID)
 			t.unresolvedCnt--
 			t.stats.ExpiredUnresolved++
 		}
@@ -763,9 +765,9 @@ func (t *Topic) earliestExpiry() (time.Time, bool) {
 			minT, found = sess.serveUntil, true
 		}
 	}
-	for _, d := range t.deliveries {
-		if d.state == delivUnresolved && (!found || d.serveUntil.Before(minT)) {
-			minT, found = d.serveUntil, true
+	for _, entry := range t.deliveries {
+		if !found || entry.serveUntil.Before(minT) {
+			minT, found = entry.serveUntil, true
 		}
 	}
 	return minT, found

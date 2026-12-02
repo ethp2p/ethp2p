@@ -38,7 +38,7 @@ raw_shard     = shard_bytes[shard_len]                          # identical leng
 | `n` (`DataShards + ParityShards`) | `uint16_be` | MUST satisfy `k <= n <= MAX_RS_SHARDS` (1024). |
 | `shard_idx` | `uint16_be` | MUST satisfy `0 <= shard_idx < n`. |
 | `merkle_proof` | `depth * 32` bytes | `depth = log2(nextPow2(n))` sibling 32-byte digests ordered bottom-up (leaf sibling first, root child sibling last). |
-| `shard_len` | derived from `obj_len`, `k`, `n` | `ceil(obj_len / k)`, rounded up to a multiple of 64 bytes when `n >= 256` (leopard block alignment). |
+| `shard_len` | derived from `obj_len`, `k`, `n` | `ceil(obj_len / k)`, rounded up to a multiple of 64 bytes when `n > 256` and `n > k` (GF(2^16) Leopard block alignment in `klauspost/reedsolomon`). |
 
 There are NO relay bitmap routing updates on the wire.
 
@@ -74,6 +74,7 @@ The Merkle tree over all `n` shards is deterministic and domain-separated to pre
 | ---- | ----: |
 | `SchemeID` | `2` |
 | `MAX_RS_SHARDS` (`k + parity`) | `1024` (`k >= 1`, `n >= k`) |
+| `maxRSWorkspace` | `128 MiB` (worst-case shard/Leopard working memory) |
 | `DefaultConfig().DataShards` (`k`) | `16` |
 | `DefaultConfig().ParityShards` (`n - k`) | `16` (`n = 32`) |
 | `DefaultConfig().ForwardMultiplier` | `4` |
@@ -102,7 +103,8 @@ be 95 dc 6b ... 3d d8 15 sibling 1: node(2, 3) (32 bytes)
 
 **Configuration and `Open` validation.**
 `rs.NewScheme(cfg)` validates `DataShards >= 1`, `ParityShards >= 0`, `DataShards + ParityShards <= MAX_RS_SHARDS` (1024), and `ForwardMultiplier >= 1`.
-`Scheme.Open(m)` strictly validates `len(m.Params) == 4`, `k >= 1`, `k <= n <= MAX_RS_SHARDS`, and `m.ObjectLength >= 1` BEFORE allocating any per-shard arrays.
+`Scheme.Open(m)` strictly validates `m.SchemeID == SchemeID`, `len(m.Params) == 4`, `m.ObjectLength >= 1`, exact fixed-geometry match `k == cfg.DataShards && n == cfg.DataShards + cfg.ParityShards`, and worst-case shard/Leopard workspace `<= maxRSWorkspace` (128 MiB, also enforced in `Encode`) BEFORE allocating any per-shard arrays.
+`Scheme.PieceSize(m, header)` validates the manifest, `len(header) == 2 + depth*32`, and `shard_idx < n`, returning exact `shard_len` before body allocation or stream read.
 
 **Encoding (`Scheme.Encode`).**
 The origin splits `data` into `k` contiguous slices of `shard_len` bytes (zero-padding the tail of shard `k - 1`), computes `n - k` parity shards via `klauspost/reedsolomon`, builds the domain-separated SHA-256 Merkle tree, and sets `Manifest.Commitment` to the Merkle root.
@@ -125,18 +127,18 @@ A shard is eligible for peer `to` when:
 1. This node holds the shard.
 2. Peer `to`'s monotonic inventory does NOT mark `to` as holding the shard.
 3. No send of that shard to `to` is currently in flight.
-4. For a relay (not origin), the shard's forward count is below `ForwardMultiplier`.
+4. For a relay (not origin), `sentCount[idx] + inflightCount[idx] < ForwardMultiplier` (accounting for concurrent in-flight sends so fan-out never exceeds `ForwardMultiplier`).
 
-Among eligible shards, `Next(to)` selects the shard with the lowest allocation count, breaking ties by a deterministic per-session permutation (`(seed ^ uint64(i)*0x9E3779B97F4A7C15) >> 32`) so neighboring relays spread distinct shards without coordination.
+Among eligible shards, `Next(to)` selects the shard with the lowest allocation count, breaking ties by a deterministic per-session hash of `(seed, to, idx)` so neighboring relays spread distinct shards without coordination.
 
 `Sent(to, header, result)` enforces strict monotonic inventory accounting:
 
 | `SendResult.Outcome` | Peer inventory for `idx` | Relay forward count | Allocation / in-flight |
 | -------------------- | ------------------------ | ------------------- | ---------------------- |
-| `SendWritten` | Mark `to` has `idx` | Increment by 1 | Release in-flight; keep allocation count |
-| `SendRemoteRedundant` | Mark `to` has `idx` | Do NOT consume forward count | Release in-flight; keep allocation count |
-| `SendCancelled` | Preserve existing bit (NEVER clear!) | Do NOT consume forward count | Release in-flight; undo allocation count |
-| `SendFailed` | Do NOT mark `to` has `idx` | Do NOT consume forward count | Release in-flight; undo allocation count |
+| `SendWritten` | Mark `to` has `idx` | Increment by 1 | Release in-flight (`inflightCount--`); keep allocation count |
+| `SendRemoteRedundant` | Mark `to` has `idx` | Do NOT consume forward count | Release in-flight (`inflightCount--`); undo allocation count |
+| `SendCancelled` | Preserve existing bit (NEVER clear!) | Do NOT consume forward count | Release in-flight (`inflightCount--`); undo allocation count |
+| `SendFailed` | Do NOT mark `to` has `idx` | Do NOT consume forward count | Release in-flight (`inflightCount--`); undo allocation count |
 
 Clearing a peer's inventory bit on `SendCancelled` is forbidden: if the peer already sent or acknowledged `idx`, clearing it causes immediate redundant re-offers.
 
@@ -150,7 +152,7 @@ Verification of the decoded object against application rules or `ObjectID` proce
 - **Second-preimage / odd-`n` padding ambiguity:** Distinct domain tags (`0x00` data leaf, `0x01` internal node, `0x02` empty leaf with index) ensure internal nodes cannot masquerade as leaves and non-power-of-two `n` values have unique canonical trees.
 - **Unauthenticated commitment:** Merkle proofs authenticate shards against `Manifest.Commitment`.
   Under `VerifiedCutThrough`, the application's `Admit` callback MUST verify `Offer.Evidence` binds `Offer.Commitment` to an authorized publisher.
-- **Bad shard geometry:** `Scheme.Open` rejects `k = 0`, `n < k`, `n > MAX_RS_SHARDS` (1024), or `obj_len = 0` before allocating any arrays.
+- **Bad or spoofed shard geometry / Leopard OOM:** `Scheme.Open` enforces exact match with configured `(DataShards, DataShards+ParityShards)` and bounds worst-case shard/Leopard workspace to `maxRSWorkspace` (128 MiB) before allocating any arrays, preventing `(k, n)` parameter spoofing and arbitrary-geometry Leopard workspace OOMs.
 
 ## Rationale
 

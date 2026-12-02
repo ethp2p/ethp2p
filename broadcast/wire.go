@@ -174,6 +174,25 @@ func decodeEnoughDatagram(b []byte) (TopicID, ObjectID, bool) {
 	return TopicID(topicBytes), id, true
 }
 
+func readExact(r io.Reader, size int) ([]byte, error) {
+	buf := make([]byte, size)
+	if _, err := io.ReadFull(r, buf); err != nil {
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return nil, fmt.Errorf("%w: truncated body (want %d bytes)", errMalformedWire, size)
+		}
+		return nil, err
+	}
+	var extra [1]byte
+	n, err := r.Read(extra[:])
+	if n > 0 {
+		return nil, errBodyTooLarge
+	}
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, err
+	}
+	return buf, nil
+}
+
 func readBounded(r io.Reader, limit int64) ([]byte, error) {
 	body, err := io.ReadAll(io.LimitReader(r, limit+1))
 	if err != nil {

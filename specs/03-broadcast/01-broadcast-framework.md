@@ -58,7 +58,7 @@ Broadcast uses protocol 1 and defines two protocol-namespace outcome codes (`val
 | 1 | `0x03` | `Redundant` | Receiver already holds the piece, already has enough pieces to decode, or has retired/completed the object. |
 | 2 | `0x05` | `NotInterested` | Receiver is not joined to the topic, or `Admit` refused the offer without peer fault (`ErrNotWanted`). |
 
-Broadcast also uses stack codes `Unspecified` (`0x00`), `Refused` (`0x02`, malformed frames, invalid offers/proofs, or overloaded delivery queue), and `Timeout` (`0x04`).
+Broadcast also uses stack codes `Unspecified` (`0x00`), `Refused` (`0x02`, malformed frames, invalid offers/proofs, or overloaded delivery queue), `Timeout` (`0x04`, header or body read deadline exceeded), `BadHeader` (`0x10`, invalid or unknown stream kind), `Closing` (`0x14`, peer or topic shutdown), and `ControlViolation` (`0x16`, duplicate or malformed control stream).
 
 ## Pull delivery and verdicts
 
@@ -84,9 +84,9 @@ Application consumption is pull-based via `Topic.Receive(ctx) (*Delivery, error)
 Publishing does not echo locally to `Topic.Receive`; re-publishing an identical `(ObjectID, Commitment)` is idempotent.
 
 **Pre-body offer admission (`TopicConfig.Admit`).**
-For every unknown inbound object, the peer reader parses the bounded header (`HEADER` or `SHARD_HEAD`), validates topic subscription and size bounds, and invokes `Admit(ctx, Offer{From, ID, Size, Commitment, Evidence})` off-actor BEFORE allocating or reading the payload body:
+For every unknown inbound object, the peer reader parses the bounded header (`HEADER` or `SHARD_HEAD`), validates topic subscription and size bounds, and invokes `Admit(ctx, Offer{From, ID, Size, Commitment, SchemeID, Params, Evidence})` off-actor BEFORE allocating or reading the payload body:
 
-- Returning `(serveUntil, nil)` admits the object for serving until `serveUntil` (if `Admit` is `nil`, objects are admitted with a default 30-second TTL).
+- Returning `(serveUntil, nil)` admits the object for serving until `serveUntil`. For `AfterValidation`, a `nil` `Admit` admits objects with a default 30-second TTL; `Engine.Join` MUST reject `VerifiedCutThrough` with a `nil` `Admit`.
 - Returning `ErrNotWanted` refuses the stream with `NotInterested` and zero peer fault.
 - Returning `broadcast.Invalid(err)` refuses the stream with `Refused` and reports `FaultBadOffer` to `OnFault` for `Offer.From`.
 
@@ -125,6 +125,10 @@ type Session interface {
     Sent(to PeerKey, header []byte, r SendResult)          // Topic actor ONLY
     Detach(PeerKey)                                        // Topic actor ONLY
     Decode(context.Context) ([]byte, error)                // decode worker once; inputs frozen
+}
+
+type PieceSizer interface {
+    PieceSize(m Manifest, header []byte) (int, error)      // optional pre-body header validation & exact body length
 }
 
 type Routing interface {
@@ -176,7 +180,7 @@ Off-actor completions MUST be fenced by `(sessionID, connID)` so stale results f
 Library hot paths MUST NOT emit `slog` logs.
 Instead:
 
-- Peer faults (`FaultBadOffer`, `FaultBadPieceProof`, `FaultMalformedWire`, `FaultInvalidObject`) are reported reliably off-actor via `TopicConfig.OnFault(Fault)`.
+- Peer faults (`FaultBadOffer`, `FaultBadPieceProof`, `FaultMalformedWire`, `FaultInvalidObject`) are reported reliably off-actor via `TopicConfig.OnFault(Fault)`. `Topic.Close()` drains already-queued faults before returning (callers MUST NOT invoke `Topic.Close()` or `Engine.Close()` synchronously inside `OnFault`).
 - Counters are exposed via `Topic.Stats()` (`Peers`, `ActiveSessions`, `PendingDeliveries`, `PendingBytes`, `UnresolvedDeliveries`, `Published`, `Delivered`, `RefusedOverloaded`, `ExpiredUnresolved`, `PayloadBytesSent`, `PayloadBytesRecv`, `WastedBytesSent`).
 - Real-time simulation and telemetry hooks plug into non-blocking `Observer` (`OnPublish`, `OnPieceRecv`, `OnPieceSent`, `OnDecoded`).
 

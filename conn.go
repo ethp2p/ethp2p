@@ -187,9 +187,13 @@ func (s *Stack) commitConn(
 	_ = replaced.conn.CloseWithCode(wire.Duplicate)
 
 	s.mu.Lock()
-	if s.closed || s.peers[remoteID] != pc {
+	if s.closed {
 		s.mu.Unlock()
-		return info, nil
+		return PeerInfo{}, ErrStackClosed
+	}
+	if s.peers[remoteID] != pc {
+		s.mu.Unlock()
+		return PeerInfo{}, &transport.ConnClosedError{Code: wire.Duplicate}
 	}
 	if pc.conn.Context().Err() != nil {
 		uni, bidi := s.retireLocked(pc, wrapPeerCause(context.Cause(pc.conn.Context())), true)

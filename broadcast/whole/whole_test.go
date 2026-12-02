@@ -45,6 +45,18 @@ func TestWholeEncodeOpenVerifyAndSessionState(t *testing.T) {
 		t.Fatalf("unexpected manifest: %+v", m)
 	}
 
+	// PieceSizer validates empty header and returns exact ObjectLength.
+	sizer, ok := sc.(broadcast.PieceSizer)
+	if !ok {
+		t.Fatal("whole scheme must implement broadcast.PieceSizer")
+	}
+	if sz, err := sizer.PieceSize(m, nil); err != nil || sz != len(raw) {
+		t.Fatalf("PieceSize = (%d, %v), want (%d, nil)", sz, err, len(raw))
+	}
+	if _, err := sizer.PieceSize(m, []byte{1}); err == nil {
+		t.Fatal("PieceSize accepted non-empty header")
+	}
+
 	// Open rejects invalid manifests before allocating.
 	for name, bad := range map[string]broadcast.Manifest{
 		"wrong scheme":    {ObjectID: id, Commitment: id, SchemeID: 2, ObjectLength: 10},

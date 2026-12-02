@@ -23,6 +23,8 @@ const (
 	SchemeID uint8 = 2
 	// MaxRSShards is the hard upper bound on total shards (data + parity).
 	MaxRSShards = 1024
+	// maxRSWorkspace caps worst-case shard/Leopard working memory per object.
+	maxRSWorkspace uint64 = 128 << 20
 )
 
 // Config configures a Reed-Solomon [broadcast.Scheme].
@@ -42,6 +44,8 @@ type scheme struct {
 	cfg Config
 	enc reedsolomon.Encoder // nil when ParityShards == 0
 }
+
+var _ broadcast.PieceSizer = (*scheme)(nil)
 
 // NewScheme validates cfg and returns a Reed-Solomon [broadcast.Scheme].
 func NewScheme(cfg Config) (broadcast.Scheme, error) {
@@ -71,6 +75,9 @@ func (s *scheme) Encode(id broadcast.ObjectID, data []byte) (broadcast.Manifest,
 	k, n := s.cfg.DataShards, s.cfg.DataShards+s.cfg.ParityShards
 	objLen := uint32(len(data))
 	sLen := shardSize(objLen, k, n)
+	if ws := rsWorkspaceBytes(sLen, k, n); ws > maxRSWorkspace {
+		return broadcast.Manifest{}, nil, fmt.Errorf("rs: workspace %d exceeds limit %d (len=%d k=%d n=%d)", ws, maxRSWorkspace, objLen, k, n)
+	}
 
 	backing := make([]byte, n*sLen)
 	copy(backing, data)
@@ -104,22 +111,45 @@ func (s *scheme) Encode(id broadcast.ObjectID, data []byte) (broadcast.Manifest,
 }
 
 func (s *scheme) Open(m broadcast.Manifest) (broadcast.Session, error) {
-	if m.SchemeID != SchemeID || len(m.Params) != 4 || m.ObjectLength == 0 {
-		return nil, fmt.Errorf("rs: invalid manifest scheme=%d params=%d len=%d", m.SchemeID, len(m.Params), m.ObjectLength)
-	}
-	k := int(binary.BigEndian.Uint16(m.Params[0:2]))
-	n := int(binary.BigEndian.Uint16(m.Params[2:4]))
-	if k < 1 || n < k || n > MaxRSShards {
-		return nil, fmt.Errorf("rs: invalid geometry k=%d n=%d", k, n)
+	k, n, _, err := s.validateManifest(m)
+	if err != nil {
+		return nil, err
 	}
 	return s.newSession(m.Commitment, m.ObjectLength, k, n, nil), nil
 }
 
-func (s *scheme) newSession(comm [32]byte, objLen uint32, k, n int, originShards [][]byte) *session {
-	var enc reedsolomon.Encoder
-	if k == s.cfg.DataShards && n == s.cfg.DataShards+s.cfg.ParityShards {
-		enc = s.enc
+func (s *scheme) PieceSize(m broadcast.Manifest, header []byte) (int, error) {
+	_, n, sLen, err := s.validateManifest(m)
+	if err != nil {
+		return 0, err
 	}
+	wantHdr := 2 + merkleDepth(n)*sha256.Size
+	if len(header) != wantHdr {
+		return 0, fmt.Errorf("rs: invalid piece header length %d != %d", len(header), wantHdr)
+	}
+	if idx := int(binary.BigEndian.Uint16(header[:2])); idx >= n {
+		return 0, fmt.Errorf("rs: shard index %d >= %d", idx, n)
+	}
+	return sLen, nil
+}
+
+func (s *scheme) validateManifest(m broadcast.Manifest) (k, n, sLen int, err error) {
+	if m.SchemeID != SchemeID || len(m.Params) != 4 || m.ObjectLength == 0 {
+		return 0, 0, 0, fmt.Errorf("rs: invalid manifest scheme=%d params=%d len=%d", m.SchemeID, len(m.Params), m.ObjectLength)
+	}
+	k = int(binary.BigEndian.Uint16(m.Params[0:2]))
+	n = int(binary.BigEndian.Uint16(m.Params[2:4]))
+	if k != s.cfg.DataShards || n != s.cfg.DataShards+s.cfg.ParityShards {
+		return 0, 0, 0, fmt.Errorf("rs: manifest geometry k=%d n=%d != configured k=%d n=%d", k, n, s.cfg.DataShards, s.cfg.DataShards+s.cfg.ParityShards)
+	}
+	sLen = shardSize(m.ObjectLength, k, n)
+	if ws := rsWorkspaceBytes(sLen, k, n); ws > maxRSWorkspace {
+		return 0, 0, 0, fmt.Errorf("rs: workspace %d exceeds limit %d (len=%d k=%d n=%d)", ws, maxRSWorkspace, m.ObjectLength, k, n)
+	}
+	return k, n, sLen, nil
+}
+
+func (s *scheme) newSession(comm [32]byte, objLen uint32, k, n int, originShards [][]byte) *session {
 	shards := originShards
 	if shards == nil {
 		shards = make([][]byte, n)
@@ -128,9 +158,9 @@ func (s *scheme) newSession(comm [32]byte, objLen uint32, k, n int, originShards
 		commitment: comm, objLen: objLen, k: k, n: n,
 		shardLen: shardSize(objLen, k, n), proofDepth: merkleDepth(n),
 		isOrigin: originShards != nil, forwardMult: s.cfg.ForwardMultiplier,
-		seed: rand.Uint64() ^ binary.BigEndian.Uint64(comm[:8]), enc: enc,
+		seed: rand.Uint64() ^ binary.BigEndian.Uint64(comm[:8]), enc: s.enc,
 		shards: shards, headers: make([][]byte, n),
-		allocCount: make([]int, n), sentCount: make([]int, n),
+		allocCount: make([]int, n), sentCount: make([]int, n), inflightCount: make([]int, n),
 		peers: make(map[broadcast.PeerKey]*peerState),
 	}
 }
@@ -158,10 +188,10 @@ type session struct {
 	decodeShards               [][]byte // frozen by Add before returning decodable == true
 
 	// Actor-owned mutable state (Topic.run goroutine exclusively).
-	shards, headers                 [][]byte
-	haveList, allocCount, sentCount []int
-	decodable                       bool
-	peers                           map[broadcast.PeerKey]*peerState
+	shards, headers                                [][]byte
+	haveList, allocCount, sentCount, inflightCount []int
+	decodable                                      bool
+	peers                                          map[broadcast.PeerKey]*peerState
 }
 
 func (s *session) parseHeader(header []byte) (int, bool) {
@@ -221,7 +251,7 @@ func (s *session) Next(to broadcast.PeerKey) ([]byte, []byte, bool) {
 	var bestPrio uint64
 	for _, idx := range s.haveList {
 		if (ps != nil && (ps.has.get(idx) || ps.inflight.get(idx))) ||
-			(!s.isOrigin && s.sentCount[idx] >= s.forwardMult) {
+			(!s.isOrigin && s.sentCount[idx]+s.inflightCount[idx] >= s.forwardMult) {
 			continue
 		}
 		alloc := s.allocCount[idx]
@@ -234,6 +264,7 @@ func (s *session) Next(to broadcast.PeerKey) ([]byte, []byte, bool) {
 		return nil, nil, false
 	}
 	s.peer(to).inflight.set(bestIdx)
+	s.inflightCount[bestIdx]++
 	s.allocCount[bestIdx]++
 	return s.headers[bestIdx], s.shards[bestIdx], true
 }
@@ -249,6 +280,9 @@ func (s *session) Sent(to broadcast.PeerKey, header []byte, r broadcast.SendResu
 	}
 	wasInflight := ps.inflight.get(idx)
 	ps.inflight.clear(idx)
+	if wasInflight && s.inflightCount[idx] > 0 {
+		s.inflightCount[idx]--
+	}
 
 	switch r.Outcome {
 	case broadcast.SendWritten:
@@ -274,8 +308,13 @@ func (s *session) Detach(k broadcast.PeerKey) {
 	for w, word := range ps.inflight {
 		for word != 0 {
 			tz := bits.TrailingZeros64(word)
-			if idx := w*64 + tz; idx < s.n && s.allocCount[idx] > 0 {
-				s.allocCount[idx]--
+			if idx := w*64 + tz; idx < s.n {
+				if s.inflightCount[idx] > 0 {
+					s.inflightCount[idx]--
+				}
+				if s.allocCount[idx] > 0 {
+					s.allocCount[idx]--
+				}
 			}
 			word &^= 1 << tz
 		}
@@ -292,17 +331,10 @@ func (s *session) Decode(ctx context.Context) ([]byte, error) {
 	}
 	work := slices.Clone(s.decodeShards)
 	if slices.ContainsFunc(work[:s.k], func(b []byte) bool { return len(b) == 0 }) {
-		if s.n == s.k {
+		if s.n == s.k || s.enc == nil {
 			return nil, errors.New("rs: missing data shard with zero parity")
 		}
-		enc := s.enc
-		if enc == nil {
-			var err error
-			if enc, err = reedsolomon.New(s.k, s.n-s.k); err != nil {
-				return nil, fmt.Errorf("rs: create decoder: %w", err)
-			}
-		}
-		if err := enc.ReconstructData(work); err != nil {
+		if err := s.enc.ReconstructData(work); err != nil {
 			return nil, fmt.Errorf("rs: reconstruct data: %w", err)
 		}
 		if err := ctx.Err(); err != nil {
@@ -323,6 +355,15 @@ func (s *session) peer(k broadcast.PeerKey) *peerState {
 		s.peers[k] = ps
 	}
 	return ps
+}
+
+func rsWorkspaceBytes(sLen, k, n int) uint64 {
+	workShards := uint64(1) << merkleDepth(n)
+	if n > 256 && n > k {
+		m := 1 << merkleDepth(n-k)
+		workShards = max(workShards, uint64(1)<<merkleDepth(m+k))
+	}
+	return uint64(sLen) * workShards
 }
 
 func shardSize(objLen uint32, k, n int) int {

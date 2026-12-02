@@ -103,12 +103,15 @@ func (d *faultDispatcher) emit(f Fault) {
 	signalNonBlocking(d.wake)
 }
 
+// close stops accepting new faults and signals the dispatcher goroutine to
+// drain any already-queued faults before exiting. Callers must not invoke
+// Topic.Close or Engine.Close synchronously inside OnFault.
 func (d *faultDispatcher) close() {
 	if d == nil {
 		return
 	}
 	d.mu.Lock()
-	d.closed, d.queue = true, nil
+	d.closed = true
 	d.mu.Unlock()
 	signalNonBlocking(d.wake)
 }
@@ -116,11 +119,11 @@ func (d *faultDispatcher) close() {
 func (d *faultDispatcher) run() {
 	for {
 		d.mu.Lock()
-		if d.closed {
-			d.mu.Unlock()
-			return
-		}
 		if len(d.queue) == 0 {
+			if d.closed {
+				d.mu.Unlock()
+				return
+			}
 			d.mu.Unlock()
 			<-d.wake
 			continue

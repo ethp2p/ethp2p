@@ -23,6 +23,7 @@ import (
 	"github.com/ethp2p/ethp2p/identity"
 	"github.com/ethp2p/ethp2p/transport"
 	"github.com/ethp2p/ethp2p/wire"
+	"github.com/quic-go/quic-go"
 )
 
 type rawPiece struct {
@@ -148,10 +149,29 @@ func TestRSMerkleVerificationAndReconstruction(t *testing.T) {
 				t.Fatalf("origin.Decode mismatch: err=%v", err)
 			}
 
-			// Open on a receiver configured with DefaultConfig() to prove bounded-geometry interop.
-			recvScheme, err := rs.NewScheme(rs.DefaultConfig())
+			// Open on a receiver configured with the matching fixed geometry.
+			recvScheme, err := rs.NewScheme(rs.Config{
+				DataShards:        g.k,
+				ParityShards:      g.parity,
+				ForwardMultiplier: 4,
+			})
 			if err != nil {
 				t.Fatal(err)
+			}
+			sizer, ok := recvScheme.(broadcast.PieceSizer)
+			if !ok {
+				t.Fatal("rs scheme must implement broadcast.PieceSizer")
+			}
+			if sz, err := sizer.PieceSize(m, shards[0].hdr); err != nil || sz != len(shards[0].body) {
+				t.Fatalf("PieceSize = (%d, %v), want (%d, nil)", sz, err, len(shards[0].body))
+			}
+			if _, err := sizer.PieceSize(m, shards[0].hdr[:1]); err == nil {
+				t.Fatal("PieceSize accepted truncated header")
+			}
+			oobHdr := bytes.Clone(shards[0].hdr)
+			binary.BigEndian.PutUint16(oobHdr[:2], uint16(n))
+			if _, err := sizer.PieceSize(m, oobHdr); err == nil {
+				t.Fatal("PieceSize accepted out-of-range shard index")
 			}
 			relay, err := recvScheme.Open(m)
 			if err != nil {
@@ -458,6 +478,9 @@ func TestRSOpenRejectsBadGeometryBeforeAllocating(t *testing.T) {
 		{name: "n_gt_max", m: broadcast.Manifest{SchemeID: rs.SchemeID, ObjectLength: 1024, Params: mkParams(16, rs.MaxRSShards+1)}},
 		{name: "n_65535", m: broadcast.Manifest{SchemeID: rs.SchemeID, ObjectLength: 1024, Params: mkParams(1, 65535)}},
 		{name: "zero_objlen", m: broadcast.Manifest{SchemeID: rs.SchemeID, ObjectLength: 0, Params: mkParams(4, 8)}},
+		{name: "mismatched_kn_smaller", m: broadcast.Manifest{SchemeID: rs.SchemeID, ObjectLength: 1024, Params: mkParams(8, 16)}},
+		{name: "mismatched_kn_spoofed_n", m: broadcast.Manifest{SchemeID: rs.SchemeID, ObjectLength: 1024, Params: mkParams(16, 17)}},
+		{name: "mismatched_kn_leopard", m: broadcast.Manifest{SchemeID: rs.SchemeID, ObjectLength: 1024, Params: mkParams(130, 260)}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -465,6 +488,19 @@ func TestRSOpenRejectsBadGeometryBeforeAllocating(t *testing.T) {
 				t.Fatalf("Open(%s) = (%v, %v), want error", tc.name, sess, err)
 			}
 		})
+	}
+
+	// Verify worst-case Leopard workspace bound (> 128 MiB) is rejected in both Encode and Open.
+	wideScheme, err := rs.NewScheme(rs.Config{DataShards: 1, ParityShards: 256, ForwardMultiplier: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wideManifest := broadcast.Manifest{SchemeID: rs.SchemeID, ObjectLength: 1 << 20, Params: mkParams(1, 257)}
+	if _, err := wideScheme.Open(wideManifest); err == nil {
+		t.Fatal("Open accepted manifest exceeding maxRSWorkspace")
+	}
+	if _, _, err := wideScheme.Encode(broadcast.ObjectID{1}, make([]byte, 1<<20)); err == nil {
+		t.Fatal("Encode accepted payload exceeding maxRSWorkspace")
 	}
 
 	// Verify rejecting an adversarial n=65535 manifest performs no large shard-table allocation.
@@ -610,20 +646,26 @@ func TestRSLiveMultiHopCutThroughAndAfterValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Topic 1: VerifiedCutThrough across the diamond.
-	cutA, err := a.eng.Join("rs-cut", broadcast.TopicConfig{Scheme: sc, Relay: broadcast.VerifiedCutThrough})
+	// Topic 1: VerifiedCutThrough across the diamond (with explicit Admit verifier).
+	cutAdmit := func(_ context.Context, off broadcast.Offer) (time.Time, error) {
+		if off.SchemeID != rs.SchemeID || len(off.Params) != 4 || !bytes.Equal(off.Evidence, off.Commitment[:]) {
+			return time.Time{}, broadcast.Invalid(errors.New("rs: invalid cut-through offer"))
+		}
+		return time.Now().Add(15 * time.Second), nil
+	}
+	cutA, err := a.eng.Join("rs-cut", broadcast.TopicConfig{Scheme: sc, Relay: broadcast.VerifiedCutThrough, Admit: cutAdmit})
 	if err != nil {
 		t.Fatal(err)
 	}
-	cutB, err := b.eng.Join("rs-cut", broadcast.TopicConfig{Scheme: sc, Relay: broadcast.VerifiedCutThrough})
+	cutB, err := b.eng.Join("rs-cut", broadcast.TopicConfig{Scheme: sc, Relay: broadcast.VerifiedCutThrough, Admit: cutAdmit})
 	if err != nil {
 		t.Fatal(err)
 	}
-	cutD, err := d.eng.Join("rs-cut", broadcast.TopicConfig{Scheme: sc, Relay: broadcast.VerifiedCutThrough})
+	cutD, err := d.eng.Join("rs-cut", broadcast.TopicConfig{Scheme: sc, Relay: broadcast.VerifiedCutThrough, Admit: cutAdmit})
 	if err != nil {
 		t.Fatal(err)
 	}
-	cutC, err := c.eng.Join("rs-cut", broadcast.TopicConfig{Scheme: sc, Relay: broadcast.VerifiedCutThrough})
+	cutC, err := c.eng.Join("rs-cut", broadcast.TopicConfig{Scheme: sc, Relay: broadcast.VerifiedCutThrough, Admit: cutAdmit})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -675,7 +717,11 @@ func TestRSLiveMultiHopCutThroughAndAfterValidation(t *testing.T) {
 		cutPayload[i] = byte(i*19 + 3)
 	}
 	cutID := sha256.Sum256(cutPayload)
-	if err := cutA.Publish(ctx, broadcast.Object{ID: cutID, Data: cutPayload}, broadcast.PublishOptions{}); err != nil {
+	if err := cutA.Publish(ctx, broadcast.Object{ID: cutID, Data: cutPayload}, broadcast.PublishOptions{
+		Attest: func(_ context.Context, m broadcast.Manifest) ([]byte, error) {
+			return m.Commitment[:], nil
+		},
+	}); err != nil {
 		t.Fatalf("cutA.Publish: %v", err)
 	}
 	delC, err := cutC.Receive(ctx)
@@ -751,9 +797,16 @@ func TestRSLiveTamperedShardEmitsFaultAndNeverForwards(t *testing.T) {
 	}
 
 	faultCh := make(chan broadcast.Fault, 8)
+	cutAdmit := func(_ context.Context, off broadcast.Offer) (time.Time, error) {
+		if off.SchemeID != rs.SchemeID || len(off.Params) != 4 || !bytes.Equal(off.Evidence, off.Commitment[:]) {
+			return time.Time{}, broadcast.Invalid(errors.New("rs: invalid cut-through offer"))
+		}
+		return time.Now().Add(15 * time.Second), nil
+	}
 	tB, err := b.eng.Join("rs-tamper", broadcast.TopicConfig{
 		Scheme:  sc,
 		Relay:   broadcast.VerifiedCutThrough,
+		Admit:   cutAdmit,
 		OnFault: func(f broadcast.Fault) { faultCh <- f },
 	})
 	if err != nil {
@@ -762,6 +815,7 @@ func TestRSLiveTamperedShardEmitsFaultAndNeverForwards(t *testing.T) {
 	tC, err := c.eng.Join("rs-tamper", broadcast.TopicConfig{
 		Scheme: sc,
 		Relay:  broadcast.VerifiedCutThrough,
+		Admit:  cutAdmit,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -812,6 +866,14 @@ func TestRSLiveTamperedShardEmitsFaultAndNeverForwards(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	ctrl, err := rawPeer.OpenUniStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ctrl.Write(frame.Append(wire.AppendHeader(nil, 0), 1, []byte("rs-tamper"))); err != nil {
+		t.Fatal(err)
+	}
+	waitPeers(t, ctx, tB, 2)
 
 	payload := bytes.Repeat([]byte("tamper-check-"), 128)
 	id := sha256.Sum256(payload)
@@ -837,7 +899,7 @@ func TestRSLiveTamperedShardEmitsFaultAndNeverForwards(t *testing.T) {
 		headBody = append(headBody, m.SchemeID)
 		headBody = binary.AppendUvarint(headBody, uint64(m.ObjectLength))
 		headBody = appendLB(headBody, m.Params)
-		headBody = appendLB(headBody, nil) // evidence
+		headBody = appendLB(headBody, m.Commitment[:]) // evidence
 		headBody = appendLB(headBody, hdr)
 
 		wireHead := frame.Append(wire.AppendHeader(nil, 2), 1, headBody)
@@ -893,5 +955,330 @@ func TestRSLiveTamperedShardEmitsFaultAndNeverForwards(t *testing.T) {
 done:
 	if fmt.Sprintf("%x", delC.ID[:4]) != fmt.Sprintf("%x", id[:4]) {
 		t.Fatal("object ID mismatch")
+	}
+}
+
+func TestRSLeopardAlignmentBoundary256And257(t *testing.T) {
+	cases := []struct {
+		name         string
+		k, parity    int
+		objLen       int
+		wantShardLen int
+	}{
+		// n == 256 uses GF(2^8): no 64-byte alignment required.
+		{name: "n_256_gf8_unaligned", k: 128, parity: 128, objLen: 128*10 + 1, wantShardLen: 11},
+		// n == 257 with parity > 0 uses GF(2^16) Leopard: 64-byte alignment required.
+		{name: "n_257_leopard_aligned64", k: 129, parity: 128, objLen: 129*10 + 1, wantShardLen: 64},
+		// n == 257 with parity == 0 never invokes Leopard: no 64-byte alignment required.
+		{name: "n_257_zero_parity_unaligned", k: 257, parity: 0, objLen: 257*10 + 1, wantShardLen: 11},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sc, err := rs.NewScheme(rs.Config{DataShards: tc.k, ParityShards: tc.parity, ForwardMultiplier: 2})
+			if err != nil {
+				t.Fatalf("NewScheme: %v", err)
+			}
+			payload := make([]byte, tc.objLen)
+			for i := range payload {
+				payload[i] = byte(i*23 + tc.k)
+			}
+			m, origin, err := sc.Encode(sha256.Sum256(payload), payload)
+			if err != nil {
+				t.Fatalf("Encode: %v", err)
+			}
+			n := tc.k + tc.parity
+			shards := collectAllShards(t, origin, n)
+			if len(shards[0].body) != tc.wantShardLen {
+				t.Fatalf("shard len = %d, want %d", len(shards[0].body), tc.wantShardLen)
+			}
+			sizer := sc.(broadcast.PieceSizer)
+			if sz, err := sizer.PieceSize(m, shards[0].hdr); err != nil || sz != tc.wantShardLen {
+				t.Fatalf("PieceSize = (%d, %v), want (%d, nil)", sz, err, tc.wantShardLen)
+			}
+			relay, err := sc.Open(m)
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			// Prefer parity shards from the tail to exercise RS/Leopard reconstruction.
+			for i := range tc.k {
+				sp := shards[n-1-i]
+				p, err := relay.Verify(sp.hdr, sp.body)
+				if err != nil {
+					t.Fatalf("Verify(%d): %v", sp.idx, err)
+				}
+				_, dec := relay.Add(1, p)
+				if dec != (i == tc.k-1) {
+					t.Fatalf("Add(%d) decodable = %v, want %v", i, dec, i == tc.k-1)
+				}
+			}
+			got, err := relay.Decode(t.Context())
+			if err != nil {
+				t.Fatalf("Decode: %v", err)
+			}
+			if !bytes.Equal(got, payload) {
+				t.Fatal("reconstructed payload mismatch")
+			}
+		})
+	}
+}
+
+func TestRSForwardMultiplierEnforcedUnderConcurrentNext(t *testing.T) {
+	sc, err := rs.NewScheme(rs.Config{DataShards: 4, ParityShards: 4, ForwardMultiplier: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := bytes.Repeat([]byte("concurrent-fm-"), 64)
+	m, origin, err := sc.Encode(sha256.Sum256(payload), payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shards := collectAllShards(t, origin, 8)
+
+	relay, err := sc.Open(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p0, err := relay.Verify(shards[0].hdr, shards[0].body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, dec := relay.Add(1, p0); v != broadcast.VerdictAccepted || dec {
+		t.Fatalf("Add = (%v, %v)", v, dec)
+	}
+
+	// 4 concurrent Next calls before any Sent: strictly 2 may succeed (ForwardMultiplier == 2).
+	hdr1, _, ok1 := relay.Next(10)
+	hdr2, _, ok2 := relay.Next(20)
+	_, _, ok3 := relay.Next(30)
+	_, _, ok4 := relay.Next(40)
+	if !ok1 || !ok2 || ok3 || ok4 {
+		t.Fatalf("concurrent Next results = (%v,%v,%v,%v), want (true,true,false,false)", ok1, ok2, ok3, ok4)
+	}
+
+	// Cancelling peer 10 releases its inflight slot for peer 30, while peer 40 stays capped.
+	relay.Sent(10, hdr1, broadcast.SendResult{Outcome: broadcast.SendCancelled})
+	hdr3, body3, ok3 := relay.Next(30)
+	if !ok3 {
+		t.Fatal("expected peer 30 to acquire slot after peer 10 cancelled")
+	}
+	if _, _, ok := relay.Next(40); ok {
+		t.Fatal("peer 40 exceeded ForwardMultiplier while 2 sends inflight")
+	}
+
+	// Detaching peer 20 while inflight releases its inflight slot for peer 40.
+	_ = hdr2
+	relay.Detach(20)
+	hdr4, body4, ok4 := relay.Next(40)
+	if !ok4 {
+		t.Fatal("expected peer 40 to acquire slot after peer 20 detached")
+	}
+
+	// Settling peers 30 and 40 as SendWritten exhausts ForwardMultiplier permanently.
+	relay.Sent(30, hdr3, broadcast.SendResult{Outcome: broadcast.SendWritten, PayloadBytes: len(body3)})
+	relay.Sent(40, hdr4, broadcast.SendResult{Outcome: broadcast.SendWritten, PayloadBytes: len(body4)})
+	if _, _, ok := relay.Next(50); ok {
+		t.Fatal("relay exceeded ForwardMultiplier after 2 SendWritten outcomes")
+	}
+}
+
+func TestRSPieceSizerRejectsBadHeaderBeforeBodyRead(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	b := newLiveNode(t)
+	sc, err := rs.NewScheme(rs.Config{DataShards: 4, ParityShards: 4, ForwardMultiplier: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	faultCh := make(chan broadcast.Fault, 8)
+	var admitCalls atomic.Int32
+	tB, err := b.eng.Join("rs-sizer", broadcast.TopicConfig{
+		Scheme:  sc,
+		OnFault: func(f broadcast.Fault) { faultCh <- f },
+		Admit: func(context.Context, broadcast.Offer) (time.Time, error) {
+			admitCalls.Add(1)
+			return time.Now().Add(10 * time.Second), nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rawKey, err := identity.GenPrivKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawPC, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawEP, err := transport.NewEndpoint(rawKey, rawPC, transport.Interop())
+	if err != nil {
+		_ = rawPC.Close()
+		t.Fatal(err)
+	}
+	if err := rawEP.Start(); err != nil {
+		_ = rawEP.Close()
+		_ = rawPC.Close()
+		t.Fatal(err)
+	}
+	rawStack, err := ethp2p.NewStack(rawEP, ethp2p.Config{PrivKey: rawKey})
+	if err != nil {
+		_ = rawEP.Close()
+		_ = rawPC.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = rawStack.Close()
+		_ = rawEP.Close()
+		_ = rawPC.Close()
+	})
+	reg, err := rawStack.Register(broadcast.Protocol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rawStack.Dial(ctx, b.addr, b.stack.PeerID()); err != nil {
+		t.Fatal(err)
+	}
+	rawPeer, err := reg.AcceptPeer(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrl, err := rawPeer.OpenUniStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ctrl.Write(frame.Append(wire.AppendHeader(nil, 0), 1, []byte("rs-sizer"))); err != nil {
+		t.Fatal(err)
+	}
+	waitPeers(t, ctx, tB, 1)
+
+	params := []byte{0, 4, 0, 8}
+	oobHdr := make([]byte, 2+3*32)
+	binary.BigEndian.PutUint16(oobHdr[:2], 8) // idx == n (out of range)
+
+	for _, tc := range []struct {
+		name string
+		id   broadcast.ObjectID
+		hdr  []byte
+	}{
+		{name: "short_header", id: broadcast.ObjectID{1}, hdr: []byte{0, 0}},
+		{name: "oob_index", id: broadcast.ObjectID{2}, hdr: oobHdr},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, err := rawPeer.OpenUniStream(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var headBody []byte
+			appendLB := func(dst, v []byte) []byte {
+				return append(binary.AppendUvarint(dst, uint64(len(v))), v...)
+			}
+			headBody = appendLB(headBody, []byte("rs-sizer"))
+			headBody = append(headBody, tc.id[:]...)
+			headBody = append(headBody, tc.id[:]...) // commitment
+			headBody = append(headBody, rs.SchemeID)
+			headBody = binary.AppendUvarint(headBody, 4096)
+			headBody = appendLB(headBody, params)
+			headBody = appendLB(headBody, nil)
+			headBody = appendLB(headBody, tc.hdr)
+			if _, err := s.Write(frame.Append(wire.AppendHeader(nil, 2), 1, headBody)); err != nil {
+				t.Fatal(err)
+			}
+			// Do not write body or close stream: receiver must reset immediately via PieceSize!
+			select {
+			case <-s.Context().Done():
+				se, ok := errors.AsType[*quic.StreamError](context.Cause(s.Context()))
+				if !ok || wire.ParseCode(uint64(se.ErrorCode)) != wire.Refused {
+					t.Fatalf("%s reset = %v, want wire.Refused", tc.name, context.Cause(s.Context()))
+				}
+			case <-ctx.Done():
+				t.Fatalf("%s: receiver did not reject bad piece header before body read", tc.name)
+			}
+			select {
+			case f := <-faultCh:
+				if f.Kind != broadcast.FaultBadPieceProof || f.Object != tc.id {
+					t.Fatalf("%s fault = %+v, want FaultBadPieceProof", tc.name, f)
+				}
+			case <-ctx.Done():
+				t.Fatalf("%s: missing FaultBadPieceProof", tc.name)
+			}
+		})
+	}
+	if admitCalls.Load() != 0 {
+		t.Fatalf("Admit called %d times on bad piece headers, want 0", admitCalls.Load())
+	}
+
+	// Also verify existing sessReceiving rejects bad piece header BEFORE body read (inActionAccept path).
+	payload := bytes.Repeat([]byte("existing-session-"), 128)
+	objID := sha256.Sum256(payload)
+	m, origin, err := sc.Encode(objID, payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shards := collectAllShards(t, origin, 8)
+	// Send valid shard 0 to install an active receiving session.
+	s0, err := rawPeer.OpenUniStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	appendLB := func(dst, v []byte) []byte {
+		return append(binary.AppendUvarint(dst, uint64(len(v))), v...)
+	}
+	var head0 []byte
+	head0 = appendLB(head0, []byte("rs-sizer"))
+	head0 = append(head0, m.ObjectID[:]...)
+	head0 = append(head0, m.Commitment[:]...)
+	head0 = append(head0, m.SchemeID)
+	head0 = binary.AppendUvarint(head0, uint64(m.ObjectLength))
+	head0 = appendLB(head0, m.Params)
+	head0 = appendLB(head0, nil)
+	head0 = appendLB(head0, shards[0].hdr)
+	if _, err := s0.Write(frame.Append(wire.AppendHeader(nil, 2), 1, head0)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s0.Write(shards[0].body); err != nil {
+		t.Fatal(err)
+	}
+	if err := s0.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if v := <-b.obs.recv; v != broadcast.VerdictAccepted {
+		t.Fatalf("shard 0 verdict = %v, want Accepted", v)
+	}
+
+	// Now send an out-of-range shard index for the EXISTING session without writing a body.
+	sBad, err := rawPeer.OpenUniStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var headBad []byte
+	headBad = appendLB(headBad, []byte("rs-sizer"))
+	headBad = append(headBad, m.ObjectID[:]...)
+	headBad = append(headBad, m.Commitment[:]...)
+	headBad = append(headBad, m.SchemeID)
+	headBad = binary.AppendUvarint(headBad, uint64(m.ObjectLength))
+	headBad = appendLB(headBad, m.Params)
+	headBad = appendLB(headBad, nil)
+	headBad = appendLB(headBad, oobHdr)
+	if _, err := sBad.Write(frame.Append(wire.AppendHeader(nil, 2), 1, headBad)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-sBad.Context().Done():
+		se, ok := errors.AsType[*quic.StreamError](context.Cause(sBad.Context()))
+		if !ok || wire.ParseCode(uint64(se.ErrorCode)) != wire.Refused {
+			t.Fatalf("existing-session bad header reset = %v, want wire.Refused", context.Cause(sBad.Context()))
+		}
+	case <-ctx.Done():
+		t.Fatal("existing session did not reject bad piece header before body read")
+	}
+	select {
+	case f := <-faultCh:
+		if f.Kind != broadcast.FaultBadPieceProof || f.Object != objID {
+			t.Fatalf("existing-session fault = %+v, want FaultBadPieceProof", f)
+		}
+	case <-ctx.Done():
+		t.Fatal("missing FaultBadPieceProof for existing session")
 	}
 }

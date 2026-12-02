@@ -30,7 +30,7 @@ broadcast_datagram = protocol_header(1) || uvarint(kind) || kind_payload
 | Enough | `3` | RFC 9221 QUIC datagram | `01 03` | n/a (datagram) | Soft-state completion hint `ENOUGH(topic_id, object_id)`. |
 
 Bidirectional streams MUST NOT be used for broadcast; a receiver MUST reset any bidirectional stream of protocol 1 with `Refused`.
-A receiver MUST reset a unidirectional stream with an unknown kind (anything other than `0`, `1`, or `2`) with `Refused`, and MUST silently discard any datagram with a kind other than `3`.
+A receiver MUST reset a unidirectional stream with an unknown or malformed kind header (anything other than `0`, `1`, or `2`) with `BadHeader`, and MUST silently discard any datagram with a kind other than `3`.
 
 ## RFC 9218 stream priority
 
@@ -68,8 +68,8 @@ UNSUB          = frame(type=2, topic_id)   # raw UTF-8/byte topic_id, 1 <= len(t
 - When a peer attaches, each side opens one outbound `kind = 0` stream (`SetPriority(0, false)`) and writes a `SUB` frame for every currently joined topic.
 - Calling `Engine.Join` sends `SUB(topic_id)` to all attached peers; calling `Topic.Close` sends `UNSUB(topic_id)`.
 - Duplicate `SUB` for an already-subscribed topic or `UNSUB` for a non-subscribed topic is an idempotent no-op.
-- A second inbound `kind = 0` stream from the same peer MUST be reset with `Refused`.
-- A frame with an empty `topic_id`, `len(topic_id) > MAX_TOPIC_ID_LEN` (128), an unknown frame type, or malformed TLP encoding MUST cancel the control stream with `Refused` and report `FaultMalformedWire`.
+- A second inbound `kind = 0` stream from the same peer MUST be reset with `ControlViolation`.
+- A frame with an empty `topic_id`, `len(topic_id) > MAX_TOPIC_ID_LEN` (128), an unknown frame type, or malformed TLP encoding MUST cancel the control stream with `ControlViolation`.
 - When a peer reconnects during an active object's serving window and sends `SUB(topic_id)`, the topic immediately attaches the peer so active serveable sessions offer pieces to it.
 
 ### Control example
@@ -88,7 +88,8 @@ Subscribing to and later unsubscribing from topic `"blocks"` (`62 6c 6f 63 6b 73
 
 ## Object kind
 
-Kind `1` (`01 01`) carries one complete whole object on a short-lived unidirectional stream (`broadcast/whole`, `SchemeID = 1`).
+Kind `1` (`01 01`) is the compact wire form carrying one complete whole object on a short-lived unidirectional stream (`broadcast/whole`, `SchemeID = 1`) whenever `Manifest.Commitment == Manifest.ObjectID` (with empty `Params` and empty `piece_header`).
+When a whole object carries an application-defined `ObjectID` that differs from its SHA-256 content commitment (`Manifest.ObjectID != Manifest.Commitment`), the sender MUST fall back to a `kind = 2` (`Shard`) stream with `scheme_id = 1`, empty `scheme_params`, and empty `piece_header` so the explicit 32-byte `commitment` is carried on the wire.
 
 ### Object stream layout
 
@@ -118,9 +119,9 @@ HEADER        = frame(type=1,
 2. If the node is not joined to `topic_id` (or the sender has not subscribed), reset read side with `NotInterested`.
 3. If the object is already decoded, retired, or in-flight/duplicate, reset read side with `Redundant`.
 4. If local `MaxPending` / `MaxBytes` delivery capacity is exhausted, increment `RefusedOverloaded` and reset read side with `Refused`.
-5. Run `TopicConfig.Admit(ctx, Offer{From, ID: object_id, Size: obj_len, Commitment: object_id, Evidence: evidence})` off-actor BEFORE reading `raw_body`.
+5. Run `TopicConfig.Admit(ctx, Offer{From, ID: object_id, Size: obj_len, Commitment: object_id, SchemeID: 1, Evidence: evidence})` off-actor BEFORE reading `raw_body`.
    Refuse with `NotInterested` on `ErrNotWanted` or `Refused` (+ `FaultBadOffer`) on `Invalid(err)`.
-6. Read exact `obj_len` bytes plus EOF, verify via `Session.Verify`, deliver via `Topic.Receive`, and fire an `ENOUGH` datagram to active peers.
+6. Apply a bounded body read deadline (`defaultBodyReadTimeout = 10 s`, capped by session `serveUntil`) and peer/topic lifetime cancellation, read exact `obj_len` bytes plus immediate EOF, verify via `Session.Verify`, deliver via `Topic.Receive`, and fire an `ENOUGH` datagram to active peers.
 
 ### Object example
 
@@ -182,8 +183,8 @@ SHARD_HEAD   = frame(type=1,
 2. **Existing session fast-path:** If `object_id` is retired, complete, decoding, or `Session.Wants(piece_header)` returns `false`, cancel read side immediately with `Redundant` BEFORE reading `raw_shard`.
    If an existing session has a different `commitment`, reject with `Refused`.
 3. **New session admission:** Check `MaxActivePerTopic` (default 256) and delivery queue capacity (`MaxPending`, `MaxBytes`); if overloaded, increment `RefusedOverloaded` and reset with `Refused`.
-   Validate `Scheme.Open(manifest)` geometry bounds and call `TopicConfig.Admit(ctx, offer)` off-actor BEFORE reading `raw_shard`.
-4. **Read and verify:** Allocate exact `shard_len` bytes, read `raw_shard` plus immediate EOF, and run `Session.Verify(piece_header, raw_shard)` on a bounded verify worker (`MaxVerifyWorkers`).
+   Validate `Scheme.Open(manifest)` geometry and workspace bounds, validate `piece_header` and exact `shard_len` via `PieceSizer.PieceSize` when implemented (resetting with `Refused` + `FaultBadPieceProof` before reading `raw_shard`), and call `TopicConfig.Admit(ctx, offer)` off-actor BEFORE reading `raw_shard`.
+4. **Read and verify:** Apply a bounded body read deadline (`defaultBodyReadTimeout = 10 s`, capped by session `serveUntil`) and peer/topic lifetime cancellation, allocate exact `shard_len` bytes, read `raw_shard` plus immediate EOF, and run `Session.Verify(piece_header, raw_shard)` on a bounded verify worker (`MaxVerifyWorkers`).
    If verification fails, reset with `Refused` and dispatch `FaultBadPieceProof` off-actor to `OnFault`.
 5. **Actor commit and relay:** Post fenced `(sessionID, connID)` verified piece to `Topic.inbox`.
    - Under `VerifiedCutThrough`, the accepted piece becomes immediately eligible for outbound dispatch (`Session.Next`).
@@ -235,6 +236,7 @@ Total wire size is `3 + len(topic_id) + 32` bytes (at most 163 bytes, well withi
 - **Early-`ENOUGH` peer cache:** A fast peer may finish decoding and send `ENOUGH` before this node has received its first shard or created a session for `object_id`.
   Each peer binding MUST remember recently received `ENOUGH(topic_id, object_id)` entries in a bounded, TTL-evicted cache so when the session is subsequently created, that peer is already marked complete and receives zero wasted shards.
 - **On receipt:** Mark the sending peer completed for `(topic_id, object_id)`, cancel any queued or in-flight outbound shard streams for `(peer, object_id)` (`SendCancelled`), and exclude that peer from future `Session.Next` calls for that object.
+- **Declined offers (`STOP_SENDING(NotInterested)`):** Observing remote `STOP_SENDING(NotInterested)` on an outbound piece stream likewise suppresses `(topic_id, object_id)` for that peer and cancels sibling in-flight sends as `SendCancelled` so declined objects are not re-offered.
 - **Fallback without datagrams:** When RFC 9221 datagrams are disabled (`MaxDatagramSize() == 0`), receivers rely solely on `STOP_SENDING(Redundant)`.
 
 ### Enough example
@@ -265,6 +267,8 @@ Every implementation MUST enforce these hard bounds before allocating payload me
 | `DEFAULT_MAX_VERIFY_WORKERS` | `runtime.GOMAXPROCS(0)` | `broadcast.Limits` |
 | `DEFAULT_MAX_DECODE_WORKERS` | `max(2, runtime.GOMAXPROCS(0)/2)` | `broadcast.Limits` |
 | `ENOUGH` re-hint cooldown | `100 ms` per `(peer, object_id)` | `broadcast/peer.go` |
+| Header read timeout | `5 s` | `broadcast/peer.go` |
+| Body read timeout | `10 s` (bounded by session `serveUntil`) | `broadcast/peer.go` |
 
 ## Failure modes
 

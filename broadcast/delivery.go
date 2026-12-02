@@ -6,10 +6,8 @@ import (
 	"time"
 )
 
-type deliveryState uint8
-
 const (
-	delivUnresolved deliveryState = iota
+	delivUnresolved uint32 = iota
 	delivExpired
 	delivRetired
 )
@@ -26,8 +24,8 @@ type Delivery struct {
 	topic      *Topic
 	sessID     uint64
 	size       int
-	serveUntil time.Time     // actor-owned
-	state      deliveryState // actor-owned
+	serveUntil time.Time
+	state      *atomic.Uint32
 	decided    atomic.Bool
 }
 
@@ -38,11 +36,6 @@ const (
 	verdictReject
 	verdictIgnore
 )
-
-type recvReq struct {
-	ctx   context.Context
-	reply chan *Delivery
-}
 
 // Accept marks the object valid and enables forwarding (under [AfterValidation])
 // for the remainder of its serving window. It returns [ErrExpired] if the
@@ -63,11 +56,28 @@ func (d *Delivery) resolve(kind verdictKind, rejectErr error) error {
 	if !d.decided.CompareAndSwap(false, true) {
 		return nil
 	}
+	if err := d.terminalErr(); err != nil {
+		return err
+	}
 	var err error
 	if !d.topic.call(context.Background(), func() {
-		err = d.topic.applyVerdict(d.sessID, d.ID, kind, rejectErr)
+		err = d.topic.applyVerdict(d, kind, rejectErr)
 	}) {
+		if terr := d.terminalErr(); terr != nil {
+			return terr
+		}
 		return ErrClosed
 	}
 	return err
+}
+
+func (d *Delivery) terminalErr() error {
+	switch d.state.Load() {
+	case delivExpired:
+		return ErrExpired
+	case delivRetired:
+		return ErrRetired
+	default:
+		return nil
+	}
 }

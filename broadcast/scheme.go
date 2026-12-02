@@ -78,6 +78,13 @@ type Session interface {
 	Decode(context.Context) ([]byte, error)
 }
 
+// PieceSizer is an optional capability interface for schemes that can validate
+// a piece header and compute its exact payload byte length before reading the
+// piece body from the wire.
+type PieceSizer interface {
+	PieceSize(m Manifest, header []byte) (int, error)
+}
+
 // Routing is an optional capability interface for schemes that exchange
 // soft-state routing or rank snapshots between peers.
 type Routing interface {

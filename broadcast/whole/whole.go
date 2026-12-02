@@ -22,6 +22,8 @@ const (
 
 type scheme struct{}
 
+var _ broadcast.PieceSizer = scheme{}
+
 // NewScheme returns a [broadcast.Scheme] that transmits each object whole as a
 // single SHA-256-committed piece.
 func NewScheme() broadcast.Scheme { return scheme{} }
@@ -44,6 +46,16 @@ func (scheme) Open(m broadcast.Manifest) (broadcast.Session, error) {
 		return nil, fmt.Errorf("whole: invalid manifest scheme=%d params=%d len=%d", m.SchemeID, len(m.Params), m.ObjectLength)
 	}
 	return &session{commitment: m.Commitment, objLen: m.ObjectLength, peers: make(map[broadcast.PeerKey]uint8)}, nil
+}
+
+func (scheme) PieceSize(m broadcast.Manifest, header []byte) (int, error) {
+	if m.SchemeID != SchemeID || len(m.Params) != 0 || m.ObjectLength == 0 {
+		return 0, fmt.Errorf("whole: invalid manifest scheme=%d params=%d len=%d", m.SchemeID, len(m.Params), m.ObjectLength)
+	}
+	if len(header) != 0 {
+		return 0, fmt.Errorf("whole: unexpected piece header length %d", len(header))
+	}
+	return int(m.ObjectLength), nil
 }
 
 type session struct {

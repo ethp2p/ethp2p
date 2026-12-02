@@ -19,13 +19,14 @@ import (
 )
 
 const (
-	headerReadTimeout = 5 * time.Second
-	enoughCooldown    = 100 * time.Millisecond
-	earlyEnoughTTL    = 2 * time.Minute
-	maxEarlyEnough    = 1024
-	maxEnoughSent     = 1024
-	maxRemoteSubs     = 1024
-	enoughQueueCap    = 64
+	headerReadTimeout      = 5 * time.Second
+	defaultBodyReadTimeout = 10 * time.Second
+	enoughCooldown         = 100 * time.Millisecond
+	earlyEnoughTTL         = 2 * time.Minute
+	maxEarlyEnough         = 1024
+	maxEnoughSent          = 1024
+	maxRemoteSubs          = 1024
+	enoughQueueCap         = 64
 )
 
 type enoughKey struct {
@@ -39,19 +40,21 @@ type controlMsg struct {
 }
 
 type sendTask struct {
-	topic    *Topic
-	sessID   uint64
-	objID    ObjectID
-	manifest Manifest
-	evidence []byte
-	header   []byte
-	body     []byte
-	urgency  int8
+	topic       *Topic
+	sessID      uint64
+	sessStopped *atomic.Bool
+	objID       ObjectID
+	manifest    Manifest
+	evidence    []byte
+	header      []byte
+	body        []byte
+	urgency     int8
 }
 
 type abortCause struct {
-	outcome SendOutcome
-	code    wire.Code
+	outcome    SendOutcome
+	code       wire.Code
+	suppressed bool
 }
 
 func (abortCause) Error() string { return "broadcast: send aborted" }
@@ -118,7 +121,7 @@ func (p *peer) run() {
 	p.wg.Go(p.outboundLoop)
 	p.wg.Wait()
 
-	p.cancelInflight(func(inflightEntry) bool { return true }, SendFailed, wire.Closing)
+	p.cancelInflight(func(inflightEntry) bool { return true }, SendFailed, wire.Closing, false)
 	for _, t := range p.engine.removePeer(p.key) {
 		t.post(func() { t.onPeerLeave(p.key) })
 	}
@@ -148,6 +151,10 @@ func (p *peer) isRemoteSubscribed(topic TopicID) bool {
 func (p *peer) hasEarlyEnough(topic TopicID, obj ObjectID) bool {
 	p.schedMu.Lock()
 	defer p.schedMu.Unlock()
+	return p.isSuppressedLocked(topic, obj)
+}
+
+func (p *peer) isSuppressedLocked(topic TopicID, obj ObjectID) bool {
 	key := enoughKey{topic: topic, obj: obj}
 	ts, ok := p.earlyEnough[key]
 	if ok && time.Since(ts) > earlyEnoughTTL {
@@ -155,6 +162,14 @@ func (p *peer) hasEarlyEnough(topic TopicID, obj ObjectID) bool {
 		return false
 	}
 	return ok
+}
+
+func (p *peer) markSuppressed(topic TopicID, obj ObjectID) {
+	now := time.Now()
+	p.schedMu.Lock()
+	evictOldest(p.earlyEnough, maxEarlyEnough, earlyEnoughTTL, now)
+	p.earlyEnough[enoughKey{topic: topic, obj: obj}] = now
+	p.schedMu.Unlock()
 }
 
 func (p *peer) notifyTopicReady(t *Topic) {
@@ -167,18 +182,18 @@ func (p *peer) notifyTopicReady(t *Topic) {
 	signalNonBlocking(p.outWake)
 }
 
-func (p *peer) cancelObject(topic TopicID, obj ObjectID, reason SendOutcome, code wire.Code) {
-	p.cancelInflight(func(e inflightEntry) bool { return e.topic == topic && e.obj == obj }, reason, code)
+func (p *peer) cancelObject(topic TopicID, obj ObjectID, reason SendOutcome, code wire.Code, suppressed bool) {
+	p.cancelInflight(func(e inflightEntry) bool { return e.topic == topic && e.obj == obj }, reason, code, suppressed)
 }
 
 func (p *peer) cancelTopic(topic TopicID) {
 	p.schedMu.Lock()
 	delete(p.ready, topic)
 	p.schedMu.Unlock()
-	p.cancelInflight(func(e inflightEntry) bool { return e.topic == topic }, SendCancelled, wire.Closing)
+	p.cancelInflight(func(e inflightEntry) bool { return e.topic == topic }, SendCancelled, wire.Closing, false)
 }
 
-func (p *peer) cancelInflight(match func(inflightEntry) bool, reason SendOutcome, code wire.Code) {
+func (p *peer) cancelInflight(match func(inflightEntry) bool, reason SendOutcome, code wire.Code, suppressed bool) {
 	p.schedMu.Lock()
 	var cancels []context.CancelCauseFunc
 	for _, e := range p.inflight {
@@ -187,7 +202,7 @@ func (p *peer) cancelInflight(match func(inflightEntry) bool, reason SendOutcome
 		}
 	}
 	p.schedMu.Unlock()
-	cause := abortCause{outcome: reason, code: code}
+	cause := abortCause{outcome: reason, code: code, suppressed: suppressed}
 	for _, fn := range cancels {
 		fn(cause)
 	}
@@ -264,13 +279,8 @@ func (p *peer) readDatagrams() {
 		if !ok {
 			continue
 		}
-		now := time.Now()
-		p.schedMu.Lock()
-		evictOldest(p.earlyEnough, maxEarlyEnough, earlyEnoughTTL, now)
-		p.earlyEnough[enoughKey{topic: topicID, obj: objID}] = now
-		p.schedMu.Unlock()
-
-		p.cancelObject(topicID, objID, SendRemoteRedundant, Redundant)
+		p.markSuppressed(topicID, objID)
+		p.cancelObject(topicID, objID, SendCancelled, Redundant, true)
 		if t := p.engine.topic(topicID); t != nil {
 			t.post(func() {
 				if sess := t.sessions[objID]; sess != nil {
@@ -293,7 +303,7 @@ func (p *peer) readStreams() {
 		kind, err := wire.ReadHeader(s)
 		if err != nil {
 			stop()
-			s.CancelRead(quicCode(wire.BadHeader))
+			s.CancelRead(quicCode(wire.TimeoutOr(err, wire.BadHeader)))
 			continue
 		}
 		switch kind {
@@ -357,19 +367,24 @@ func (p *peer) readControl(s *quic.ReceiveStream) {
 func (p *peer) handleInboundPiece(kind wire.Protocol, s *quic.ReceiveStream) {
 	head, err := readPieceHead(s, kind, p.engine.limits.MaxObjectSize)
 	if err != nil {
-		s.CancelRead(quicCode(wire.Refused))
-		if t := p.engine.topic(head.topic); t != nil {
-			t.emitFault(p.id, head.manifest.ObjectID, FaultMalformedWire, err)
+		code := wire.TimeoutOr(err, wire.Refused)
+		s.CancelRead(quicCode(code))
+		if code != wire.Timeout && p.ctx.Err() == nil {
+			if t := p.engine.topic(head.topic); t != nil {
+				t.emitFault(p.id, head.manifest.ObjectID, FaultMalformedWire, err)
+			}
 		}
 		return
 	}
-	_ = s.SetReadDeadline(time.Time{})
 
 	t := p.engine.topic(head.topic)
-	if t == nil {
+	if t == nil || t.ctx.Err() != nil {
 		s.CancelRead(quicCode(NotInterested))
 		return
 	}
+	stopTopic := context.AfterFunc(t.ctx, func() { s.CancelRead(quicCode(NotInterested)) })
+	defer stopTopic()
+
 	fail := func(code wire.Code, fk FaultKind, ferr error) {
 		s.CancelRead(quicCode(code))
 		if fk != 0 {
@@ -381,8 +396,12 @@ func (p *peer) handleInboundPiece(kind wire.Protocol, s *quic.ReceiveStream) {
 		return
 	}
 
+	sizer, hasSizer := t.cfg.Scheme.(PieceSizer)
 	var sessID uint64
 	var verifier Session
+	var serveUntil time.Time
+	var expectedSize int
+	var hasExpected bool
 	for {
 		var chk inboundCheck
 		if !t.call(p.ctx, func() { chk = t.checkInbound(p, head.manifest, head.pieceHeader) }) {
@@ -408,27 +427,49 @@ func (p *peer) handleInboundPiece(kind wire.Protocol, s *quic.ReceiveStream) {
 				return
 			}
 		case inActionAccept:
-			sessID, verifier = chk.sessID, chk.verifier
+			sessID, verifier, serveUntil = chk.sessID, chk.verifier, chk.serveUntil
+			if hasSizer {
+				sz, serr := sizer.PieceSize(head.manifest, head.pieceHeader)
+				if serr != nil {
+					fail(wire.Refused, FaultBadPieceProof, serr)
+					return
+				}
+				if sz < 0 || sz > p.engine.limits.MaxObjectSize+maxShardBodySlack {
+					fail(wire.Refused, FaultMalformedWire, errBodyTooLarge)
+					return
+				}
+				expectedSize, hasExpected = sz, true
+			}
 		case inActionAdmit:
 			var ok bool
-			if sessID, verifier, ok = p.runAdmit(t, s, head, chk.admitToken); !ok {
+			if sessID, verifier, serveUntil, expectedSize, hasExpected, ok = p.runAdmit(t, s, head, chk.admitToken); !ok {
 				return
 			}
 		}
 		break
 	}
 
-	limit := min(int64(p.engine.limits.MaxObjectSize), int64(head.manifest.ObjectLength)+maxShardBodySlack)
-	if kind == wireKindObject {
-		limit = int64(head.manifest.ObjectLength)
+	deadline := time.Now().Add(defaultBodyReadTimeout)
+	if !serveUntil.IsZero() && serveUntil.Before(deadline) {
+		deadline = serveUntil
 	}
-	body, err := readBounded(s, limit)
-	if err == nil && kind == wireKindObject && int64(len(body)) != limit {
-		err = fmt.Errorf("%w: object length %d != %d", errMalformedWire, len(body), limit)
+	_ = s.SetReadDeadline(deadline)
+
+	var body []byte
+	switch {
+	case hasExpected:
+		body, err = readExact(s, expectedSize)
+	case kind == wireKindObject:
+		body, err = readExact(s, int(head.manifest.ObjectLength))
+	default:
+		limit := min(int64(p.engine.limits.MaxObjectSize), int64(head.manifest.ObjectLength)+maxShardBodySlack)
+		body, err = readBounded(s, limit)
 	}
 	if err != nil {
 		if errors.Is(err, errBodyTooLarge) || errors.Is(err, errMalformedWire) {
 			fail(wire.Refused, FaultMalformedWire, err)
+		} else if p.ctx.Err() == nil && t.ctx.Err() == nil {
+			s.CancelRead(quicCode(wire.TimeoutOr(err, wire.Closing)))
 		}
 		return
 	}
@@ -440,13 +481,13 @@ func (p *peer) handleInboundPiece(kind wire.Protocol, s *quic.ReceiveStream) {
 		}
 		return
 	}
-	t.post(func() { t.onPieceVerified(sessID, head.manifest.ObjectID, p.key, p.id, piece, len(body)) })
+	t.post(func() { t.onPieceVerified(sessID, head.manifest.ObjectID, p, piece, len(body)) })
 }
 
-func (p *peer) runAdmit(t *Topic, s *quic.ReceiveStream, head inboundHead, token uint64) (uint64, Session, bool) {
+func (p *peer) runAdmit(t *Topic, s *quic.ReceiveStream, head inboundHead, token uint64) (uint64, Session, time.Time, int, bool, bool) {
 	abort := func(err error, code wire.Code, fk FaultKind) {
 		t.call(context.Background(), func() {
-			t.finishAdmit(head, token, nil, time.Time{}, err)
+			t.finishAdmit(p, head, token, nil, time.Time{}, err)
 		})
 		s.CancelRead(quicCode(code))
 		if fk != 0 {
@@ -457,15 +498,35 @@ func (p *peer) runAdmit(t *Topic, s *quic.ReceiveStream, head inboundHead, token
 	schemeSess, err := t.cfg.Scheme.Open(head.manifest)
 	if err != nil {
 		abort(err, wire.Refused, FaultMalformedWire)
-		return 0, nil, false
+		return 0, nil, time.Time{}, 0, false, false
+	}
+
+	var expectedSize int
+	var hasExpected bool
+	if sizer, ok := t.cfg.Scheme.(PieceSizer); ok {
+		sz, serr := sizer.PieceSize(head.manifest, head.pieceHeader)
+		if serr != nil {
+			abort(serr, wire.Refused, FaultBadPieceProof)
+			return 0, nil, time.Time{}, 0, false, false
+		}
+		if sz < 0 || sz > p.engine.limits.MaxObjectSize+maxShardBodySlack {
+			abort(errBodyTooLarge, wire.Refused, FaultMalformedWire)
+			return 0, nil, time.Time{}, 0, false, false
+		}
+		expectedSize, hasExpected = sz, true
 	}
 
 	serveUntil := time.Now().Add(defaultServeTTL)
 	if t.cfg.Admit != nil {
 		admitCtx, cleanup := joinContext(p.ctx, t.ctx)
 		offer := Offer{
-			From: p.id, ID: head.manifest.ObjectID, Size: head.manifest.ObjectLength,
-			Commitment: head.manifest.Commitment, Evidence: bytes.Clone(head.evidence),
+			From:       p.id,
+			ID:         head.manifest.ObjectID,
+			Size:       head.manifest.ObjectLength,
+			Commitment: head.manifest.Commitment,
+			SchemeID:   head.manifest.SchemeID,
+			Params:     bytes.Clone(head.manifest.Params),
+			Evidence:   bytes.Clone(head.evidence),
 		}
 		su, aerr := t.cfg.Admit(admitCtx, offer)
 		cleanup()
@@ -478,7 +539,7 @@ func (p *peer) runAdmit(t *Topic, s *quic.ReceiveStream, head inboundHead, token
 			default:
 				abort(aerr, wire.Refused, 0)
 			}
-			return 0, nil, false
+			return 0, nil, time.Time{}, 0, false, false
 		}
 		if !su.IsZero() {
 			serveUntil = su
@@ -489,12 +550,12 @@ func (p *peer) runAdmit(t *Topic, s *quic.ReceiveStream, head inboundHead, token
 	var wants bool
 	var code wire.Code
 	if !t.call(context.Background(), func() {
-		sessID, wants, code = t.finishAdmit(head, token, schemeSess, serveUntil, nil)
+		sessID, wants, code = t.finishAdmit(p, head, token, schemeSess, serveUntil, nil)
 	}) || !wants {
 		s.CancelRead(quicCode(cmp.Or(code, NotInterested)))
-		return 0, nil, false
+		return 0, nil, time.Time{}, 0, false, false
 	}
-	return sessID, schemeSess, true
+	return sessID, schemeSess, serveUntil, expectedSize, hasExpected, true
 }
 
 func (p *peer) hasReady() bool {
@@ -534,9 +595,32 @@ func (p *peer) outboundLoop() {
 			p.schedMu.Unlock()
 			continue
 		}
+		sendCtx, cancel := context.WithCancelCause(p.ctx)
+		p.schedMu.Lock()
+		p.nextSendID++
+		sendID := p.nextSendID
+		p.inflight[sendID] = inflightEntry{topic: task.topic.id, obj: task.objID, cancel: cancel}
+		_, sub := p.remoteSubs[task.topic.id]
+		suppressed := p.isSuppressedLocked(task.topic.id, task.objID)
+		p.schedMu.Unlock()
+
+		if !sub || suppressed || task.sessStopped.Load() || task.topic.ctx.Err() != nil || sendCtx.Err() != nil {
+			if ae, ok := errors.AsType[abortCause](context.Cause(sendCtx)); ok && ae.suppressed {
+				suppressed = true
+			}
+			p.schedMu.Lock()
+			delete(p.inflight, sendID)
+			p.schedMu.Unlock()
+			cancel(nil)
+			<-sem
+			task.topic.post(func() {
+				task.topic.onSendDone(task.sessID, task.objID, p.key, p.id, task.header, SendResult{Outcome: SendCancelled}, suppressed)
+			})
+			continue
+		}
 		p.wg.Go(func() {
 			defer func() { <-sem; signalNonBlocking(p.outWake) }()
-			p.sendPiece(task)
+			p.sendPiece(sendID, sendCtx, cancel, task)
 		})
 	}
 }
@@ -567,40 +651,27 @@ func (p *peer) pickReadyTopic() (*Topic, uint64) {
 	return cands[idx], p.readySeq[cands[idx].id]
 }
 
-func (p *peer) sendPiece(task sendTask) {
-	if p.hasEarlyEnough(task.topic.id, task.objID) {
-		task.topic.post(func() {
-			task.topic.onSendDone(task.sessID, task.objID, p.key, p.id, task.header, SendResult{Outcome: SendRemoteRedundant})
-		})
-		return
-	}
-	sendCtx, cancel := context.WithCancelCause(p.ctx)
-	defer cancel(nil)
-
-	p.schedMu.Lock()
-	p.nextSendID++
-	id := p.nextSendID
-	p.inflight[id] = inflightEntry{topic: task.topic.id, obj: task.objID, cancel: cancel}
-	p.schedMu.Unlock()
+func (p *peer) sendPiece(sendID uint64, sendCtx context.Context, cancel context.CancelCauseFunc, task sendTask) {
 	defer func() {
+		cancel(nil)
 		p.schedMu.Lock()
-		delete(p.inflight, id)
+		delete(p.inflight, sendID)
 		p.schedMu.Unlock()
 	}()
 
-	res := p.writePieceStream(sendCtx, task)
+	res, suppressed := p.writePieceStream(sendCtx, task)
 	task.topic.post(func() {
-		task.topic.onSendDone(task.sessID, task.objID, p.key, p.id, task.header, res)
+		task.topic.onSendDone(task.sessID, task.objID, p.key, p.id, task.header, res, suppressed)
 	})
 }
 
-func (p *peer) writePieceStream(sendCtx context.Context, task sendTask) SendResult {
+func (p *peer) writePieceStream(sendCtx context.Context, task sendTask) (SendResult, bool) {
 	s, err := p.ep.OpenUniStream(sendCtx)
 	if err != nil {
 		if ae, ok := errors.AsType[abortCause](context.Cause(sendCtx)); ok {
-			return SendResult{Outcome: ae.outcome}
+			return SendResult{Outcome: ae.outcome}, ae.suppressed
 		}
-		return SendResult{Outcome: SendFailed}
+		return SendResult{Outcome: SendFailed}, false
 	}
 	stop := context.AfterFunc(sendCtx, func() {
 		code := wire.Closing
@@ -627,19 +698,21 @@ func (p *peer) writePieceStream(sendCtx context.Context, task sendTask) SendResu
 		}
 	}
 	if err == nil {
-		return SendResult{Outcome: SendWritten, PayloadBytes: written}
+		return SendResult{Outcome: SendWritten, PayloadBytes: written}, false
 	}
 	if ae, ok := errors.AsType[abortCause](context.Cause(sendCtx)); ok {
-		return SendResult{Outcome: ae.outcome, PayloadBytes: written}
+		return SendResult{Outcome: ae.outcome, PayloadBytes: written}, ae.suppressed
 	}
 	if se, ok := errors.AsType[*quic.StreamError](err); ok && se.Remote {
 		switch wire.ParseCode(uint64(se.ErrorCode)) {
 		case Redundant:
-			return SendResult{Outcome: SendRemoteRedundant, PayloadBytes: written}
+			return SendResult{Outcome: SendRemoteRedundant, PayloadBytes: written}, false
 		case NotInterested:
-			return SendResult{Outcome: SendCancelled, PayloadBytes: written}
+			p.markSuppressed(task.topic.id, task.objID)
+			p.cancelObject(task.topic.id, task.objID, SendCancelled, wire.Closing, true)
+			return SendResult{Outcome: SendCancelled, PayloadBytes: written}, true
 		}
 	}
 	s.CancelWrite(quicCode(wire.Closing))
-	return SendResult{Outcome: SendFailed, PayloadBytes: written}
+	return SendResult{Outcome: SendFailed, PayloadBytes: written}, false
 }
