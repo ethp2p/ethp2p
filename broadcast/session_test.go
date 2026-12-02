@@ -163,6 +163,26 @@ func TestSession_AutoDispose(t *testing.T) {
 			s.handlePeerDropped("p2")
 			return s.idle()
 		}},
+		{"decoding peers dropped", true, func(t *testing.T, s *session[*testChunk, *testRouting]) bool {
+			s.stage = stageDecoding
+			s.handlePeerDropped("p1")
+			s.handlePeerDropped("p2")
+			if s.idle() {
+				t.Fatal("disposed while decoding after peers dropped")
+			}
+			s.stage = stageReconstructed
+			return s.idle()
+		}},
+		{"decoding peers completed", true, func(t *testing.T, s *session[*testChunk, *testRouting]) bool {
+			s.stage = stageDecoding
+			s.handlePeerCompleted("p1")
+			s.handlePeerCompleted("p2")
+			if s.idle() {
+				t.Fatal("disposed while decoding after peers completed")
+			}
+			s.stage = stageReconstructed
+			return s.idle()
+		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {

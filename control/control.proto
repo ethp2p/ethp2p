@@ -10,8 +10,3 @@ message Hello {
   // Optional: the sender's current node record (EIP-778 RLP encoding).
   bytes record = 2;
 }
-
-message GoAway {
-  // A stack-namespace code value.
-  uint64 code = 1;
-}

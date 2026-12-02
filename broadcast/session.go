@@ -465,15 +465,19 @@ func (s *session[CI, R]) idle() bool {
 	if !s.everHadPeers {
 		return false
 	}
-	if s.stage < stageReconstructed {
+	switch s.stage {
+	case stageConsuming:
 		return len(s.peers) == 0
-	}
-	for _, sp := range s.peers {
-		if !sp.completed {
-			return false
+	case stageDecoding:
+		return false
+	default: // stageReconstructed, stageOrigin
+		for _, sp := range s.peers {
+			if !sp.completed {
+				return false
+			}
 		}
+		return true
 	}
-	return true
 }
 
 // drainPolls emits routing first so peers learn our state before

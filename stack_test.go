@@ -13,7 +13,6 @@ import (
 	"github.com/ethp2p/ethp2p/transport"
 	"github.com/ethp2p/ethp2p/transport/transporttest"
 	"github.com/ethp2p/ethp2p/wire"
-	"github.com/libp2p/go-libp2p/p2p/transport/quicreuse"
 	"github.com/quic-go/quic-go"
 )
 
@@ -31,7 +30,7 @@ type testPair struct {
 	// raw and clientConn are set when connect runs without a client stack.
 	raw                  *transporttest.RawPeer
 	clientConn           *transport.Conn
-	clientLib, serverLib quicreuse.QUICConn
+	clientLib, serverLib transport.Libp2pConn
 }
 
 func newTestPair(t *testing.T) *testPair {
@@ -89,12 +88,12 @@ func (p *testPair) connect(t *testing.T, client, server *Stack) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), testTimeout)
 	defer cancel()
-	// Retain libp2p to exercise GoAway while the physical connection stays open.
-	cl, err := p.client.Endpoint.Libp2p().Listen(nil, nil)
+	// Listen on libp2p to exercise dual-view coexistence and asymmetric fate-sharing.
+	cl, err := p.client.Endpoint.Libp2p().Listen()
 	if err != nil {
 		t.Fatal(err)
 	}
-	sl, err := p.server.Endpoint.Libp2p().Listen(nil, nil)
+	sl, err := p.server.Endpoint.Libp2p().Listen()
 	if err != nil {
 		t.Fatal(err)
 	}

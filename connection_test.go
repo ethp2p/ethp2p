@@ -29,29 +29,21 @@ func connectTest(t *testing.T, s *Stack, e *transporttest.Endpoint) {
 
 func keepLibp2p(t *testing.T, e *transporttest.Endpoint) {
 	t.Helper()
-	if _, err := e.Endpoint.Libp2p().Listen(nil, nil); err != nil {
+	if _, err := e.Endpoint.Libp2p().Listen(); err != nil {
 		t.Fatal(err)
 	}
 }
 
-// releaseLibp2pConn accepts and closes e's oldest queued libp2p connection. An
-// ethp2p_0 QUIC connection has an ethp2p and a libp2p side, so its physical
-// close waits for the libp2p side to be released too.
-func releaseLibp2pConn(t *testing.T, e *transporttest.Endpoint) {
+func awaitConnClosed(t *testing.T, conn *transport.Conn, want wire.Code, remote bool) {
 	t.Helper()
-	listener, err := e.Endpoint.Libp2p().Listen(nil, nil)
-	if err != nil {
-		t.Fatal(err)
+	select {
+	case <-conn.Context().Done():
+	case <-time.After(testTimeout):
+		t.Fatalf("connection did not close (want %s)", want)
 	}
-	defer func() { _ = listener.Close() }()
-	ctx, cancel := context.WithTimeout(t.Context(), testTimeout)
-	defer cancel()
-	conn, err := listener.Accept(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := conn.CloseWithError(0, ""); err != nil {
-		t.Fatal(err)
+	closed, ok := errors.AsType[*transport.ConnClosedError](context.Cause(conn.Context()))
+	if !ok || closed.Code != want || closed.Remote != remote {
+		t.Fatalf("connection close cause = %v, want ConnClosedError{Code:%s Remote:%t}", context.Cause(conn.Context()), want, remote)
 	}
 }
 
@@ -87,7 +79,6 @@ func TestRoutingUnsupported(t *testing.T) {
 
 func TestConnectRecordsAndSnapshot(t *testing.T) {
 	a, b := transporttest.NewEndpoint(t), transporttest.NewEndpoint(t)
-	// Retain libp2p to exercise GoAway while the physical connection stays open.
 	keepLibp2p(t, a)
 	keepLibp2p(t, b)
 	left, err := NewStack(a.Eth, Config{ENR: a.Record(t, 1)})
@@ -147,7 +138,7 @@ func TestConnectRecordsAndSnapshot(t *testing.T) {
 
 func TestStackCloseReleasesConnections(t *testing.T) {
 	a, b := transporttest.NewEndpoint(t), transporttest.NewEndpoint(t)
-	// Retain libp2p to exercise GoAway while the physical connection stays open.
+	// Listen on libp2p to verify Stack.Close closes the connection directly under asymmetric fate-sharing.
 	keepLibp2p(t, a)
 	keepLibp2p(t, b)
 	left, err := NewStack(a.Eth, Config{ENR: a.Record(t, 1)})
@@ -182,7 +173,6 @@ func TestStackCloseReleasesConnections(t *testing.T) {
 
 func TestConnectValidationAndRejection(t *testing.T) {
 	a, b := transporttest.NewEndpoint(t), transporttest.NewEndpoint(t)
-	// Retain libp2p to exercise GoAway while the physical connection stays open.
 	keepLibp2p(t, a)
 	keepLibp2p(t, b)
 	left, right := newTestStack(t, a), newTestStack(t, b)
@@ -365,7 +355,7 @@ func TestStackCloseAbortsPendingAndDisconnectRequiresAdmitted(t *testing.T) {
 // Stack.Close aborts an inbound connection still waiting in control.Handshake.
 func TestStackCloseCancelsPendingInboundHandshake(t *testing.T) {
 	a, b := transporttest.NewEndpoint(t), transporttest.NewEndpoint(t)
-	// Retain libp2p so the physical connection stays open until GOAWAY is read.
+	// Listen on libp2p to verify Stack.Close still sends CONNECTION_CLOSE directly.
 	keepLibp2p(t, a)
 	left := newTestStack(t, a)
 	prot := registerTestProtocol(t, left, 1)
@@ -387,7 +377,7 @@ func TestStackCloseCancelsPendingInboundHandshake(t *testing.T) {
 	if err := left.Close(); err != nil {
 		t.Fatal(err)
 	}
-	assertRawGoAway(t, in, wire.Closing)
+	awaitConnClosed(t, conn, wire.Closing, true)
 	if infos := left.Stats().Connections; len(infos) != 0 {
 		t.Fatalf("closed stack admitted peer: %+v", infos)
 	}
@@ -431,7 +421,7 @@ func TestRestartReplacesConnection(t *testing.T) {
 
 func TestHelloRecordMismatchRejected(t *testing.T) {
 	client, server := transporttest.NewEndpoint(t), transporttest.NewEndpoint(t)
-	// Retain libp2p to exercise GoAway while the physical connection stays open.
+	// Listen on libp2p to confirm rejection closes the physical connection immediately.
 	keepLibp2p(t, client)
 	keepLibp2p(t, server)
 	s := newTestStack(t, server)
@@ -444,13 +434,7 @@ func TestHelloRecordMismatchRejected(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	code, err := raw.ReadGoAway()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if code != wire.ControlViolation {
-		t.Fatalf("record rejection code = %s", code)
-	}
+	awaitConnClosed(t, raw.Conn, wire.ControlViolation, true)
 	assertNoPeer(t, prot)
 }
 
@@ -619,5 +603,55 @@ func TestTripleSimultaneousReconnectStrictOrdering(t *testing.T) {
 		if seen == 0 {
 			t.Fatalf("registration %d saw 0 peers", reg.Protocol())
 		}
+	}
+}
+
+func TestDialRemoteDuplicateWithoutPeerFails(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		remoteLessThan bool
+	}{
+		{name: "remote_lt_local", remoteLessThan: true},
+		{name: "remote_gt_local", remoteLessThan: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			low, high := transporttest.NewEndpoint(t), transporttest.NewEndpoint(t)
+			if high.Endpoint.PeerID() < low.Endpoint.PeerID() {
+				low, high = high, low
+			}
+			local, remote := low, high
+			if tc.remoteLessThan {
+				local, remote = high, low
+			}
+
+			stack, err := NewStack(local.Eth, Config{HelloTimeout: 100 * time.Millisecond})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = stack.Close() })
+			registerTestProtocol(t, stack, 1)
+			if err := stack.Start(); err != nil {
+				t.Fatal(err)
+			}
+
+			ctx, cancel := context.WithTimeout(t.Context(), testTimeout)
+			defer cancel()
+
+			var wg sync.WaitGroup
+			wg.Go(func() {
+				conn, err := remote.Eth.Accept(ctx)
+				if err == nil {
+					conn.CloseWithCode(wire.Duplicate)
+				}
+			})
+
+			err = stack.Dial(ctx, remote.Record(t, 1))
+			wg.Wait()
+
+			closed, ok := errors.AsType[*transport.ConnClosedError](err)
+			if !ok || !closed.Remote || closed.Code != wire.Duplicate {
+				t.Fatalf("Dial = %v, want remote ConnClosedError{Code: Duplicate}", err)
+			}
+		})
 	}
 }

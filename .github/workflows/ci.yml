@@ -30,6 +30,7 @@ jobs:
       - name: Run go vet
         run: |
           go vet ./...
+          (cd compat/libp2p && go vet ./...)
           (cd sim && go vet ./...)
 
       - uses: jdx/mise-action@v5
@@ -39,6 +40,7 @@ jobs:
       - name: Run staticcheck
         run: |
           staticcheck ./...
+          (cd compat/libp2p && staticcheck ./...)
           (cd sim && staticcheck ./...)
 
   unit-tests:
@@ -51,6 +53,10 @@ jobs:
           go-version-file: go.mod
 
       - name: Run tests
+        run: go test -race ./...
+
+      - name: Run compat/libp2p tests
+        working-directory: compat/libp2p
         run: go test -race ./...
 
       - name: Run sim trace tests

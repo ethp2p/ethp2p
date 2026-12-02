@@ -189,56 +189,63 @@ func (p *Peer) AcceptUniStream(ctx context.Context) (*quic.ReceiveStream, error)
 
 // AcceptStream blocks until the next inbound bidirectional stream routed to
 // this protocol is available, the handle closes (returning its close cause,
-// e.g. [*transport.ConnClosedError]), or ctx ends.
+// e.g. [*transport.ConnClosedError]), or ctx ends. Returns
+// [transport.ErrBidiDisabled] when direction-partitioned dual mode is active.
 func (p *Peer) AcceptStream(ctx context.Context) (*quic.Stream, error) {
+	if !p.conn.BidiEnabled() {
+		return nil, transport.ErrBidiDisabled
+	}
 	return acceptPeerStream(ctx, p, p.bidiQ, func(s *quic.Stream) {
 		cancelBidi(s, wire.Closing)
 	})
+}
+
+type headerWritableStream interface {
+	io.Writer
+	SetWriteDeadline(time.Time) error
+}
+
+func openPeerStream[S headerWritableStream](
+	ctx context.Context,
+	p *Peer,
+	open func(context.Context) (S, error),
+	cancel func(S, wire.Code),
+) (S, error) {
+	var zero S
+	if p.ctx.Err() != nil {
+		return zero, context.Cause(p.ctx)
+	}
+	bound, cleanup := joinContext(ctx, p.ctx)
+	defer cleanup()
+	raw, err := open(bound)
+	if err != nil {
+		if p.ctx.Err() != nil {
+			return zero, context.Cause(p.ctx)
+		}
+		return zero, err
+	}
+	err = p.writeStreamHeader(bound, raw.SetWriteDeadline, func(c wire.Code) { cancel(raw, c) }, raw)
+	if err != nil {
+		return zero, err
+	}
+	return raw, nil
 }
 
 // OpenUniStream opens a unidirectional stream for the handle's protocol and
 // writes its stream header. On success, the caller owns the stream and must
 // close or cancel it with [CancelWrite].
 func (p *Peer) OpenUniStream(ctx context.Context) (*quic.SendStream, error) {
-	if p.ctx.Err() != nil {
-		return nil, context.Cause(p.ctx)
-	}
-	bound, cleanup := joinContext(ctx, p.ctx)
-	defer cleanup()
-	raw, err := p.conn.OpenUniStream(bound)
-	if err != nil {
-		if p.ctx.Err() != nil {
-			return nil, context.Cause(p.ctx)
-		}
-		return nil, err
-	}
-	err = p.writeStreamHeader(bound, raw.SetWriteDeadline, func(c wire.Code) { CancelWrite(raw, c) }, raw)
-	if err != nil {
-		return nil, err
-	}
-	return raw, nil
+	return openPeerStream(ctx, p, p.conn.OpenUniStream, func(s *quic.SendStream, c wire.Code) { CancelWrite(s, c) })
 }
 
 // OpenStream opens a bidirectional stream like OpenUniStream. On success, the
-// caller owns the stream and must close or cancel each side.
+// caller owns the stream and must close or cancel each side. Returns
+// [transport.ErrBidiDisabled] when direction-partitioned dual mode is active.
 func (p *Peer) OpenStream(ctx context.Context) (*quic.Stream, error) {
-	if p.ctx.Err() != nil {
-		return nil, context.Cause(p.ctx)
+	if !p.conn.BidiEnabled() {
+		return nil, transport.ErrBidiDisabled
 	}
-	bound, cleanup := joinContext(ctx, p.ctx)
-	defer cleanup()
-	raw, err := p.conn.OpenStream(bound)
-	if err != nil {
-		if p.ctx.Err() != nil {
-			return nil, context.Cause(p.ctx)
-		}
-		return nil, err
-	}
-	err = p.writeStreamHeader(bound, raw.SetWriteDeadline, func(c wire.Code) { cancelBidi(raw, c) }, raw)
-	if err != nil {
-		return nil, err
-	}
-	return raw, nil
+	return openPeerStream(ctx, p, p.conn.OpenStream, cancelBidi)
 }
 
 func (p *Peer) writeStreamHeader(
@@ -289,6 +296,6 @@ func (p *Peer) Close(code wire.Code) {
 	}
 	resetStreams(uni, bidi, wire.UnsupportedProtocol)
 	if p.pc.active.Add(-1) == 0 {
-		p.pc.stack.evictAndTeardown(p.pc, wire.NoSharedProtocols, true)
+		p.pc.stack.evictAndTeardown(p.pc, wire.NoSharedProtocols, false)
 	}
 }

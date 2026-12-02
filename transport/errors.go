@@ -9,6 +9,9 @@ import (
 )
 
 var (
+	// ErrBidiDisabled reports that bidirectional ethp2p streams are disabled
+	// because the endpoint uses direction-partitioned dual mode.
+	ErrBidiDisabled = errors.New("bidirectional streams disabled in direction-partitioned dual mode")
 	// ErrDialLegacyPeer reports that [Ethp2pTransport.Dial] authenticated the
 	// peer but negotiated libp2p instead of ethp2p_0.
 	ErrDialLegacyPeer = errors.New("peer dialed by ethp2p is legacy")
@@ -25,12 +28,14 @@ var (
 	errCertChain        = errors.New("expected one certificate in the chain")
 	errNilPacketConn    = errors.New("nil PacketConn")
 	errNilKey           = errors.New("nil identity key")
+	errNilTLSConfig     = errors.New("nil TLS config")
 	errInvalidSig       = errors.New("signature invalid")
 )
 
 const (
-	// A libp2p-last normal release is Unspecified to an ethp2p receiver
-	// still awaiting GoAway. Generic failures stay outside the stack namespace.
+	// appNoError is the normal QUIC application close code for non-stack closes
+	// (such as legacy libp2p fallback). appFailure is an odd code outside the
+	// even stack-code namespace for generic transport failures.
 	appNoError quic.ApplicationErrorCode = 0
 	appFailure quic.ApplicationErrorCode = 1
 )
@@ -52,11 +57,11 @@ func (e *ConnClosedError) Error() string {
 // Is matches ErrConnClosed independently of the code and origin.
 func (e *ConnClosedError) Is(target error) bool { return target == ErrConnClosed }
 
-// ethp2pError maps a remote connection close carrying a defined even stack
+// ConnError maps a remote connection close carrying a defined even stack
 // code to a ConnClosedError; a local close's ConnClosedError is kept. An even
 // code ParseCode does not round-trip is not a stack code: ParseCode's
 // Unspecified fallback would misreport it as a view closure.
-func ethp2pError(err error) error {
+func ConnError(err error) error {
 	if _, ok := errors.AsType[*ConnClosedError](err); ok {
 		return err
 	}

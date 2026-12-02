@@ -13,9 +13,6 @@ import (
 	"github.com/ethp2p/ethp2p/identity"
 	"github.com/ethp2p/ethp2p/transport"
 	"github.com/ethp2p/ethp2p/wire"
-	"github.com/libp2p/go-libp2p/core/crypto"
-	"github.com/libp2p/go-libp2p/core/peer"
-	libp2ptls "github.com/libp2p/go-libp2p/p2p/security/tls"
 	"github.com/quic-go/quic-go"
 )
 
@@ -44,6 +41,12 @@ func (e *Endpoint) Record(tb testing.TB, seq uint64) *enr.Record {
 // NewEndpoint builds an endpoint with a fresh identity and the Interop config.
 func NewEndpoint(tb testing.TB) *Endpoint {
 	tb.Helper()
+	return NewEndpointWithConfig(tb, transport.Interop())
+}
+
+// NewEndpointWithConfig builds an endpoint with a fresh identity and cfg.
+func NewEndpointWithConfig(tb testing.TB, cfg transport.Config) *Endpoint {
+	tb.Helper()
 	key, err := identity.GenPrivKey()
 	if err != nil {
 		tb.Fatal(err)
@@ -52,7 +55,7 @@ func NewEndpoint(tb testing.TB) *Endpoint {
 	if err != nil {
 		tb.Fatal(err)
 	}
-	ep, err := transport.NewEndpoint(key, packet, transport.Interop())
+	ep, err := transport.NewEndpoint(key, packet, cfg)
 	if err != nil {
 		_ = packet.Close()
 		tb.Fatal(err)
@@ -85,16 +88,14 @@ func Context(tb testing.TB) context.Context {
 // authenticated dispatcher.
 func DialRaw(tb testing.TB, ctx context.Context, addr net.Addr, remote identity.PeerID, config *quic.Config) (*quic.Conn, error) {
 	tb.Helper()
-	key, _, err := crypto.GenerateKeyPair(crypto.Secp256k1, -1)
+	key, err := identity.GenPrivKey()
 	if err != nil {
 		tb.Fatal(err)
 	}
-	identity, err := libp2ptls.NewIdentity(key)
+	tlsConfig, err := transport.ClientTLSConfig(key, remote, transport.AlpnEthp2p)
 	if err != nil {
 		tb.Fatal(err)
 	}
-	tlsConfig, _ := identity.ConfigForPeer(peer.ID(remote))
-	tlsConfig.NextProtos = []string{transport.AlpnEthp2p}
 	packet, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	if err != nil {
 		tb.Fatal(err)
@@ -213,7 +214,8 @@ func DialHello(ctx context.Context, client, server *Endpoint, h Hello) (*RawPeer
 	return p, nil
 }
 
-// SendHello opens conn's control stream and writes its header and h.
+// SendHello opens conn's control stream, writes its header and h, and closes
+// the send side with FIN.
 func SendHello(ctx context.Context, conn *transport.Conn, h Hello) (*RawPeer, error) {
 	out, err := conn.OpenUniStream(ctx)
 	if err != nil {
@@ -224,6 +226,9 @@ func SendHello(ctx context.Context, conn *transport.Conn, h Hello) (*RawPeer, er
 		return nil, err
 	}
 	if _, err := out.Write(frame); err != nil {
+		return nil, err
+	}
+	if err := out.Close(); err != nil {
 		return nil, err
 	}
 	return &RawPeer{Conn: conn}, nil
@@ -257,11 +262,4 @@ func Connect(tb testing.TB, client, server *Endpoint) (dialed, accepted *transpo
 		tb.Fatalf("accept: %v", accept.err)
 	}
 	return dialed, accept.conn
-}
-
-// ReadGoAway reads the other side's next control frame, which must be GOAWAY,
-// and returns its stack code. It fails on any other frame, or when the stream
-// ends first.
-func (p *RawPeer) ReadGoAway() (wire.Code, error) {
-	return control.ReadGoAway(p.PeerControl)
 }

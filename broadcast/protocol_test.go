@@ -42,7 +42,7 @@ func TestStreamEndPolicyUsesWireCodes(t *testing.T) {
 			name: "local shutdown",
 			want: 0,
 			run: func(t *testing.T) []uint64 {
-				r := newRawBroadcastPeer(t, nil)
+				r := newRawBroadcastPeerWith(t, nil, 17)
 				defer r.engine.Close()
 				raw := &wireReceiveProbe{out: r.open(t, testFrame(t, testOpenType, &bcastpb.Sess_Open{Channel: "c", ObjectId: "m"}))}
 				awaitHeld(t, r, 1)

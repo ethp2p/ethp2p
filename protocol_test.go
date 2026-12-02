@@ -34,16 +34,14 @@ func TestProtocolsSharedByCode(t *testing.T) {
 	if _, err := transporttest.SendHello(ctx, disjointConn, transporttest.Hello{Protocols: []wire.Protocol{9}}); err != nil {
 		t.Fatal(err)
 	}
-	releaseLibp2pConn(t, disjoint)
-	releaseLibp2pConn(t, server)
 	select {
 	case <-disjointConn.Context().Done():
 	case <-time.After(testTimeout):
 		t.Fatal("unshared connection remained open")
 	}
 	closed, ok := errors.AsType[*transport.ConnClosedError](context.Cause(disjointConn.Context()))
-	if !ok || closed.Code != wire.NoSharedProtocols {
-		t.Fatalf("unshared close cause = %v, want %s", context.Cause(disjointConn.Context()), wire.NoSharedProtocols)
+	if !ok || closed.Code != wire.NoSharedProtocols || !closed.Remote {
+		t.Fatalf("unshared close cause = %v, want remote %s", context.Cause(disjointConn.Context()), wire.NoSharedProtocols)
 	}
 	assertNoPeer(t, shared)
 

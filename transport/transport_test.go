@@ -3,9 +3,18 @@ package transport_test
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/asn1"
 	"errors"
 	"io"
+	"math/big"
 	"net"
+	"slices"
 	"testing"
 	"time"
 
@@ -20,21 +29,20 @@ func TestCloseCodeFromConnectionClose(t *testing.T) {
 	client, server := transporttest.NewEndpoint(t), transporttest.NewEndpoint(t)
 	dialed, accepted := transporttest.Connect(t, client, server)
 	ctx := connContext(t)
-	// Release both libp2p views too: an ethp2p_0 connection has both views,
-	// and the physical connection closes only once every view is released.
+	// Keep both libp2p views open: under asymmetric fate-sharing, closing
+	// ethp2p immediately closes the physical connection and both libp2p views.
+	var libConns []transport.Libp2pConn
 	for _, ep := range []*transporttest.Endpoint{client, server} {
-		listener, err := ep.Endpoint.Libp2p().Listen(nil, nil)
+		listener, err := ep.Endpoint.Libp2p().Listen()
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() { _ = listener.Close() })
 		libConn, err := listener.Accept(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := libConn.CloseWithError(quic.ApplicationErrorCode(wire.Duplicate.Wire()), ""); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = listener.Close() })
+		libConns = append(libConns, libConn)
 	}
 	dialed.CloseWithCode(wire.Duplicate)
 	select {
@@ -45,6 +53,13 @@ func TestCloseCodeFromConnectionClose(t *testing.T) {
 	closed, ok := errors.AsType[*transport.ConnClosedError](context.Cause(accepted.Context()))
 	if !ok || closed.Code != wire.Duplicate || !closed.Remote {
 		t.Fatalf("close cause = %v, want remote %s", context.Cause(accepted.Context()), wire.Duplicate)
+	}
+	for _, libConn := range libConns {
+		select {
+		case <-libConn.Context().Done():
+		case <-ctx.Done():
+			t.Fatal("libp2p view did not close after ethp2p CloseWithCode")
+		}
 	}
 }
 
@@ -58,17 +73,18 @@ func TestUnidirectionalCreditBackpressure(t *testing.T) {
 	}
 }
 
-// A full ethp2p queue releases the new view with Unspecified at once: its
-// libp2p view and an unrelated connection are still delivered promptly.
+// A full ethp2p queue immediately closes the overflowing ethp2p_0 physical
+// connection with wire.Unspecified without queueing anything to libp2p, while
+// an unrelated legacy libp2p connection is still accepted promptly.
 func TestFullEthp2pQueueDoesNotBlockOtherConnections(t *testing.T) {
 	endpoint := transporttest.NewEndpoint(t)
-	listener, err := endpoint.Endpoint.Libp2p().Listen(nil, nil)
+	listener, err := endpoint.Endpoint.Libp2p().Listen()
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = listener.Close() })
 	ctx := transporttest.Context(t)
-	dial := func() *quic.Conn {
+	dialEth := func() *quic.Conn {
 		raw, err := transporttest.DialRaw(t, ctx, endpoint.Endpoint.Addr(), endpoint.Endpoint.PeerID(), &quic.Config{})
 		if err != nil {
 			t.Fatal(err)
@@ -77,7 +93,7 @@ func TestFullEthp2pQueueDoesNotBlockOtherConnections(t *testing.T) {
 	}
 	// Fill the ethp2p queue, draining libp2p so no filler waits on it.
 	for range 16 {
-		dial()
+		dialEth()
 		if _, err := listener.Accept(ctx); err != nil {
 			t.Fatal(err)
 		}
@@ -91,33 +107,45 @@ func TestFullEthp2pQueueDoesNotBlockOtherConnections(t *testing.T) {
 			time.Sleep(time.Millisecond)
 		}
 	}
-	overflow := dial()
-	start := time.Now()
-	normal := dial()
-	delivery, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
-	defer cancel()
-	first, err := listener.Accept(delivery)
+
+	overflow := dialEth()
+	select {
+	case <-overflow.Context().Done():
+	case <-ctx.Done():
+		t.Fatal("overflow physical connection remained open")
+	}
+	appErr, ok := errors.AsType[*quic.ApplicationError](context.Cause(overflow.Context()))
+	if !ok || !appErr.Remote || uint64(appErr.ErrorCode) != wire.Unspecified.Wire() {
+		t.Fatalf("overflow close cause = %v, want remote wire %d", context.Cause(overflow.Context()), wire.Unspecified.Wire())
+	}
+
+	// Dial an unrelated legacy libp2p connection; nothing from overflow was
+	// queued to lib, so the legacy connection is the first delivered.
+	legacyTLS, err := transport.ClientTLSConfig(testKey(t), endpoint.Endpoint.PeerID(), transport.AlpnLibp2p)
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := listener.Accept(delivery)
+	legacyRaw := &quic.Transport{Conn: testPacket(t)}
+	t.Cleanup(func() { _ = legacyRaw.Close() })
+	start := time.Now()
+	legacyClient, err := legacyRaw.Dial(ctx, endpoint.Endpoint.Addr(), legacyTLS, &quic.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	delivery, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer cancel()
+	legacyServer, err := listener.Accept(delivery)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if elapsed := time.Since(start); elapsed >= 500*time.Millisecond {
 		t.Fatalf("unrelated connection delayed %s by overload", elapsed)
 	}
-	overflowView, normalView := first, second
-	if first.RemoteAddr().String() != overflow.LocalAddr().String() {
-		overflowView, normalView = second, first
+	if legacyServer.RemoteAddr().String() != legacyClient.LocalAddr().String() {
+		t.Fatalf("listener delivered %s, want legacy %s (overflow must not queue to lib)",
+			legacyServer.RemoteAddr(), legacyClient.LocalAddr())
 	}
-	if overflowView.RemoteAddr().String() != overflow.LocalAddr().String() || normalView.RemoteAddr().String() != normal.LocalAddr().String() {
-		t.Fatal("listener delivered unexpected peers")
-	}
-	transport.AssertEthp2pViewClosed(t, overflowView, wire.Unspecified, false)
-	// The rejected connection still carries libp2p traffic after the ethp2p
-	// release.
-	out, err := overflow.OpenStreamSync(ctx)
+	out, err := legacyClient.OpenStreamSync(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,19 +153,13 @@ func TestFullEthp2pQueueDoesNotBlockOtherConnections(t *testing.T) {
 	if _, err := out.Write(want); err != nil {
 		t.Fatal(err)
 	}
-	in, err := overflowView.AcceptStream(ctx)
+	in, err := legacyServer.AcceptStream(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	got := make([]byte, len(want))
 	if _, err := io.ReadFull(in, got); err != nil || !bytes.Equal(got, want) {
-		t.Fatalf("surviving libp2p read = %x, %v", got, err)
-	}
-	if _, err := in.Write(got); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := io.ReadFull(out, got); err != nil || !bytes.Equal(got, want) {
-		t.Fatalf("surviving libp2p reply = %x, %v", got, err)
+		t.Fatalf("legacy libp2p read = %x, %v", got, err)
 	}
 }
 
@@ -249,6 +271,162 @@ func TestStatelessResetAfterEndpointRestart(t *testing.T) {
 	}
 }
 
+// A dialer offering no ALPN the endpoint supports is refused during the
+// handshake, so no connection reaches either view.
+func TestNoCommonALPN(t *testing.T) {
+	server := transporttest.NewEndpoint(t)
+	ctx := transporttest.Context(t)
+	clientTLS := &tls.Config{MinVersion: tls.VersionTLS13, InsecureSkipVerify: true, NextProtos: []string{"h3"}}
+	if _, err := quic.DialAddr(ctx, server.Endpoint.Addr().String(), clientTLS, &quic.Config{}); err == nil {
+		t.Fatal("inbound dial without a common ALPN succeeded")
+	}
+	if got := transport.PendingEthp2p(server.Endpoint); got != 0 {
+		t.Fatalf("unexpected %d queued ethp2p connections", got)
+	}
+}
+
+// A shared connection's libp2p view queues streams the application has not
+// accepted without a count of its own: each is an open QUIC stream, so the
+// peer's stream limit bounds the queue. More than eight must arrive intact.
+func TestLibp2pStreamsQueueUntilAccepted(t *testing.T) {
+	const streams = 12
+	server := transporttest.NewEndpoint(t)
+	listener, err := server.Endpoint.Libp2p().Listen()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	ctx := transporttest.Context(t)
+	raw, err := transporttest.DialRaw(t, ctx, server.Endpoint.Addr(), server.Endpoint.PeerID(), &quic.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	view, err := listener.Accept(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A multistream-select header routes each stream to the libp2p view.
+	head := append([]byte{19}, "/multistream/1.0.0\n"...)
+	opened := make([]*quic.Stream, streams)
+	for i := range opened {
+		stream, err := raw.OpenStreamSync(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := stream.Write(append(slices.Clone(head), byte(i))); err != nil {
+			t.Fatal(err)
+		}
+		opened[i] = stream
+	}
+	// Accept nothing until every stream is classified, so the queue must hold
+	// all of them at once.
+	deadline := time.Now().Add(5 * time.Second)
+	for transport.QueuedLibp2pStreams(view) != streams {
+		if time.Now().After(deadline) {
+			t.Fatalf("queued libp2p streams = %d, want %d", transport.QueuedLibp2pStreams(view), streams)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	for range streams {
+		stream, err := view.AcceptStream(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := make([]byte, len(head)+1)
+		if _, err := io.ReadFull(stream, got); err != nil || !bytes.Equal(got[:len(head)], head) {
+			t.Fatalf("accepted stream head = %q, %v", got, err)
+		}
+		if _, err := stream.Write(got[len(head):]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Each reply proves its stream survived queueing on both sides.
+	for i, stream := range opened {
+		_ = stream.SetReadDeadline(time.Now().Add(5 * time.Second))
+		reply := make([]byte, 1)
+		if _, err := io.ReadFull(stream, reply); err != nil || reply[0] != byte(i) {
+			t.Fatalf("stream %d reply = %v, %v", i, reply, err)
+		}
+	}
+}
+
+// Certificate verification is the trust boundary for inbound handshakes. A
+// dialer whose certificate does not bind a libp2p identity is refused with a
+// TLS bad_certificate alert and never reaches a view.
+func TestInboundBadCertificateRejected(t *testing.T) {
+	validBinding := func(certKey *ecdsa.PrivateKey) []byte { return identityBinding(t, &certKey.PublicKey) }
+	for _, test := range []struct {
+		name string
+		cert func(t *testing.T) tls.Certificate
+	}{
+		{"no identity extension", func(t *testing.T) tls.Certificate { return certificate(t, nil, time.Hour) }},
+		{"unparseable identity extension", func(t *testing.T) tls.Certificate {
+			return certificate(t, func(*ecdsa.PrivateKey) []byte { return []byte{0xde, 0xad} }, time.Hour)
+		}},
+		{"signature over another key", func(t *testing.T) tls.Certificate {
+			return certificate(t, func(*ecdsa.PrivateKey) []byte {
+				other, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return identityBinding(t, &other.PublicKey)
+			}, time.Hour)
+		}},
+		{"expired certificate", func(t *testing.T) tls.Certificate { return certificate(t, validBinding, -time.Hour) }},
+		{"two certificates", func(t *testing.T) tls.Certificate {
+			cert := certificate(t, validBinding, time.Hour)
+			cert.Certificate = append(cert.Certificate, cert.Certificate[0])
+			return cert
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server := transporttest.NewEndpoint(t)
+			listener, err := server.Endpoint.Libp2p().Listen()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = listener.Close() })
+			ctx := transporttest.Context(t)
+			bad := &quic.Transport{Conn: testPacket(t)}
+			t.Cleanup(func() { _ = bad.Close() })
+			config := &tls.Config{
+				MinVersion:         tls.VersionTLS13,
+				InsecureSkipVerify: true,
+				Certificates:       []tls.Certificate{test.cert(t)},
+				NextProtos:         []string{transport.AlpnEthp2p, transport.AlpnLibp2p},
+			}
+			// TLS 1.3 lets the client finish before the server checks its
+			// certificate, so the rejection may arrive as a close after Dial.
+			conn, err := bad.Dial(ctx, server.Endpoint.Addr(), config, &quic.Config{})
+			if err == nil {
+				select {
+				case <-conn.Context().Done():
+					err = context.Cause(conn.Context())
+				case <-ctx.Done():
+					t.Fatal("dial with a bad certificate stayed open")
+				}
+			}
+			const badCertificateAlert = 0x100 + 42
+			if closed, ok := errors.AsType[*quic.TransportError](err); !ok || !closed.Remote || closed.ErrorCode != badCertificateAlert {
+				t.Fatalf("bad certificate dial = %v, want remote bad_certificate alert", err)
+			}
+			// The listener delivers views in handshake order, so a good dial
+			// made afterwards must be the first view it yields.
+			good, err := transporttest.DialRaw(t, ctx, server.Endpoint.Addr(), server.Endpoint.PeerID(), &quic.Config{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			view, err := listener.Accept(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if view.RemoteAddr().String() != good.LocalAddr().String() {
+				t.Fatalf("first view from %s, want the good dialer %s", view.RemoteAddr(), good.LocalAddr())
+			}
+		})
+	}
+}
+
 func connContext(t *testing.T) context.Context {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -347,4 +525,47 @@ func testKey(t *testing.T) *identity.PrivKey {
 		t.Fatal(err)
 	}
 	return k
+}
+
+// certificate returns a self-signed P-256 certificate valid until validFor from
+// now, carrying ext, if any, under the libp2p identity-binding extension ID.
+func certificate(t *testing.T, ext func(certKey *ecdsa.PrivateKey) []byte, validFor time.Duration) tls.Certificate {
+	t.Helper()
+	certKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		NotBefore:    time.Now().Add(-2 * time.Hour),
+		NotAfter:     time.Now().Add(validFor),
+	}
+	if ext != nil {
+		template.ExtraExtensions = []pkix.Extension{{Id: asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 53594, 1, 1}, Value: ext(certKey)}}
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, certKey.Public(), certKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: certKey}
+}
+
+// identityBinding returns the identity-binding extension value in which a fresh
+// identity key signs signed's PKIX encoding.
+func identityBinding(t *testing.T, signed *ecdsa.PublicKey) []byte {
+	t.Helper()
+	type signedKey struct{ PubKey, Signature []byte }
+	key := testKey(t)
+	signedPub, err := x509.MarshalPKIXPublicKey(signed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	value, err := asn1.Marshal(signedKey{
+		PubKey:    key.Public().Marshal(),
+		Signature: key.Sign(append([]byte("libp2p-tls-handshake:"), signedPub...)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return value
 }

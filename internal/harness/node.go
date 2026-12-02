@@ -16,7 +16,6 @@ import (
 	"github.com/ethp2p/ethp2p/enr"
 	"github.com/ethp2p/ethp2p/identity"
 	"github.com/ethp2p/ethp2p/transport"
-	"github.com/libp2p/go-libp2p/p2p/transport/quicreuse"
 )
 
 // Node owns an authenticated endpoint, stack, engine, and channel collectors.
@@ -34,21 +33,15 @@ type Node struct {
 	net          *Net
 	packet       net.PacketConn
 	endpoint     *transport.Endpoint
-	libListener  quicreuse.QUICListener
+	libListener  transport.Libp2pListener
 	ctx          context.Context
 	cancel       context.CancelFunc
 	mu           sync.Mutex
-	libConns     []libConn
 	closeErr     error
 	wg           sync.WaitGroup
 	once         sync.Once
 	channels     map[broadcast.ChannelID]*Channel
 	channelOrder []broadcast.ChannelID
-}
-
-type libConn struct {
-	remote string
-	conn   quicreuse.QUICConn
 }
 
 // unexpectedClose filters the already-closed errors a teardown expects. None
@@ -77,41 +70,11 @@ func (nd *Node) closeError() error {
 	return nd.closeErr
 }
 
-func (nd *Node) trackLibConn(conn quicreuse.QUICConn) {
-	remote := conn.RemoteAddr().(*net.UDPAddr).IP.String()
-	nd.mu.Lock()
-	nd.libConns = append(nd.libConns, libConn{remote: remote, conn: conn})
-	nd.mu.Unlock()
-}
-
-func (nd *Node) closeLibConnsFor(other *Node) {
-	remote := ""
-	if other != nil {
-		remote = other.packet.LocalAddr().(*net.UDPAddr).IP.String()
-	}
-	nd.mu.Lock()
-	var closing []quicreuse.QUICConn
-	kept := nd.libConns[:0]
-	for _, lc := range nd.libConns {
-		if remote == "" || lc.remote == remote {
-			closing = append(closing, lc.conn)
-		} else {
-			kept = append(kept, lc)
-		}
-	}
-	nd.libConns = kept
-	nd.mu.Unlock()
-	for _, conn := range closing {
-		nd.recordClose(conn.CloseWithError(0, "link closed"))
-	}
-}
-
 // Close stops the node once. Run reports any unexpected close errors.
 func (nd *Node) Close() {
 	nd.once.Do(func() {
 		nd.cancel()
 		nd.net.removeNodeLinks(nd)
-		nd.closeLibConnsFor(nil)
 		if nd.libListener != nil {
 			nd.recordClose(nd.libListener.Close())
 		}
@@ -129,35 +92,20 @@ func (nd *Node) Close() {
 }
 
 // Libp2pListener registers and receives the libp2p side of a shared QUIC
-// connection. Call before Connect. The harness closes accepted connections on
-// Disconnect or Node.Close; callers may close them sooner.
-func (nd *Node) Libp2pListener(t *testing.T) quicreuse.QUICListener {
+// connection. Call before Connect. Stack.Disconnect or Node.Close tears down the
+// underlying QUIC connection and ends any accepted libp2p views.
+func (nd *Node) Libp2pListener(t *testing.T) transport.Libp2pListener {
 	t.Helper()
 	if nd.libListener != nil {
 		panic("harness: Libp2pListener called twice")
 	}
-	listener, err := nd.endpoint.Libp2p().Listen(nil, nil)
+	listener, err := nd.endpoint.Libp2p().Listen()
 	if err != nil {
 		t.Fatal(err)
 	}
-	nd.libListener = &trackingListener{owner: nd, base: listener}
-	return nd.libListener
+	nd.libListener = listener
+	return listener
 }
-
-type trackingListener struct {
-	owner *Node
-	base  quicreuse.QUICListener
-}
-
-func (l *trackingListener) Accept(ctx context.Context) (quicreuse.QUICConn, error) {
-	conn, err := l.base.Accept(ctx)
-	if err == nil {
-		l.owner.trackLibConn(conn)
-	}
-	return conn, err
-}
-func (l *trackingListener) Close() error   { return l.base.Close() }
-func (l *trackingListener) Addr() net.Addr { return l.base.Addr() }
 
 // Channel is a subscribed broadcast channel with a lossless collector.
 type Channel struct {

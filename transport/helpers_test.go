@@ -12,16 +12,34 @@ import (
 	"github.com/ethp2p/ethp2p/identity"
 	"github.com/ethp2p/ethp2p/internal/queue"
 	"github.com/ethp2p/ethp2p/wire"
-	"github.com/libp2p/go-libp2p/p2p/transport/quicreuse"
 	"github.com/quic-go/quic-go"
 )
 
-type viewPair struct {
-	clientEth, serverEth *Conn
-	clientLib, serverLib quicreuse.QUICConn
+func newLegacyLibp2pServer(t *testing.T) (identity.PeerID, net.Addr, *quic.Listener) {
+	t.Helper()
+	hs, err := newHandshaker(testKey(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tlsConf := hs.config.Clone()
+	tlsConf.NextProtos = []string{AlpnLibp2p}
+	pc := testPacketConn(t)
+	tr := &quic.Transport{Conn: pc}
+	t.Cleanup(func() { _ = tr.Close() })
+	ln, err := tr.Listen(tlsConf, &quic.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	return hs.peerID, pc.LocalAddr(), ln
 }
 
-func assertSharedALPN(t *testing.T, conn quicreuse.QUICConn) {
+type viewPair struct {
+	clientEth, serverEth *Conn
+	clientLib, serverLib Libp2pConn
+}
+
+func assertSharedALPN(t *testing.T, conn Libp2pConn) {
 	t.Helper()
 	shared, ok := conn.(*libp2pConn)
 	if !ok {
@@ -30,18 +48,18 @@ func assertSharedALPN(t *testing.T, conn quicreuse.QUICConn) {
 	if got := shared.conn.ConnectionState().TLS.NegotiatedProtocol; got != AlpnEthp2p {
 		t.Fatalf("raw ALPN = %q, want %q", got, AlpnEthp2p)
 	}
-	if got := conn.ConnectionState().TLS.NegotiatedProtocol; got != AlpnLibp2p {
-		t.Fatalf("presented ALPN = %q, want %q", got, AlpnLibp2p)
+	if got := conn.ConnectionState().TLS.NegotiatedProtocol; got != AlpnEthp2p {
+		t.Fatalf("ConnectionState ALPN = %q, want %q", got, AlpnEthp2p)
 	}
 }
 
-func assertRawALPN(t *testing.T, conn quicreuse.QUICConn, want string) {
+func assertRawALPN(t *testing.T, conn Libp2pConn, want string) {
 	t.Helper()
 	raw, ok := conn.(*quic.Conn)
 	if !ok {
-		t.Fatalf("connection does not expose a raw QUIC connection")
+		t.Fatalf("connection type = %T, want *quic.Conn", conn)
 	}
-	if got := raw.ConnectionState().TLS.NegotiatedProtocol; got != string(want) {
+	if got := raw.ConnectionState().TLS.NegotiatedProtocol; got != want {
 		t.Fatalf("raw ALPN = %q, want %q", got, want)
 	}
 }
@@ -109,16 +127,21 @@ func nextSelected(tb testing.TB, c *Conn) (*quic.Stream, wire.Protocol) {
 	return s, sel
 }
 
-func newEndpoint(t *testing.T) (*Endpoint, quicreuse.QUICTransport, *Ethp2pTransport, *net.UDPConn) {
+func newEndpoint(t *testing.T) (*Endpoint, *Libp2pTransport, *Ethp2pTransport, *net.UDPConn) {
 	t.Helper()
 	return newEndpointWith(t, Interop())
 }
 
 // newEndpointWith builds a dual-view endpoint with an explicit connection config.
-func newEndpointWith(t *testing.T, config Config) (*Endpoint, quicreuse.QUICTransport, *Ethp2pTransport, *net.UDPConn) {
+func newEndpointWith(t *testing.T, config Config) (*Endpoint, *Libp2pTransport, *Ethp2pTransport, *net.UDPConn) {
+	t.Helper()
+	return newEndpointWithKey(t, testKey(t), config)
+}
+
+func newEndpointWithKey(t *testing.T, key *identity.PrivKey, config Config) (*Endpoint, *Libp2pTransport, *Ethp2pTransport, *net.UDPConn) {
 	t.Helper()
 	packetConn := testPacketConn(t)
-	endpoint, err := NewEndpoint(testKey(t), packetConn, config)
+	endpoint, err := NewEndpoint(key, packetConn, config)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,9 +169,9 @@ func newPureEndpoint(t *testing.T, config Config) (*Endpoint, *Ethp2pTransport, 
 	return endpoint, ethp2p, packetConn
 }
 
-func listen(t *testing.T, libp2p quicreuse.QUICTransport, ethp2p *Ethp2pTransport) quicreuse.QUICListener {
+func listen(t *testing.T, libp2p *Libp2pTransport) Libp2pListener {
 	t.Helper()
-	listener, err := libp2p.Listen(ethp2p.endpoint.handshaker.serverConfig(true, true), &quic.Config{})
+	listener, err := libp2p.Listen()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -207,10 +230,10 @@ func newViewPair(t *testing.T, incomingUni int64) viewPair {
 func newViewPairWithConfig(t *testing.T, config Config) viewPair {
 	t.Helper()
 	ctx := testContext(t)
-	_, clientLib, clientEth, _ := newEndpoint(t)
+	_, clientLib, clientEth, _ := newEndpointWith(t, config)
 	_, serverLib, serverEth, serverPC := newEndpointWith(t, config)
-	clientListener := listen(t, clientLib, clientEth)
-	serverListener := listen(t, serverLib, serverEth)
+	clientListener := listen(t, clientLib)
+	serverListener := listen(t, serverLib)
 	client, err := clientEth.Dial(ctx, serverPC.LocalAddr(), serverEth.endpoint.PeerID())
 	if err != nil {
 		t.Fatal(err)
@@ -266,7 +289,7 @@ func assertEthViewCause(t *testing.T, err error, code wire.Code, remote bool) {
 	}
 }
 
-func checkLibp2pRoundTrip(t *testing.T, ctx context.Context, from, to quicreuse.QUICConn) {
+func checkLibp2pRoundTrip(t *testing.T, ctx context.Context, from, to Libp2pConn) {
 	t.Helper()
 	out, err := from.OpenStreamSync(ctx)
 	if err != nil {
@@ -289,5 +312,52 @@ func checkLibp2pRoundTrip(t *testing.T, ctx context.Context, from, to quicreuse.
 	}
 	if _, err := io.ReadFull(out, got); err != nil || !bytes.Equal(got, want) {
 		t.Fatalf("reply %x, %v; want %x", got, err, want)
+	}
+}
+
+func checkEthp2pUniRoundTrip(t *testing.T, ctx context.Context, from, to *Conn) {
+	t.Helper()
+	out, err := from.OpenUniStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := append(wire.AppendHeader(nil, 42), "uni-ping"...)
+	if _, err := out.Write(want); err != nil {
+		t.Fatal(err)
+	}
+	if err := out.Close(); err != nil {
+		t.Fatal(err)
+	}
+	in, err := to.AcceptUniStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(in)
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("uni received %x, %v; want %x", got, err, want)
+	}
+}
+
+func checkEthp2pBidiRoundTrip(t *testing.T, ctx context.Context, from, to *Conn, sel wire.Protocol, want []byte) {
+	t.Helper()
+	out := openStream(t, ctx, from, sel)
+	if _, err := out.Write(want); err != nil {
+		t.Fatal(err)
+	}
+	_ = out.Close()
+	in, protocol := nextSelected(t, to)
+	if protocol != sel {
+		t.Fatalf("protocol = %d, want %d", protocol, sel)
+	}
+	got := make([]byte, len(want))
+	if _, err := io.ReadFull(in, got); err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("ethp2p received %x, %v; want %x", got, err, want)
+	}
+	if _, err := in.Write(got); err != nil {
+		t.Fatal(err)
+	}
+	_ = in.Close()
+	if _, err := io.ReadFull(out, got); err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("ethp2p reply %x, %v; want %x", got, err, want)
 	}
 }

@@ -1,15 +1,13 @@
-// Package control implements the ethp2p control protocol: the HELLO and
-// GOAWAY frames that open every connection, on the connection's first stream,
-// and the per-connection session that exchanges them. The frame codec is
-// bytes-in/values-out; Control and Session read and write it on a
-// transport.Conn and decide how a connection's life ends.
+// Package control implements the ethp2p control protocol: the HELLO frame
+// exchanged on each connection's first unidirectional stream, closed with FIN
+// immediately after HELLO. The frame codec is bytes-in/values-out; Control
+// reads and writes it on a transport.Conn.
 package control
 
 import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 
 	"github.com/ethp2p/ethp2p/frame"
 	"github.com/ethp2p/ethp2p/wire"
@@ -45,10 +43,7 @@ func ValidateProtocols(protocols []wire.Protocol) error {
 // maxControlFrame is MAX_CONTROL_FRAME, the payload limit of a control frame.
 const maxControlFrame = 16 << 10
 
-const (
-	helloFrame  frame.Type = 0
-	goAwayFrame frame.Type = 1
-)
+const helloFrame frame.Type = 0
 
 var (
 	errUnexpectedControlFrame = errors.New("control frame type not allowed here")
@@ -90,9 +85,19 @@ func ReadHello(in io.Reader) (PeerHello, error) {
 	if protocol != ControlProtocol {
 		return PeerHello{}, errNotControlStream
 	}
-	msg := new(Hello)
-	if err := readControlFrame(in, helloFrame, msg); err != nil {
+	typ, raw, err := frame.Read(in, maxControlFrame)
+	if err != nil {
 		return PeerHello{}, err
+	}
+	if typ != helloFrame {
+		return PeerHello{}, errUnexpectedControlFrame
+	}
+	msg := new(Hello)
+	if err := proto.Unmarshal(raw, msg); err != nil {
+		return PeerHello{}, err
+	}
+	if len(msg.ProtoReflect().GetUnknown()) != 0 {
+		return PeerHello{}, errUnknownControlField
 	}
 	h := PeerHello{Protocols: make([]wire.Protocol, len(msg.Protocols)), Record: msg.Record}
 	for i, protocol := range msg.Protocols {
@@ -102,48 +107,4 @@ func ReadHello(in io.Reader) (PeerHello, error) {
 		return PeerHello{}, err
 	}
 	return h, nil
-}
-
-// GoAwayBytes returns the framed GOAWAY write for code. GOAWAY carries
-// code.Wire() >> 1. Marshalling this struct cannot meaningfully fail; a
-// failure yields nil.
-func GoAwayBytes(code wire.Code) []byte {
-	raw, err := proto.Marshal(&GoAway{Code: code.Wire() >> 1})
-	if err != nil {
-		return nil
-	}
-	return frame.Append(nil, goAwayFrame, raw)
-}
-
-// ReadGoAway reads one frame from in, which must be GOAWAY, and returns its
-// stack code. A code too large to be a stack code yields Unspecified. Read
-// and format errors propagate raw; classifying them is the caller's job.
-func ReadGoAway(in io.Reader) (wire.Code, error) {
-	msg := new(GoAway)
-	if err := readControlFrame(in, goAwayFrame, msg); err != nil {
-		return wire.Unspecified, err
-	}
-	if msg.Code <= math.MaxUint64>>1 {
-		return wire.ParseCode(msg.Code << 1), nil
-	}
-	return wire.Unspecified, nil
-}
-
-// readControlFrame reads one frame of type want into message. frame.Read never
-// reads past it.
-func readControlFrame(in io.Reader, want frame.Type, message proto.Message) error {
-	typ, raw, err := frame.Read(in, maxControlFrame)
-	if err != nil {
-		return err
-	}
-	if typ != want {
-		return errUnexpectedControlFrame
-	}
-	if err := proto.Unmarshal(raw, message); err != nil {
-		return err
-	}
-	if len(message.ProtoReflect().GetUnknown()) != 0 {
-		return errUnknownControlField
-	}
-	return nil
 }

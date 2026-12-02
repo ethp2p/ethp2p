@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -14,8 +16,8 @@ import (
 )
 
 // A bidirectional stream goes to libp2p when its first byte is 0x13 and to
-// ethp2p otherwise, with nothing consumed either way: each owner reads its own
-// header.
+// ethp2p when it carries a valid ethp2p stream header, with nothing consumed
+// either way: each owner reads its own header.
 func TestBidirectionalClassification(t *testing.T) {
 	for _, head := range [][]byte{{0x13, '/'}, {0x13, 'x'}, {0x13}} {
 		t.Run(fmt.Sprintf("libp2p-%x", head), func(t *testing.T) {
@@ -33,20 +35,30 @@ func TestBidirectionalClassification(t *testing.T) {
 			out.CancelRead(0)
 		})
 	}
-	// Any other first byte is ethp2p, even an invalid stream header: the stack
-	// reads and validates it.
-	for _, head := range [][]byte{{0x01, 0x01, 0xaa}, {0x80, 0x00, 0x01}, {0x14}} {
-		t.Run(fmt.Sprintf("ethp2p-%x", head), func(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		proto wire.Protocol
+		body  []byte
+	}{
+		{name: "proto-1", proto: 1, body: []byte{0x01, 0xaa}},
+		{name: "proto-20", proto: 20},
+		{name: "proto-300-multibyte", proto: 300, body: []byte{0xde, 0xad}},
+	} {
+		t.Run("ethp2p-"+tc.name, func(t *testing.T) {
 			ctx := testContext(t)
 			pair := newViewPair(t, 32)
+			head := append(wire.AppendHeader(nil, tc.proto), tc.body...)
 			out := rawBi(t, ctx, pair.clientEth, head)
 			in := nextStream(t, pair.serverEth)
-			if _, ok := any(in).(*quic.Stream); !ok {
-				t.Fatalf("stream %T is not bidirectional", in)
+			gotProto, err := wire.ReadHeader(in)
+			if err != nil || gotProto != tc.proto {
+				t.Fatalf("ethp2p proto = %v, %v; want %v", gotProto, err, tc.proto)
 			}
-			got := make([]byte, len(head))
-			if _, err := io.ReadFull(in, got); err != nil || !bytes.Equal(got, head) {
-				t.Fatalf("ethp2p head = %x, %v", got, err)
+			if len(tc.body) > 0 {
+				gotBody := make([]byte, len(tc.body))
+				if _, err := io.ReadFull(in, gotBody); err != nil || !bytes.Equal(gotBody, tc.body) {
+					t.Fatalf("ethp2p body = %x, %v; want %x", gotBody, err, tc.body)
+				}
 			}
 			out.CancelRead(0)
 		})
@@ -56,8 +68,7 @@ func TestBidirectionalClassification(t *testing.T) {
 func TestBidirectionalClassificationFailures(t *testing.T) {
 	t.Run("no first byte", func(t *testing.T) {
 		ctx := testContext(t)
-		config := ConfigWithIncomingUniStreams(32)
-		config.classifyTimeout = 50 * time.Millisecond
+		config := ConfigWithIncomingUniStreams(32).WithClassifyTimeout(50 * time.Millisecond)
 		pair := newViewPairWithConfig(t, config)
 		// quic-go sends nothing for an unwritten stream, but data on a later
 		// stream opens every earlier one (RFC 9000, section 2.1).
@@ -78,6 +89,35 @@ func TestBidirectionalClassificationFailures(t *testing.T) {
 		_ = out.Close()
 		assertBiReset(t, out, wire.BadHeader.Wire())
 	})
+	t.Run("non-minimal uvarint", func(t *testing.T) {
+		ctx := testContext(t)
+		pair := newViewPair(t, 32)
+		out := rawBi(t, ctx, pair.clientEth, []byte{0x81, 0x00})
+		assertBiReset(t, out, wire.BadHeader.Wire())
+	})
+	t.Run("truncated varint with FIN", func(t *testing.T) {
+		ctx := testContext(t)
+		pair := newViewPair(t, 32)
+		out := rawBi(t, ctx, pair.clientEth, []byte{0x80})
+		_ = out.Close()
+		assertBiReset(t, out, wire.BadHeader.Wire())
+	})
+	t.Run("slowloris incomplete varint", func(t *testing.T) {
+		ctx := testContext(t)
+		const classifyTimeout = 100 * time.Millisecond
+		config := ConfigWithIncomingUniStreams(32).WithClassifyTimeout(classifyTimeout)
+		pair := newViewPairWithConfig(t, config)
+		start := time.Now()
+		out := rawBi(t, ctx, pair.clientEth, []byte{0x80})
+		// A second continuation byte sent mid-window must not extend the
+		// single header classification deadline.
+		time.Sleep(50 * time.Millisecond)
+		_, _ = out.Write([]byte{0x80})
+		assertBiReset(t, out, wire.Timeout.Wire())
+		if elapsed := time.Since(start); elapsed >= 2*classifyTimeout {
+			t.Fatalf("slowloris reset took %s, want < %s (single classifyTimeout)", elapsed, 2*classifyTimeout)
+		}
+	})
 	t.Run("peer reset", func(t *testing.T) {
 		ctx := testContext(t)
 		pair := newViewPair(t, 32)
@@ -85,6 +125,13 @@ func TestBidirectionalClassificationFailures(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		out.CancelWrite(quic.StreamErrorCode(42))
+		assertBiReset(t, out, wire.Unspecified.Wire())
+	})
+	t.Run("peer reset mid-header", func(t *testing.T) {
+		ctx := testContext(t)
+		pair := newViewPair(t, 32)
+		out := rawBi(t, ctx, pair.clientEth, []byte{0x80})
 		out.CancelWrite(quic.StreamErrorCode(42))
 		assertBiReset(t, out, wire.Unspecified.Wire())
 	})
@@ -120,14 +167,12 @@ func TestUnidirectionalStreamsInIDOrder(t *testing.T) {
 }
 
 // At most maxStreamsPendingClassify bidirectional streams are classified at
-// once; later ones wait in QUIC's accept queue. With four silent streams
-// holding every slot, a fifth that already has its first byte cannot overtake
-// the first when that one finally gets its byte.
+// once; later ones wait in QUIC's accept queue. With four stalled multi-byte
+// headers holding every slot, PendingBidiReads() == 4 and a fifth complete
+// stream cannot overtake until a slot clears.
 func TestPendingClassifyBound(t *testing.T) {
 	ctx := testContext(t)
 	pair := newViewPair(t, 32)
-	// Writing to a stream opens every lower-numbered one (RFC 9000, section 2.1),
-	// so the server sees all of them although only the last carries data yet.
 	streams := make([]*quic.Stream, maxStreamsPendingClassify+1)
 	for i := range streams {
 		var err error
@@ -135,19 +180,62 @@ func TestPendingClassifyBound(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	last := len(streams) - 1
-	for _, i := range []int{last, 0} {
-		if _, err := streams[i].Write([]byte{0x14, byte(i)}); err != nil {
+	// Saturate all 4 classification slots with incomplete multi-byte headers.
+	for i := range maxStreamsPendingClassify {
+		if _, err := streams[i].Write([]byte{0x80}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	waitQueued(t, pair.serverEth.dual.ethp2pBidi, 2)
-	for _, want := range []byte{0, byte(last)} {
-		in := nextStream(t, pair.serverEth)
-		var head [2]byte
-		if _, err := io.ReadFull(in, head[:]); err != nil || head[1] != want {
-			t.Fatalf("delivered stream %d, want %d (%v)", head[1], want, err)
+	deadline := time.After(2 * time.Second)
+	for pair.serverEth.PendingBidiReads() != maxStreamsPendingClassify {
+		select {
+		case <-deadline:
+			t.Fatalf("PendingBidiReads = %d, want %d", pair.serverEth.PendingBidiReads(), maxStreamsPendingClassify)
+		default:
+			time.Sleep(time.Millisecond)
 		}
+	}
+	// Open a 5th stream with a complete header; it must wait behind the 4 slots.
+	last := len(streams) - 1
+	if _, err := streams[last].Write([]byte{0x14, byte(last)}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(30 * time.Millisecond)
+	if got := pair.serverEth.PendingBidiReads(); got != maxStreamsPendingClassify {
+		t.Fatalf("PendingBidiReads with 5th stream = %d, want %d", got, maxStreamsPendingClassify)
+	}
+	if got := pair.serverEth.dual.ethp2pBidi.Len(); got != 0 {
+		t.Fatalf("5th stream bypassed saturated classifier (%d queued)", got)
+	}
+
+	// Complete all 4 stalled headers (encoding protocol 128 + stream index byte).
+	for i := range maxStreamsPendingClassify {
+		if _, err := streams[i].Write([]byte{0x01, byte(i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitQueued(t, pair.serverEth.dual.ethp2pBidi, len(streams))
+	seen := make([]bool, len(streams))
+	for range streams {
+		in := nextStream(t, pair.serverEth)
+		sel, err := wire.ReadHeader(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var tag [1]byte
+		if _, err := io.ReadFull(in, tag[:]); err != nil {
+			t.Fatal(err)
+		}
+		if sel != 128 && sel != 20 {
+			t.Fatalf("unexpected protocol %d", sel)
+		}
+		seen[tag[0]] = true
+	}
+	if slices.Contains(seen, false) {
+		t.Fatalf("missing classified stream in %v", seen)
+	}
+	if got := pair.serverEth.PendingBidiReads(); got != 0 {
+		t.Fatalf("PendingBidiReads after drain = %d, want 0", got)
 	}
 }
 
@@ -234,14 +322,24 @@ func TestEthp2pViewCloseStopsPendingOperations(t *testing.T) {
 		t.Fatalf("stream credit was not exhausted: %v", err)
 	case <-time.After(100 * time.Millisecond):
 	}
-	pair.clientEth.Close()
-	waitEthViewError(t, queued, wire.Closing, false)
-	waitEthViewError(t, blocked, wire.Closing, false)
-	checkLibp2pRoundTrip(t, ctx, pair.clientLib, pair.serverLib)
+	pair.clientEth.CloseWithCode(wire.Duplicate)
+	waitEthViewError(t, queued, wire.Duplicate, false)
+	waitEthViewError(t, blocked, wire.Duplicate, false)
+
+	// Asymmetric fate-sharing: closing ethp2p ends both local and peer libp2p
+	// views and closes the peer's ethp2p view with Remote: true.
+	for _, viewCtx := range []context.Context{pair.clientLib.Context(), pair.serverLib.Context(), pair.serverEth.Context()} {
+		select {
+		case <-viewCtx.Done():
+		case <-ctx.Done():
+			t.Fatal("sibling/peer view did not close after ethp2p close")
+		}
+	}
+	assertEthViewCause(t, context.Cause(pair.serverEth.Context()), wire.Duplicate, true)
 }
 
 // An open waiting for stream credit ends with its own view's closure, for both
-// the ethp2p and the libp2p view, and leaves the other view untouched.
+// the ethp2p and the libp2p view; closing libp2p leaves ethp2p untouched.
 func TestViewCloseStopsPendingOpenStream(t *testing.T) {
 	config := Interop()
 	config.maxIncomingStreams = 1
@@ -256,6 +354,11 @@ func TestViewCloseStopsPendingOpenStream(t *testing.T) {
 		go func() { _, err := pair.clientEth.OpenStream(ctx); blocked <- err }()
 		pair.clientEth.Close()
 		waitEthViewError(t, blocked, wire.Closing, false)
+		select {
+		case <-pair.clientLib.Context().Done():
+		case <-ctx.Done():
+			t.Fatal("libp2p view remained open after ethp2p close")
+		}
 	})
 	t.Run("libp2p", func(t *testing.T) {
 		ctx := testContext(t)
@@ -272,67 +375,8 @@ func TestViewCloseStopsPendingOpenStream(t *testing.T) {
 		if pair.clientEth.conn.Context().Err() != nil {
 			t.Fatal("physical connection closed with the ethp2p view still live")
 		}
+		checkEthp2pUniRoundTrip(t, ctx, pair.clientEth, pair.serverEth)
 	})
-}
-
-func TestClosedEthp2pViewResetsQueuedAndNewStreams(t *testing.T) {
-	ctx := testContext(t)
-	pair := newViewPair(t, 32)
-	bi := openStream(t, ctx, pair.clientEth, 1)
-	uni, err := pair.clientEth.OpenUniStream(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := uni.Write([]byte{1}); err != nil {
-		t.Fatal(err)
-	}
-	waitQueued(t, pair.serverEth.dual.ethp2pBidi, 1)
-	pair.serverEth.Close()
-	select {
-	case <-pair.serverEth.Context().Done():
-	case <-ctx.Done():
-		t.Fatal(ctx.Err())
-	}
-	assertEthViewCause(t, context.Cause(pair.serverEth.ctx), wire.Closing, false)
-	var one [1]byte
-	_, err = bi.Read(one[:])
-	reset, ok := errors.AsType[*quic.StreamError](err)
-	if !ok || uint64(reset.ErrorCode) != wire.Closing.Wire() {
-		t.Fatalf("bidi reset = %v", err)
-	}
-	for _, out := range []interface {
-		Write([]byte) (int, error)
-		SetWriteDeadline(time.Time) error
-	}{bi, uni} {
-		_ = out.SetWriteDeadline(time.Now().Add(time.Second))
-		_, err := out.Write(make([]byte, 1<<20))
-		reset, ok := errors.AsType[*quic.StreamError](err)
-		if !ok || !reset.Remote || uint64(reset.ErrorCode) != wire.Closing.Wire() {
-			t.Fatalf("write reset = %v", err)
-		}
-	}
-	// The libp2p views keep the connection open, so the client's view stays
-	// open: only the stack's GOAWAY would tell it about the closure. Its late
-	// stream stands for a peer that ignores closure.
-	stream, err := pair.clientEth.conn.OpenUniStreamSync(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := stream.Write([]byte{1, 1, 0x42}); err != nil {
-		reset, ok := errors.AsType[*quic.StreamError](err)
-		if !ok || !reset.Remote || uint64(reset.ErrorCode) != wire.Closing.Wire() {
-			t.Fatal(err)
-		}
-	}
-	select {
-	case <-stream.Context().Done():
-		if reset, ok := errors.AsType[*quic.StreamError](context.Cause(stream.Context())); !ok || !reset.Remote || uint64(reset.ErrorCode) != wire.Closing.Wire() {
-			t.Fatalf("peer stream cause = %v, want remote wire %d", context.Cause(stream.Context()), wire.Closing.Wire())
-		}
-	case <-time.After(time.Second):
-		t.Fatal("peer did not observe unidirectional stream reset")
-	}
-	checkLibp2pRoundTrip(t, ctx, pair.clientLib, pair.serverLib)
 }
 
 // A view that ends because the peer closed the whole connection hands out no
@@ -365,44 +409,121 @@ func TestAcceptStreamAfterPeerClosesConnection(t *testing.T) {
 	}
 }
 
-func TestBothViewsClosePhysicalConnection(t *testing.T) {
+// Asymmetric fate-sharing: closing libp2p leaves the physical QUIC connection
+// and ethp2p streams alive, while closing ethp2p ends the physical connection
+// and all sibling views with its stack code.
+func TestAsymmetricFateSharing(t *testing.T) {
 	ctx := testContext(t)
-	clientEndpoint, _, client, _ := newEndpoint(t)
-	serverEndpoint, _, server, serverPC := newEndpoint(t)
-	clientConn, err := client.Dial(ctx, serverPC.LocalAddr(), server.endpoint.PeerID())
-	if err != nil {
+	pair := newViewPair(t, 32)
+
+	// Closing libp2p leaves physical connection and ethp2p uni+bidi alive.
+	if err := pair.clientLib.CloseWithError(appNoError, "close client libp2p"); err != nil {
 		t.Fatal(err)
 	}
-	serverConn, err := server.Accept(ctx)
-	if err != nil {
-		t.Fatal(err)
+	if pair.clientEth.conn.Context().Err() != nil {
+		t.Fatal("closing libp2p closed physical connection")
 	}
-	clientRaw := clientConn.conn
-	serverRaw := serverConn.conn
-	clientConn.Close()
-	serverConn.Close()
-	// The physical connection stays open while either libp2p view is held;
-	// releasing those too must close it.
-	for _, ep := range []struct {
-		endpoint *Endpoint
-		eth      *Ethp2pTransport
-	}{{clientEndpoint, client}, {serverEndpoint, server}} {
-		listener := listen(t, ep.endpoint.Libp2p(), ep.eth)
-		libConn, err := listener.Accept(ctx)
+	checkEthp2pUniRoundTrip(t, ctx, pair.clientEth, pair.serverEth)
+	checkEthp2pBidiRoundTrip(t, ctx, pair.clientEth, pair.serverEth, 22, []byte("still-alive"))
+
+	// An unread queued ethp2p bidi stream is terminated when ethp2p closes.
+	queuedBi := openStream(t, ctx, pair.serverEth, 1)
+	waitQueued(t, pair.clientEth.dual.ethp2pBidi, 1)
+
+	// Closing ethp2p immediately closes physical conn and all local/remote views.
+	pair.clientEth.CloseWithCode(wire.Duplicate)
+	for _, doneCtx := range []context.Context{
+		pair.clientEth.Context(),
+		pair.clientEth.conn.Context(),
+		pair.serverEth.conn.Context(),
+		pair.serverEth.Context(),
+		pair.serverLib.Context(),
+	} {
+		select {
+		case <-doneCtx.Done():
+		case <-ctx.Done():
+			t.Fatal("closing ethp2p did not close physical connection / sibling views")
+		}
+	}
+	assertEthViewCause(t, context.Cause(pair.clientEth.Context()), wire.Duplicate, false)
+	assertEthViewCause(t, context.Cause(pair.serverEth.Context()), wire.Duplicate, true)
+	var one [1]byte
+	if _, err := queuedBi.Read(one[:]); !ConnectionClosed(err) {
+		t.Fatalf("bidi read after close = %v, want connection closed", err)
+	}
+}
+
+// Direction-partitioned dual mode (2a) disables ethp2p bidirectional streams,
+// passes all bidirectional streams directly to libp2p regardless of prefix,
+// and keeps ethp2p unidirectional streams active concurrently.
+func TestDirectionPartitionedDualMode(t *testing.T) {
+	ctx := testContext(t)
+	cfg := Interop().WithStreamClassification(ClassifyByDirection)
+	if cfg.StreamClassification() != ClassifyByDirection {
+		t.Fatalf("StreamClassification = %v, want %v", cfg.StreamClassification(), ClassifyByDirection)
+	}
+	pair := newViewPairWithConfig(t, cfg)
+
+	for _, c := range []*Conn{pair.clientEth, pair.serverEth} {
+		if c.BidiEnabled() {
+			t.Fatal("BidiEnabled() = true in ClassifyByDirection mode")
+		}
+		if c.PreclassifiedBidi() {
+			t.Fatal("PreclassifiedBidi() = true in ClassifyByDirection mode")
+		}
+		if got := c.PendingBidiReads(); got != 0 {
+			t.Fatalf("PendingBidiReads() = %d, want 0", got)
+		}
+		if _, err := c.OpenStream(ctx); !errors.Is(err, ErrBidiDisabled) {
+			t.Fatalf("OpenStream = %v, want %v", err, ErrBidiDisabled)
+		}
+		if _, err := c.AcceptStream(ctx); !errors.Is(err, ErrBidiDisabled) {
+			t.Fatalf("AcceptStream = %v, want %v", err, ErrBidiDisabled)
+		}
+	}
+
+	// Non-0x13 and 0x13 bidi streams both go directly to libp2pConn.AcceptStream.
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		checkEthp2pUniRoundTrip(t, ctx, pair.clientEth, pair.serverEth)
+	})
+	for _, payload := range [][]byte{
+		{0x01, 0xaa, 0xbb},
+		{0xac, 0x02, 0xcc},
+		append([]byte{0x13}, "/multistream/1.0.0\n"...),
+	} {
+		out, err := pair.clientLib.OpenStreamSync(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := libConn.CloseWithError(0, ""); err != nil {
+		if _, err := out.Write(payload); err != nil {
 			t.Fatal(err)
 		}
-	}
-	for _, raw := range []*quic.Conn{clientRaw, serverRaw} {
-		select {
-		case <-raw.Context().Done():
-		case <-ctx.Done():
-			t.Fatal("physical connection remained open")
+		if err := out.Close(); err != nil {
+			t.Fatal(err)
+		}
+		in, err := pair.serverLib.AcceptStream(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(in)
+		if err != nil || !bytes.Equal(got, payload) {
+			t.Fatalf("direct bidi = %x, %v; want %x", got, err, payload)
 		}
 	}
+	wg.Wait()
+
+	// Closing libp2p stops libp2pConn.AcceptStream without closing ethp2p.
+	pending := make(chan error, 1)
+	go func() { _, err := pair.serverLib.AcceptStream(ctx); pending <- err }()
+	if err := pair.serverLib.CloseWithError(appNoError, "close libp2p"); err != nil {
+		t.Fatal(err)
+	}
+	waitViewError(t, pending)
+	if pair.serverEth.Context().Err() != nil || pair.serverEth.conn.Context().Err() != nil {
+		t.Fatal("closing libp2p in 2a mode closed ethp2p/physical connection")
+	}
+	checkEthp2pUniRoundTrip(t, ctx, pair.clientEth, pair.serverEth)
 }
 
 func rawBi(t *testing.T, ctx context.Context, conn *Conn, head []byte) *quic.Stream {

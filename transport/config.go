@@ -9,13 +9,26 @@ import (
 	"github.com/quic-go/quic-go/qlogwriter"
 )
 
+// StreamClassification selects how bidirectional streams are routed when
+// [Endpoint.Libp2p] is wired.
+type StreamClassification uint8
+
+const (
+	// ClassifyByPrefix peeks each incoming bidirectional stream's header to
+	// route libp2p (0x13) vs ethp2p streams. This is the default.
+	ClassifyByPrefix StreamClassification = iota
+	// ClassifyByDirection routes all bidirectional streams directly to libp2p
+	// and restricts ethp2p to unidirectional streams.
+	ClassifyByDirection
+)
+
 // Config is the connection policy for a shared endpoint: the QUIC settings that
 // vary by deployment. Identity, protocol negotiation and certificate
 // verification are fixed by the transport rather than by a config, so a config
 // cannot produce an endpoint that negotiates the wrong protocol or skips
 // authentication.
 //
-// The zero Config is not usable; construct one with Interop or Shadow. A
+// Construct one with Interop or Shadow and customize with builder methods. A
 // config is read-only after construction and safe to share.
 type Config struct {
 	maxIncomingStreams         int64
@@ -26,7 +39,28 @@ type Config struct {
 	maxIdleTimeout             time.Duration
 	disablePathMTUDiscovery    bool
 	classifyTimeout            time.Duration
+	streamClassification       StreamClassification
 	tracer                     func(context.Context, bool, quic.ConnectionID) qlogwriter.Trace
+}
+
+// WithStreamClassification returns a copy of c using strategy for dual-mode
+// bidirectional stream routing.
+func (c Config) WithStreamClassification(strategy StreamClassification) Config {
+	c.streamClassification = strategy
+	return c
+}
+
+// StreamClassification returns the configured dual-mode bidirectional stream
+// routing strategy.
+func (c Config) StreamClassification() StreamClassification {
+	return c.streamClassification
+}
+
+// WithClassifyTimeout returns a copy of c with the bidirectional header
+// classification deadline set to d.
+func (c Config) WithClassifyTimeout(d time.Duration) Config {
+	c.classifyTimeout = d
+	return c
 }
 
 // defaultConfig returns the base every constructor starts from. Fields set

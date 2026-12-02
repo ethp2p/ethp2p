@@ -3,31 +3,15 @@ package transport
 import (
 	"errors"
 	"testing"
-
-	"github.com/quic-go/quic-go"
 )
 
 func TestEthp2pDialFallsBackToLegacyLibp2p(t *testing.T) {
 	ctx := testContext(t)
 	_, clientLib, clientEth, _ := newEndpoint(t)
-	clientListener := listen(t, clientLib, clientEth)
-	stockKey := testKey(t)
-	stockHandshake, err := newHandshaker(stockKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	stockTLS := stockHandshake.config.Clone()
-	stockTLS.NextProtos = []string{AlpnLibp2p}
-	stockPC := testPacketConn(t)
-	stock := &quic.Transport{Conn: stockPC}
-	t.Cleanup(func() { _ = stock.Close() })
-	stockListener, err := stock.Listen(stockTLS, &quic.Config{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = stockListener.Close() })
+	clientListener := listen(t, clientLib)
+	stockPeer, stockAddr, stockListener := newLegacyLibp2pServer(t)
 
-	ethp2p, err := clientEth.Dial(ctx, stockPC.LocalAddr(), stockHandshake.peerID)
+	ethp2p, err := clientEth.Dial(ctx, stockAddr, stockPeer)
 	if !errors.Is(err, ErrDialLegacyPeer) {
 		t.Fatalf("dial error = %v, want %v", err, ErrDialLegacyPeer)
 	}
@@ -50,11 +34,11 @@ func TestEthp2pDialPublishesBothViews(t *testing.T) {
 	ctx := testContext(t)
 	_, clientLib, clientEth, _ := newEndpoint(t)
 	_, serverLib, serverEth, serverPC := newEndpoint(t)
-	listener := listen(t, serverLib, serverEth)
+	listener := listen(t, serverLib)
 
 	// The client attaches its lib side so the libp2p view published by the
 	// dial is observable alongside the returned ethp2p view.
-	clientListener := listen(t, clientLib, clientEth)
+	clientListener := listen(t, clientLib)
 
 	clientEthConn, err := clientEth.Dial(ctx, serverPC.LocalAddr(), serverEth.endpoint.PeerID())
 	if err != nil {

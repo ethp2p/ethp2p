@@ -69,6 +69,21 @@ func newHandshaker(key *identity.PrivKey) (*handshaker, error) {
 	}, nil
 }
 
+// ClientTLSConfig builds a single-connection TLS 1.3 client configuration
+// authenticating as key, verifying the remote peer's libp2p identity
+// certificate, pinning remote when non-empty, and advertising protos (or both
+// ethp2p_0 and libp2p when protos is empty).
+func ClientTLSConfig(key *identity.PrivKey, remote identity.PeerID, protos ...string) (*tls.Config, error) {
+	if key == nil {
+		return nil, errNilKey
+	}
+	hs, err := newHandshaker(key)
+	if err != nil {
+		return nil, err
+	}
+	return hs.connConfig(&remoteIdentitySlot{}, remote, protos), nil
+}
+
 func alpnProtos(eth, lib bool) []string {
 	switch {
 	case eth && lib:

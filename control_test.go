@@ -2,34 +2,31 @@ package ethp2p
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"testing"
 	"time"
 
 	"github.com/ethp2p/ethp2p/control"
+	"github.com/ethp2p/ethp2p/transport"
 	"github.com/ethp2p/ethp2p/transport/transporttest"
 	"github.com/ethp2p/ethp2p/wire"
 	"github.com/quic-go/quic-go"
 	"google.golang.org/protobuf/proto"
 )
 
-// Control frame types and the MAX_CONTROL_FRAME payload limit, mirrored
-// from package control so the raw peer below can speak the protocol by hand.
-const (
-	helloFrame  uint64 = 0
-	goAwayFrame uint64 = 1
-)
+// helloFrame and maxControlFrame are mirrored from package control so the raw
+// peer below can speak the protocol by hand.
+const helloFrame uint64 = 0
 
 const maxControlFrame = 16 << 10
 
 // rawControlPeer speaks the control protocol by hand through quic-go against a
 // stack serving protocol 1. The stack's endpoint keeps the QUIC connection's
-// libp2p side open, so closing the stack's connection does not close the QUIC
-// connection before the raw peer reads GOAWAY.
+// libp2p listener open to verify asymmetric fate-sharing.
 type rawControlPeer struct {
 	stack        *Stack
 	prot         *Registration
@@ -50,15 +47,20 @@ func startRawControlPeer(t *testing.T, openControl bool, config *quic.Config, re
 	return startRawControlPeerWith(t, openControl, config, readHello, 0)
 }
 
-// startRawControlPeerWith dials a fresh stack. It reads the stack's header and
-// HELLO when readHello is set, and opens our control stream with its header
-// when openControl is set; it sends no HELLO. Extra protocols use codes above
-// the reserved protocol 19, so a large HELLO can exceed quic-go's write buffer
-// without changing the advertised receive window or making the HELLO invalid.
+// startRawControlPeerWith dials a fresh stack. It reads the stack's header,
+// HELLO, and FIN when readHello is set, and opens our control stream with its
+// header when openControl is set; it sends no HELLO. Extra protocols use codes
+// above the reserved protocol 19, so a large HELLO can exceed quic-go's write
+// buffer without changing the advertised receive window or making the HELLO
+// invalid.
 func startRawControlPeerWith(t *testing.T, openControl bool, config *quic.Config, readHello bool, extraProtocols int) rawControlPeer {
 	t.Helper()
 	ctx := transporttest.Context(t)
-	server := transporttest.NewEndpoint(t)
+	epCfg := transport.Interop()
+	if pendingHeaderTimeout != 0 {
+		epCfg = epCfg.WithClassifyTimeout(pendingHeaderTimeout)
+	}
+	server := transporttest.NewEndpointWithConfig(t, epCfg)
 	keepLibp2p(t, server)
 	s := newTestStack(t, server)
 	prot := registerTestProtocol(t, s, 1)
@@ -84,6 +86,10 @@ func startRawControlPeerWith(t *testing.T, openControl bool, config *quic.Config
 		if message, err := readTestFrame(in, helloFrame, new(control.Hello)); err != nil {
 			t.Fatalf("stack HELLO = %v, %v", message, err)
 		}
+		var extra [1]byte
+		if n, err := in.Read(extra[:]); n != 0 || !errors.Is(err, io.EOF) {
+			t.Fatalf("after stack HELLO = (%d, %v), want (0, io.EOF)", n, err)
+		}
 	}
 	var out *quic.SendStream
 	if openControl {
@@ -98,12 +104,15 @@ func startRawControlPeerWith(t *testing.T, openControl bool, config *quic.Config
 	return rawControlPeer{stack: s, prot: prot, raw: raw, out: out, stackControl: in}
 }
 
-// newHelloedRawControlPeer sends a valid HELLO for protocol 1 and returns once
-// the stack admitted the connection.
+// newHelloedRawControlPeer sends a valid HELLO + FIN for protocol 1 and returns
+// once the stack admitted the connection.
 func newHelloedRawControlPeer(t *testing.T) rawControlPeer {
 	t.Helper()
 	p := newRawControlPeer(t)
 	p.write(t, helloFrame, helloMsg(1))
+	if err := p.out.Close(); err != nil {
+		t.Fatal(err)
+	}
 	p.peer = awaitPeer(t, p.prot)
 	return p
 }
@@ -164,14 +173,10 @@ func (p rawControlPeer) write(t *testing.T, typ uint64, message proto.Message) {
 func (p rawControlPeer) writeViolation(t *testing.T, raw []byte) {
 	t.Helper()
 	// The stack can reject the frame's length prefix before Write has
-	// buffered its body. Either a completed write or that exact remote reset
-	// is expected; GOAWAY and the connection's end are checked separately.
+	// buffered its body, closing the stream or connection with ControlViolation.
 	_, err := p.out.Write(raw)
 	if err != nil {
-		reset, ok := errors.AsType[*quic.StreamError](err)
-		if !ok || !reset.Remote || uint64(reset.ErrorCode) != wire.ControlViolation.Wire() {
-			t.Fatalf("invalid frame write = %v, want remote wire 22", err)
-		}
+		assertRemoteWireOrConnClose(t, err, wire.ControlViolation, "invalid frame write")
 	}
 }
 
@@ -189,10 +194,6 @@ func helloMsg(protocols ...uint32) *control.Hello {
 	return &control.Hello{Protocols: protocols}
 }
 
-func goAwayMsg(code wire.Code) *control.GoAway {
-	return &control.GoAway{Code: code.Wire() >> 1}
-}
-
 func controlWire(t *testing.T, typ uint64, message proto.Message) []byte {
 	t.Helper()
 	raw, err := proto.Marshal(message)
@@ -202,16 +203,40 @@ func controlWire(t *testing.T, typ uint64, message proto.Message) []byte {
 	return appendFrame(nil, typ, raw)
 }
 
-func assertRawGoAway(t *testing.T, in *quic.ReceiveStream, code wire.Code) {
+func assertRawConnClosed(t *testing.T, raw *quic.Conn, want wire.Code) {
 	t.Helper()
-	_ = in.SetReadDeadline(time.Now().Add(time.Second))
-	message, err := readTestFrame(in, goAwayFrame, new(control.GoAway))
-	if err != nil || message.Code != code.Wire()>>1 {
-		t.Fatalf("GOAWAY = %v, %v; want %s", message, err, code)
+	assertRawConnClosedWithin(t, raw, want, 2*time.Second)
+}
+
+func assertRawConnClosedWithin(t *testing.T, raw *quic.Conn, want wire.Code, d time.Duration) {
+	t.Helper()
+	select {
+	case <-raw.Context().Done():
+	case <-time.After(d):
+		t.Fatalf("raw connection did not close within %s (want remote wire %d)", d, want.Wire())
 	}
-	if _, _, err := readFrame(in, maxControlFrame); !errors.Is(err, io.EOF) {
-		t.Fatalf("after GOAWAY = %v, want FIN", err)
+	cause := context.Cause(raw.Context())
+	app, ok := errors.AsType[*quic.ApplicationError](cause)
+	if !ok || !app.Remote || uint64(app.ErrorCode) != want.Wire() {
+		t.Fatalf("raw connection close cause = %v, want remote ApplicationError wire %d (%s)", cause, want.Wire(), want)
 	}
+}
+
+func assertRemoteWireOrConnClose(t *testing.T, err error, want wire.Code, label string) {
+	t.Helper()
+	if reset, ok := errors.AsType[*quic.StreamError](err); ok {
+		if !reset.Remote || uint64(reset.ErrorCode) != want.Wire() {
+			t.Fatalf("%s = %v, want remote wire %d", label, err, want.Wire())
+		}
+		return
+	}
+	if app, ok := errors.AsType[*quic.ApplicationError](err); ok {
+		if !app.Remote || uint64(app.ErrorCode) != want.Wire() {
+			t.Fatalf("%s = %v, want remote wire %d", label, err, want.Wire())
+		}
+		return
+	}
+	t.Fatalf("%s = %v, want remote wire %d", label, err, want.Wire())
 }
 
 func assertRawReadCancel(t *testing.T, out *quic.SendStream, code wire.Code) {
@@ -223,10 +248,7 @@ func assertRawReadCancelWithin(t *testing.T, out *quic.SendStream, code wire.Cod
 	t.Helper()
 	_ = out.SetWriteDeadline(time.Now().Add(d))
 	_, err := out.Write(bytes.Repeat([]byte{0x42}, 1<<20))
-	reset, ok := errors.AsType[*quic.StreamError](err)
-	if !ok || !reset.Remote || uint64(reset.ErrorCode) != code.Wire() {
-		t.Fatalf("control read cancellation = %v, want remote wire %d", err, code.Wire())
-	}
+	assertRemoteWireOrConnClose(t, err, code, "control read cancellation")
 }
 
 func shortenHelloTimeout(t *testing.T, timeout time.Duration) {
@@ -240,10 +262,11 @@ func TestControlViolations(t *testing.T) {
 		tooMany[i] = uint32(i + 20)
 	}
 	tests := []struct {
-		name    string
-		helloed bool
-		wire    []byte
-		send    func(*testing.T, rawControlPeer)
+		name      string
+		helloed   bool
+		closesOut bool
+		wire      []byte
+		send      func(*testing.T, rawControlPeer)
 	}{
 		{name: "descending", wire: controlWire(t, helloFrame, helloMsg(2, 1))},
 		{name: "control protocol", wire: controlWire(t, helloFrame, helloMsg(0))},
@@ -252,14 +275,25 @@ func TestControlViolations(t *testing.T) {
 		{name: "oversize", wire: appendFrame(nil, helloFrame, bytes.Repeat([]byte{0}, maxControlFrame+1))},
 		{name: "malformed protobuf", wire: appendFrame(nil, helloFrame, []byte{0xff})},
 		{name: "unknown field", wire: appendFrame(nil, helloFrame, []byte{0x1a, 0})},
-		{name: "GOAWAY first", wire: controlWire(t, goAwayFrame, goAwayMsg(wire.Refused))},
+		{name: "non-hello frame first", wire: appendFrame(nil, 1, nil)},
 		{name: "unknown type before HELLO", wire: appendFrame(nil, 2, nil)},
 		{name: "non-minimal type", wire: []byte{0x80, 0x00, 0x00}},
+		{name: "trailing byte after HELLO", wire: append(controlWire(t, helloFrame, helloMsg(1)), 0x99)},
 		{
-			name:    "second HELLO",
-			helloed: true,
+			name:      "trailing bytes after HELLO with FIN",
+			closesOut: true,
+			send: func(t *testing.T, p rawControlPeer) {
+				p.writeViolation(t, append(controlWire(t, helloFrame, helloMsg(1)), 0x01, 0x02))
+				_ = p.out.Close()
+			},
+		},
+		{
+			name:      "second HELLO before FIN",
+			closesOut: true,
 			send: func(t *testing.T, p rawControlPeer) {
 				p.write(t, helloFrame, helloMsg(1))
+				p.writeViolation(t, controlWire(t, helloFrame, helloMsg(1)))
+				_ = p.out.Close()
 			},
 		},
 		{
@@ -289,22 +323,12 @@ func TestControlViolations(t *testing.T) {
 				}
 				_ = stream.SetReadDeadline(time.Now().Add(time.Second))
 				_, err = stream.Read(make([]byte, 1))
-				reset, ok := errors.AsType[*quic.StreamError](err)
-				if !ok || !reset.Remote || uint64(reset.ErrorCode) != wire.ControlViolation.Wire() {
-					t.Fatalf("bidi reset = %v, want remote wire 22", err)
-				}
+				assertRemoteWireOrConnClose(t, err, wire.ControlViolation, "bidi reset")
 				_ = stream.SetWriteDeadline(time.Now().Add(time.Second))
 				_, err = stream.Write(make([]byte, 1<<20))
-				reset, ok = errors.AsType[*quic.StreamError](err)
-				if !ok || !reset.Remote || uint64(reset.ErrorCode) != wire.ControlViolation.Wire() {
-					t.Fatalf("bidi read cancellation = %v, want remote wire 22", err)
-				}
+				assertRemoteWireOrConnClose(t, err, wire.ControlViolation, "bidi read cancellation")
 			},
 		},
-		{name: "unknown GOAWAY field", helloed: true, wire: appendFrame(nil, goAwayFrame, []byte{0x1a, 0})},
-		{name: "unknown type after HELLO", helloed: true, wire: appendFrame(nil, 2, nil)},
-		{name: "malformed GOAWAY", helloed: true, wire: appendFrame(nil, goAwayFrame, []byte{0xff})},
-		{name: "oversize GOAWAY", helloed: true, wire: appendFrame(nil, goAwayFrame, make([]byte, maxControlFrame+1))},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -319,8 +343,10 @@ func TestControlViolations(t *testing.T) {
 			} else {
 				p.writeViolation(t, test.wire)
 			}
-			assertRawGoAway(t, p.stackControl, wire.ControlViolation)
-			assertRawReadCancel(t, p.out, wire.ControlViolation)
+			assertRawConnClosed(t, p.raw, wire.ControlViolation)
+			if !test.helloed && !test.closesOut {
+				assertRawReadCancel(t, p.out, wire.ControlViolation)
+			}
 			if test.helloed {
 				p.awaitDown(t, wire.ControlViolation)
 			} else {
@@ -331,44 +357,54 @@ func TestControlViolations(t *testing.T) {
 }
 
 func TestControlTimeoutAndPeerClosure(t *testing.T) {
-	for _, test := range []string{"no stream", "empty stream"} {
-		t.Run(test, func(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		openControl bool
+		sendHello   bool
+	}{
+		{name: "no stream", openControl: false},
+		{name: "empty stream", openControl: true},
+		{name: "missing FIN", openControl: true, sendHello: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			shortenHelloTimeout(t, 100*time.Millisecond)
-			p := startRawControlPeer(t, test == "empty stream", &quic.Config{}, true)
-			assertRawGoAway(t, p.stackControl, wire.ControlViolation)
+			p := startRawControlPeer(t, tc.openControl, &quic.Config{}, true)
+			if tc.sendHello {
+				p.write(t, helloFrame, helloMsg(1))
+			}
+			assertRawConnClosedWithin(t, p.raw, wire.ControlViolation, 2*time.Second)
 			if p.out != nil {
 				assertRawReadCancel(t, p.out, wire.ControlViolation)
 			}
 			p.assertNoEvent(t)
 		})
 	}
-	for _, test := range []struct {
-		name   string
-		end    func(rawControlPeer)
-		want   wire.Code
-		remote bool
+	for _, tc := range []struct {
+		name      string
+		resetCode quic.StreamErrorCode
+		want      wire.Code
 	}{
-		{"GOAWAY", func(p rawControlPeer) { p.write(t, goAwayFrame, goAwayMsg(wire.Refused)) }, wire.Refused, true},
-		{"unknown GOAWAY", func(p rawControlPeer) {
-			p.write(t, goAwayFrame, &control.GoAway{Code: math.MaxUint64})
-		}, wire.Unspecified, true},
-		{"FIN", func(p rawControlPeer) { _ = p.out.Close() }, wire.Unspecified, true},
-		{"stack reset", func(p rawControlPeer) { p.out.CancelWrite(quic.StreamErrorCode(wire.Duplicate.Wire())) }, wire.Duplicate, true},
-		{"protocol reset", func(p rawControlPeer) { p.out.CancelWrite(quic.StreamErrorCode(23)) }, wire.ControlViolation, false},
+		{name: "stack reset before HELLO", resetCode: quic.StreamErrorCode(wire.Duplicate.Wire()), want: wire.Duplicate},
+		{name: "protocol reset before HELLO", resetCode: 23, want: wire.ControlViolation},
 	} {
-		t.Run(test.name, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newRawControlPeer(t)
+			p.out.CancelWrite(tc.resetCode)
+			assertRawConnClosed(t, p.raw, tc.want)
+			p.assertNoEvent(t)
+		})
+	}
+	for _, tc := range []struct {
+		name string
+		code wire.Code
+	}{
+		{name: "peer close with Refused", code: wire.Refused},
+		{name: "peer close with Unspecified", code: wire.Unspecified},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			p := newHelloedRawControlPeer(t)
-			test.end(p)
-			if test.remote {
-				// A peer's closure gets FIN only, no GOAWAY.
-				_ = p.stackControl.SetReadDeadline(time.Now().Add(time.Second))
-				if _, _, err := readFrame(p.stackControl, maxControlFrame); !errors.Is(err, io.EOF) {
-					t.Fatalf("peer closure reply = %v, want FIN", err)
-				}
-			} else {
-				assertRawGoAway(t, p.stackControl, wire.ControlViolation)
-			}
-			p.awaitDown(t, test.want)
+			_ = p.raw.CloseWithError(quic.ApplicationErrorCode(tc.code.Wire()), tc.code.String())
+			p.awaitDown(t, tc.code)
 		})
 	}
 }
@@ -376,20 +412,20 @@ func TestControlTimeoutAndPeerClosure(t *testing.T) {
 func TestControlHelloTimeoutWhileOutboundWriteBlocked(t *testing.T) {
 	shortenHelloTimeout(t, 100*time.Millisecond)
 	// The peer reads nothing and sends no HELLO. The small outbound HELLO
-	// can be buffered, but the close must still end within HELLO_TIMEOUT
-	// plus GOAWAY_TIMEOUT.
+	// can be buffered, so the handshake must still close the connection within
+	// HELLO_TIMEOUT.
 	p := startRawControlPeer(t, true, &quic.Config{InitialStreamReceiveWindow: 1, MaxStreamReceiveWindow: 1}, false)
-	assertRawReadCancelWithin(t, p.out, wire.ControlViolation, 2*time.Second)
+	assertRawConnClosedWithin(t, p.raw, wire.ControlViolation, 2*time.Second)
 	p.assertNoEvent(t)
 }
 
 func TestControlHelloWriteFailureClosesConnection(t *testing.T) {
 	// A HELLO spanning several packets cannot fit in quic-go's write buffer
 	// while the peer's one-byte window stays exhausted. STOP_SENDING must
-	// therefore fail the pending write and release the connection before its deadline.
+	// therefore fail the pending write and close the connection before its deadline.
 	p := startRawControlPeerWith(t, true, &quic.Config{InitialStreamReceiveWindow: 1, MaxStreamReceiveWindow: 1}, false, 1023)
 	CancelRead(p.stackControl, wire.Refused)
-	assertRawReadCancel(t, p.out, wire.Closing)
+	assertRawConnClosed(t, p.raw, wire.Unspecified)
 	p.assertNoEvent(t)
 }
 
@@ -398,13 +434,10 @@ func TestControlHelloWriteTimeout(t *testing.T) {
 	p := startRawControlPeerWith(t, true, &quic.Config{InitialStreamReceiveWindow: 1, MaxStreamReceiveWindow: 1}, false, 1023)
 	// Reading only after release keeps the peer's one-byte window exhausted
 	// for the whole write and prevents a read from completing the HELLO.
-	assertRawReadCancelWithin(t, p.out, wire.Closing, 2*time.Second)
+	assertRawConnClosedWithin(t, p.raw, wire.Timeout, 2*time.Second)
 	_ = p.stackControl.SetReadDeadline(time.Now().Add(time.Second))
 	_, err := io.ReadAll(p.stackControl)
-	reset, ok := errors.AsType[*quic.StreamError](err)
-	if !ok || !reset.Remote || uint64(reset.ErrorCode) != wire.Timeout.Wire() {
-		t.Fatalf("HELLO write reset = %v, want remote wire %d", err, wire.Timeout.Wire())
-	}
+	assertRemoteWireOrConnClose(t, err, wire.Timeout, "HELLO write reset")
 	p.assertNoEvent(t)
 }
 
@@ -433,11 +466,14 @@ func TestControlEarlyStreamWaitsForHello(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = out.Close()
-	// The connection is not admitted before HELLO arrives.
+	// The connection is not admitted before HELLO + FIN arrives.
 	time.Sleep(30 * time.Millisecond)
 	assertNoPeer(t, p.prot)
 
 	p.write(t, helloFrame, helloMsg(1))
+	if err := p.out.Close(); err != nil {
+		t.Fatal(err)
+	}
 	peer := awaitPeer(t, p.prot)
 
 	uniPayload, err := io.ReadAll(awaitUniStream(t, peer))
@@ -453,13 +489,11 @@ func TestControlEarlyStreamWaitsForHello(t *testing.T) {
 	}
 }
 
-// Disconnect sends GOAWAY with Closing and cancels reading the peer's control
-// stream with Closing; only a violation cancels it with ControlViolation.
-func TestDisconnectSendsGoAway(t *testing.T) {
+// Disconnect closes the underlying QUIC connection with wire.Closing.
+func TestDisconnectClosesConnection(t *testing.T) {
 	p := newHelloedRawControlPeer(t)
 	disconnectTest(t, p.stack, p.peer.ID())
-	assertRawGoAway(t, p.stackControl, wire.Closing)
-	assertRawReadCancel(t, p.out, wire.Closing)
+	assertRawConnClosed(t, p.raw, wire.Closing)
 	p.awaitDown(t, wire.Closing)
 }
 

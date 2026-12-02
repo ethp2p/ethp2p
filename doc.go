@@ -22,7 +22,9 @@
 //     [Peer.AcceptUniStream] and [Peer.AcceptStream] deliver inbound QUIC
 //     streams whose headers matched the protocol; [Peer.OpenUniStream] and
 //     [Peer.OpenStream] open QUIC streams and write headers; [Peer.Close]
-//     stops serving that protocol to the peer.
+//     stops serving that protocol to the peer. Under
+//     [transport.ClassifyByDirection], bidirectional methods return
+//     [transport.ErrBidiDisabled] and ethp2p uses unidirectional streams only.
 //
 // The core [Stack] is passive: it spawns no accept loop and performs no
 // autonomous dialing or retries. The application drives admission and dial
@@ -40,11 +42,15 @@
 //     [*Peer] queue; [Peer.AcceptUniStream] and [Peer.AcceptStream] deliver
 //     those streams; [Peer.OpenStream] and [Peer.OpenUniStream] open streams
 //     and write their headers; and [Peer.Close] stops serving a protocol to
-//     one peer.
-//   - Control protocol: the stack opens each connection's control stream and
-//     sends the registered protocol numbers and local ENR in HELLO, reads the
-//     peer's HELLO and GOAWAY, and sends GOAWAY when closing a connection;
-//     [Peer.Record] returns the peer's record.
+//     one peer. In [transport.ClassifyByPrefix] dual mode, bidirectional stream
+//     classification happens once in the transport before routing; in
+//     [transport.ClassifyByDirection] dual mode, bidirectional streams belong
+//     exclusively to libp2p.
+//   - Control protocol: the stack opens each connection's control stream,
+//     writes the registered protocol numbers and local ENR in HELLO followed
+//     by FIN, and reads the peer's HELLO and FIN; [Peer.Record] returns the
+//     peer's record. Connection closures use QUIC CONNECTION_CLOSE directly
+//     (no GOAWAY).
 //   - Connection lifecycle: [Stack.Accept] (with [PendingConn.Admit] /
 //     [PendingConn.Reject]) and [Stack.Dial] admit connections under the
 //     duplicate rule; [Stack.Disconnect] and [Stack.Close] close them.
@@ -62,9 +68,13 @@
 // connection with wire.Closing, closes all [Registration] peer queues, and
 // waits for every stack goroutine. It returns after every connection the stack
 // admitted has been released, and never closes the endpoint or the socket.
-// Shut down in this order: cancel application loops (Accept / Serve / protocol
-// workers), Stack.Close, any libp2p host, the transport endpoint, and the
-// packet connection.
+// Fate-sharing is asymmetric: closing an ethp2p connection (via
+// [Stack.Disconnect], [Stack.Close], [PendingConn.Reject], or the last
+// [Peer.Close]) closes the physical QUIC connection and ends any coexisting
+// libp2p view, whereas closing a libp2p view leaves the physical connection and
+// ethp2p running. Shut down in this order: cancel application loops (Accept /
+// Serve / protocol workers), Stack.Close, any libp2p host, the transport
+// endpoint, and the packet connection.
 //
 // # Connecting and admission
 //
@@ -92,7 +102,9 @@
 // A [Peer] belongs to one protocol and one connection; a replacement
 // connection yields a new handle after the old handle's context ends.
 // [Peer.OpenStream] and [Peer.OpenUniStream] wait for stream credit and stop
-// at the caller's context or the handle's end. [Peer.Close] resets the
+// at the caller's context or the handle's end; in
+// [transport.ClassifyByDirection] dual mode, [Peer.OpenStream] and
+// [Peer.AcceptStream] return [transport.ErrBidiDisabled]. [Peer.Close] resets the
 // handle's queued streams with wire.UnsupportedProtocol, ends its context, and
 // closes the connection with wire.NoSharedProtocols once no protocol holds it.
 // Streams already accepted stay the caller's.

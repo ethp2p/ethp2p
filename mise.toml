@@ -10,7 +10,7 @@ uv = "0.9.20"
 
 [tasks.build]
 description = "Regenerate protobufs and build all Go packages"
-run = ["buf generate", "go build ./...", "sh -c 'cd sim && go build ./...'"]
+run = ["buf generate", "go build ./...", "sh -c 'cd compat/libp2p && go build ./...'", "sh -c 'cd sim && go build ./...'"]
 
 [tasks.proto]
 description = "Regenerate protobufs only"

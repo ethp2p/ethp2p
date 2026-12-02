@@ -1,7 +1,6 @@
 package ethp2p
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -9,9 +8,9 @@ import (
 	"time"
 
 	"github.com/ethp2p/ethp2p/identity"
+	"github.com/ethp2p/ethp2p/transport"
 	"github.com/ethp2p/ethp2p/transport/transporttest"
 	"github.com/ethp2p/ethp2p/wire"
-	"github.com/quic-go/quic-go"
 )
 
 // Observe queue admission without transferring stream ownership to the test.
@@ -101,38 +100,92 @@ func TestDeliveryQueuedStreamsResetOnDown(t *testing.T) {
 			}{uni, bi} {
 				_ = out.SetWriteDeadline(time.Now().Add(testTimeout))
 				_, err := out.Write(make([]byte, 2<<20))
-				reset, ok := errors.AsType[*quic.StreamError](err)
-				if !ok || !reset.Remote || uint64(reset.ErrorCode) != 20 {
-					t.Fatalf("queued stream write = %v, want remote wire 20", err)
-				}
+				assertRemoteWireOrConnClose(t, err, wire.Closing, "queued stream write")
 			}
 			_ = bi.SetReadDeadline(time.Now().Add(testTimeout))
 			_, err = bi.Read(make([]byte, 1))
-			reset, ok := errors.AsType[*quic.StreamError](err)
-			if !ok || uint64(reset.ErrorCode) != 20 {
-				t.Fatalf("bidi read = %v, want wire 20", err)
+			assertRemoteWireOrConnClose(t, err, wire.Closing, "bidi read")
+
+			// Under asymmetric fate-sharing, Disconnect/Close closes the physical
+			// QUIC connection with wire.Closing, dropping clientConn and clientLib.
+			awaitConnClosed(t, pair.clientConn, wire.Closing, true)
+			for _, lib := range []struct {
+				name string
+				conn transport.Libp2pConn
+			}{
+				{"clientLib", pair.clientLib},
+				{"serverLib", pair.serverLib},
+			} {
+				select {
+				case <-lib.conn.Context().Done():
+				case <-time.After(testTimeout):
+					t.Fatalf("%s did not close after stack down", lib.name)
+				}
 			}
-			// libp2p keeps the connection open, so GOAWAY is what tells the
-			// raw client.
-			_ = pair.raw.PeerControl.SetReadDeadline(time.Now().Add(testTimeout))
-			if code, err := pair.raw.ReadGoAway(); err != nil || code != wire.Closing {
-				t.Fatalf("GOAWAY = %s, %v; want %s", code, err, wire.Closing)
-			}
-			lib, err := pair.clientLib.OpenStreamSync(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
-			payload := append([]byte{0x13}, "/still-live"...)
-			_, _ = lib.Write(payload)
-			_ = lib.Close()
-			in, err := pair.serverLib.AcceptStream(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
-			got, err := io.ReadAll(in)
-			if err != nil || !bytes.Equal(got, payload) {
-				t.Fatalf("libp2p = %x, %v", got, err)
+			if _, err := pair.clientLib.OpenStreamSync(ctx); err == nil {
+				t.Fatal("clientLib.OpenStreamSync succeeded after stack down")
 			}
 		})
 	}
+}
+
+func TestLibp2pDropKeepsEthp2pAlive(t *testing.T) {
+	pair := newTestPair(t)
+	stack := newTestStack(t, pair.server)
+	prot := registerTestProtocol(t, stack, protocolAlpha)
+	pair.connect(t, nil, stack)
+	accepted := awaitPeer(t, prot)
+
+	// Dropping serverLib closes only its libp2p view while the physical QUIC
+	// connection and ethp2p *Peer streams remain live.
+	if err := pair.serverLib.CloseWithError(0, "drop"); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(context.Cause(pair.serverLib.Context()), transport.ErrConnClosed) {
+		t.Fatalf("serverLib cause = %v, want ErrConnClosed", context.Cause(pair.serverLib.Context()))
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), testTimeout)
+	defer cancel()
+	if _, err := pair.serverLib.OpenStreamSync(ctx); !errors.Is(err, transport.ErrConnClosed) {
+		t.Fatalf("serverLib.OpenStreamSync after drop = %v, want ErrConnClosed", err)
+	}
+	if _, err := pair.serverLib.AcceptStream(ctx); !errors.Is(err, transport.ErrConnClosed) {
+		t.Fatalf("serverLib.AcceptStream after drop = %v, want ErrConnClosed", err)
+	}
+	if pair.clientConn.Context().Err() != nil {
+		t.Fatalf("clientConn closed after serverLib drop: %v", pair.clientConn.Context().Err())
+	}
+	if accepted.Context().Err() != nil {
+		t.Fatalf("accepted *Peer closed after serverLib drop: %v", accepted.Context().Err())
+	}
+
+	checkUni := func(payload string) {
+		writeProtocolPayload(t, pair.clientConn, protocolAlpha, []byte(payload))
+		if got, err := io.ReadAll(awaitUniStream(t, accepted)); err != nil || string(got) != payload {
+			t.Fatalf("uni = %q, %v; want %q", got, err, payload)
+		}
+	}
+	checkUni("uni-after-lib-drop")
+
+	biOut, err := transporttest.OpenStream(ctx, pair.clientConn, protocolAlpha)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = biOut.Write([]byte("bi-ping"))
+	_ = biOut.Close()
+	biIn := awaitBidiStream(t, accepted)
+	if got, err := io.ReadAll(biIn); err != nil || string(got) != "bi-ping" {
+		t.Fatalf("bi = %q, %v", got, err)
+	}
+	_, _ = biIn.Write([]byte("bi-pong"))
+	_ = biIn.Close()
+	if got, err := io.ReadAll(biOut); err != nil || string(got) != "bi-pong" {
+		t.Fatalf("bi reply = %q, %v", got, err)
+	}
+
+	// Dropping clientLib as well still leaves active ethp2p streams alive.
+	if err := pair.clientLib.CloseWithError(0, "drop"); err != nil {
+		t.Fatal(err)
+	}
+	checkUni("uni-both-libs-dropped")
 }

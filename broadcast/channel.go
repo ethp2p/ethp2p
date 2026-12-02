@@ -274,6 +274,7 @@ func (tr *Channel[CI, R]) handle(evt channelEvent) {
 					MessageID: sess.messageID,
 					Err:       fmt.Errorf("decode: %w", e.err),
 				})
+				tr.disposeSession(sess.messageID, "decode_failed")
 			} else {
 				tr.deliverMessage(sess.messageID, e.payload)
 				sess.stage = stageReconstructed

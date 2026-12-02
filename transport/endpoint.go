@@ -1,9 +1,11 @@
 package transport
 
 import (
+	"cmp"
 	"context"
 	"crypto/hkdf"
 	"crypto/sha256"
+	"crypto/tls"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -11,7 +13,6 @@ import (
 
 	"github.com/ethp2p/ethp2p/identity"
 	"github.com/ethp2p/ethp2p/wire"
-	"github.com/libp2p/go-libp2p/p2p/transport/quicreuse"
 	"github.com/quic-go/quic-go"
 )
 
@@ -93,7 +94,7 @@ func NewEndpoint(key *identity.PrivKey, packetConn net.PacketConn, config Config
 		handshaker:      handshaker,
 		config:          config,
 		ctx:             ctx,
-		classifyTimeout: config.classifyTimeout,
+		classifyTimeout: cmp.Or(config.classifyTimeout, defaultClassifyTimeout),
 		cancel:          cancel,
 		ethQ:            make(chan *Conn, maxConnsPendingDelivery),
 	}
@@ -107,42 +108,38 @@ func NewEndpoint(key *identity.PrivKey, packetConn net.PacketConn, config Config
 	return t, nil
 }
 
-// Libp2p returns the opt-in transport to lend through
-// quicreuse.ConnManager.LendTransport. Must be called before [Endpoint.Start]
-// when libp2p coexistence is desired; calling it after a pure-ethp2p Start panics.
-func (t *Endpoint) Libp2p() quicreuse.QUICTransport {
-	t.startMu.Lock()
-	defer t.startMu.Unlock()
-	if t.started && t.wired&sideLibp2p == 0 {
-		panic("transport: Libp2p called after Start")
-	}
-	if !t.started {
-		t.wired |= sideLibp2p
-		if t.lib == nil {
-			t.lib = newLibp2pState()
-		}
-	}
-	return &Libp2pTransport{t}
+// Libp2p returns the opt-in libp2p view transport on this endpoint. Must be
+// called before [Endpoint.Start] when libp2p coexistence is desired; calling it
+// after a pure-ethp2p Start panics.
+func (t *Endpoint) Libp2p() *Libp2pTransport {
+	return &Libp2pTransport{t.wireSide(sideLibp2p, "Libp2p")}
 }
 
 // Ethp2p returns the ethp2p transport. Must be called before [Endpoint.Start]
 // unless running libp2p-only; calling it after a libp2p-only Start panics.
 func (t *Endpoint) Ethp2p() *Ethp2pTransport {
-	t.startMu.Lock()
-	defer t.startMu.Unlock()
-	if t.started && t.wired&sideEthp2p == 0 {
-		panic("transport: Ethp2p called after Start")
-	}
-	if !t.started {
-		t.wired |= sideEthp2p
-	}
-	return &Ethp2pTransport{t}
+	return &Ethp2pTransport{t.wireSide(sideEthp2p, "Ethp2p")}
 }
 
-func (t *Endpoint) isLibEnabled() bool {
+func (t *Endpoint) wireSide(s side, name string) *Endpoint {
 	t.startMu.Lock()
 	defer t.startMu.Unlock()
-	return t.wired&sideLibp2p != 0
+	if t.started && t.wired&s == 0 {
+		panic("transport: " + name + " called after Start")
+	}
+	if !t.started {
+		t.wired |= s
+		if s == sideLibp2p && t.lib == nil {
+			t.lib = newLibp2pState()
+		}
+	}
+	return t
+}
+
+func (t *Endpoint) isWired(s side) bool {
+	t.startMu.Lock()
+	defer t.startMu.Unlock()
+	return t.wired&s != 0
 }
 
 // PeerID returns the local identity.
@@ -186,22 +183,58 @@ func (t *Endpoint) Start() error {
 	return nil
 }
 
-// spawnIfOpen adds a goroutine to wg unless shutdown has begun.
-func (t *Endpoint) spawnIfOpen(fn func()) {
+// enterDial reserves a slot in wg unless shutdown has begun. Callers must
+// call t.wg.Done() when enterDial returns true.
+func (t *Endpoint) enterDial() bool {
 	t.wgMu.RLock()
 	defer t.wgMu.RUnlock()
-	if !t.stopped.Load() {
-		t.wg.Go(fn)
+	if t.stopped.Load() {
+		return false
 	}
+	t.wg.Add(1)
+	return true
 }
 
-// offerEthp2p queues a new ethp2p view in ethQ. It releases the view
-// instead when ethQ is full (Unspecified). libp2p delivery is independent.
-func (t *Endpoint) offerEthp2p(c *Conn) {
+// dialRaw performs a tracked outbound QUIC dial bounded by both ctx and t.ctx.
+// On success the caller must invoke the returned release function once dispatchers
+// have been started.
+func (t *Endpoint) dialRaw(ctx context.Context, addr net.Addr, tlsConf *tls.Config) (*quic.Conn, func(), error) {
+	if !t.enterDial() {
+		return nil, nil, ErrClosed
+	}
+	bound, cleanup := joinContext(ctx, t.ctx)
+	raw, err := t.raw.Dial(bound, addr, tlsConf, t.config.quicConfig())
+	cleanup()
+	if err != nil {
+		t.wg.Done()
+		if t.ctx.Err() != nil {
+			return nil, nil, ErrClosed
+		}
+		return nil, nil, err
+	}
+	return raw, t.wg.Done, nil
+}
+
+// attachEthp2p wraps an authenticated QUIC connection as a *Conn, optionally
+// queues it for Accept (closing it on queue overflow), and starts dispatchers.
+func (t *Endpoint) attachEthp2p(raw *quic.Conn, remote identity.PeerID, outbound, libEnabled, queueEth bool) (*Conn, bool) {
+	conn := newConn(raw, t, remote, libEnabled)
+	conn.outbound = outbound
+	if queueEth && !t.tryOfferEthp2p(conn) {
+		conn.CloseWithCode(wire.Unspecified)
+		return nil, false
+	}
+	conn.startDispatchers()
+	return conn, true
+}
+
+// tryOfferEthp2p queues a new ethp2p view in ethQ without blocking.
+func (t *Endpoint) tryOfferEthp2p(c *Conn) bool {
 	select {
 	case t.ethQ <- c:
+		return true
 	default:
-		c.CloseWithCode(wire.Unspecified)
+		return false
 	}
 }
 
@@ -226,15 +259,13 @@ func (t *Endpoint) acceptLoop(ln *quic.Listener, ethEnabled, libEnabled bool) {
 				_ = raw.CloseWithError(appFailure, "ethp2p not enabled")
 				continue
 			}
-			conn := newConn(raw, t, acceptedPeerID(raw), libEnabled)
+			conn, ok := t.attachEthp2p(raw, acceptedPeerID(raw), false, libEnabled, true)
+			if !ok {
+				continue
+			}
 			if libEnabled {
-				// Offer libp2p first: when ethp2p delivery is detached, the
-				// ethp2p release below is the last one, so the raw close carries
-				// Closing and the dialer observes a ConnClosedError with that code.
 				t.lib.offer(newLibp2pConn(conn))
 			}
-			t.offerEthp2p(conn)
-			conn.startDispatchers()
 		default:
 			_ = raw.CloseWithError(appFailure, "unsupported negotiated protocol")
 		}

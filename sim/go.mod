@@ -104,5 +104,3 @@ require (
 )
 
 replace github.com/ethp2p/ethp2p => ..
-
-replace github.com/libp2p/go-libp2p => github.com/libp2p/go-libp2p v0.50.1-0.20261005093136-3a7331e50787

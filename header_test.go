@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/ethp2p/ethp2p/identity"
+	"github.com/ethp2p/ethp2p/transport"
 	"github.com/ethp2p/ethp2p/transport/transporttest"
 	"github.com/ethp2p/ethp2p/wire"
 	"github.com/quic-go/quic-go"
@@ -29,6 +30,9 @@ func headerReads(t *testing.T, s *Stack, id identity.PeerID, d int) int {
 	s.mu.Unlock()
 	if pc == nil {
 		t.Fatal("no peerConn for peer")
+	}
+	if d == bidiDir && pc.conn.PreclassifiedBidi() {
+		return pc.conn.PendingBidiReads()
 	}
 	return int(pc.reading[d].Load())
 }
@@ -222,6 +226,17 @@ func TestHeaderDirectionsAreIndependent(t *testing.T) {
 				}
 			}
 			waitHeaderReads(t, p.stack, id, stalled, maxHeaderReads)
+			if stalled == bidiDir {
+				p.stack.mu.Lock()
+				pc := p.stack.peers[id]
+				p.stack.mu.Unlock()
+				if pc == nil {
+					t.Fatal("no peerConn for peer")
+				}
+				if pc.bidiSem != nil {
+					t.Fatalf("preclassified peerConn bidiSem = %v, want nil", pc.bidiSem)
+				}
+			}
 			head := append(wire.AppendHeader(nil, 1), 0xaa)
 			if stalled == uniDir {
 				_ = p.rawBi(t, head).Close()
@@ -238,4 +253,108 @@ func TestHeaderDirectionsAreIndependent(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSingleStageBidiSlowlorisTimeout(t *testing.T) {
+	const classifyTimeout = 100 * time.Millisecond
+	shortenClassifyTimeout(t, classifyTimeout)
+	p := newHelloedRawControlPeer(t)
+
+	p.stack.mu.Lock()
+	pc := p.stack.peers[p.peer.ID()]
+	p.stack.mu.Unlock()
+	if pc == nil || !pc.conn.PreclassifiedBidi() || pc.bidiSem != nil {
+		t.Fatalf("unexpected preclassified peerConn state: pc=%v", pc)
+	}
+
+	start := time.Now()
+	out := p.rawBi(t, []byte{0x80})
+	time.Sleep(classifyTimeout / 2)
+	_, _ = out.Write([]byte{0x80})
+	assertBiReset(t, out, wire.Timeout)
+	if elapsed := time.Since(start); elapsed >= 2*classifyTimeout {
+		t.Fatalf("slowloris bidi reset took %s, want < %s (single classify timeout)", elapsed, 2*classifyTimeout)
+	}
+}
+
+func TestDirectionPartitionedDualModeBidiDisabled(t *testing.T) {
+	cfg := transport.Interop().WithStreamClassification(transport.ClassifyByDirection)
+	a := transporttest.NewEndpointWithConfig(t, cfg)
+	b := transporttest.NewEndpointWithConfig(t, cfg)
+	la, err := a.Endpoint.Libp2p().Listen()
+	if err != nil {
+		t.Fatal(err)
+	}
+	lb, err := b.Endpoint.Libp2p().Listen()
+	if err != nil {
+		t.Fatal(err)
+	}
+	left, right := newTestStack(t, a), newTestStack(t, b)
+	lProt := registerTestProtocol(t, left, protocolAlpha)
+	rProt := registerTestProtocol(t, right, protocolAlpha)
+	startTestStack(t, left)
+	startTestStack(t, right)
+
+	ctx, cancel := context.WithTimeout(t.Context(), testTimeout)
+	defer cancel()
+	if err := left.Dial(ctx, b.Record(t, 1)); err != nil {
+		t.Fatal(err)
+	}
+	lp := awaitPeer(t, lProt)
+	rp := awaitPeer(t, rProt)
+
+	for _, s := range []*Stack{left, right} {
+		s.mu.Lock()
+		for _, pc := range s.peers {
+			if pc.conn.BidiEnabled() || pc.conn.PreclassifiedBidi() || pc.bidiSem != nil {
+				s.mu.Unlock()
+				t.Fatalf("unexpected bidi state in ClassifyByDirection: BidiEnabled=%t Preclassified=%t bidiSem=%v",
+					pc.conn.BidiEnabled(), pc.conn.PreclassifiedBidi(), pc.bidiSem)
+			}
+		}
+		s.mu.Unlock()
+	}
+
+	for _, peer := range []*Peer{lp, rp} {
+		if _, err := peer.OpenStream(ctx); !errors.Is(err, transport.ErrBidiDisabled) {
+			t.Fatalf("OpenStream = %v, want ErrBidiDisabled", err)
+		}
+		if _, err := peer.AcceptStream(ctx); !errors.Is(err, transport.ErrBidiDisabled) {
+			t.Fatalf("AcceptStream = %v, want ErrBidiDisabled", err)
+		}
+	}
+
+	// Unidirectional ethp2p and non-0x13 bidirectional libp2p streams work side by side.
+	uOut, err := lp.OpenUniStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = uOut.Write([]byte("uni-ok"))
+	_ = uOut.Close()
+	if got, err := io.ReadAll(awaitUniStream(t, rp)); err != nil || string(got) != "uni-ok" {
+		t.Fatalf("uni = %q, %v", got, err)
+	}
+
+	libA, err := la.Accept(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	libB, err := lb.Accept(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	biOut, err := libA.OpenStreamSync(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = biOut.Write([]byte("non-0x13-bidi"))
+	_ = biOut.Close()
+	biIn, err := libB.AcceptStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := io.ReadAll(biIn); err != nil || string(got) != "non-0x13-bidi" {
+		t.Fatalf("libp2p bidi = %q, %v", got, err)
+	}
+	_ = biIn.Close()
 }

@@ -341,3 +341,153 @@ func TestStoppedChannelReleasesInbox(t *testing.T) {
 		t.Fatal("channel stop closed peer")
 	}
 }
+
+type decodeControlStrategy struct {
+	*mockStrategy
+	decodeFn func() ([]byte, error)
+}
+
+func (s *decodeControlStrategy) TakeChunk(peer identity.PeerID, chunk *testChunk, data []byte, dedup *DedupCancel) (Verdict, bool, error) {
+	v, _, err := s.mockStrategy.TakeChunk(peer, chunk, data, dedup)
+	return v, v == VerdictAccepted, err
+}
+
+func (s *decodeControlStrategy) Decode() ([]byte, error) {
+	if s.decodeFn != nil {
+		return s.decodeFn()
+	}
+	return s.mockStrategy.Decode()
+}
+
+type decodeErrorObserver struct {
+	sessionDisposedObserver
+	chunkErr chan ChunkProcessError
+}
+
+func (o *decodeErrorObserver) OnChunkError(err ChunkProcessError) {
+	o.chunkErr <- err
+}
+
+func startDecodingRelay(t *testing.T, observer Observer, decodeFn func() ([]byte, error)) (*Channel[*testChunk, *testRouting], *PeerConn, chan FullMessage) {
+	t.Helper()
+	engine := NewEngine(EngineConfig{Observer: observer})
+	t.Cleanup(func() { _ = engine.Close() })
+
+	strat := &decodeControlStrategy{mockStrategy: newMockStrategy(), decodeFn: decodeFn}
+	scheme := newMockSchemeWithFactories(nil, func(_ MessageID, _ []byte) (Strategy[*testChunk, *testRouting], error) {
+		return strat, nil
+	})
+	channel, err := AttachChannel[*testChunk, *testRouting](engine, "test-channel", scheme)
+	if err != nil {
+		t.Fatalf("AttachChannel failed: %v", err)
+	}
+	t.Cleanup(channel.Stop)
+
+	subCh := make(chan FullMessage, 4)
+	if err := channel.Subscribe(subCh); err != nil {
+		t.Fatalf("Subscribe failed: %v", err)
+	}
+
+	peer := testPeer("peer1")
+	t.Cleanup(peer.Close)
+	channel.inbox <- channelPeerChange{peerID: peer.id, peerRef: peer}
+	channel.inbox <- channelSessionOpen{peerID: peer.id, msg: &bcastpb.Sess_Open{ObjectId: "msg1"}, preamble: []byte("mock-header")}
+	synctest.Wait()
+	return channel, peer, subCh
+}
+
+func TestPeerSessionEndDuringDecodeDeliversAndDisposes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		observer := &sessionDisposedObserver{disposed: make(chan sessionDisposedEvent, 2)}
+		decodeStarted := make(chan struct{})
+		decodeRelease := make(chan struct{})
+		releaseDecode := sync.OnceFunc(func() { close(decodeRelease) })
+		defer releaseDecode()
+
+		channel, peer, subCh := startDecodingRelay(t, observer, func() ([]byte, error) {
+			close(decodeStarted)
+			<-decodeRelease
+			return []byte("decoded-payload"), nil
+		})
+
+		channel.inbox <- channelChunkReadDone[*testChunk]{
+			messageID: "msg1",
+			peerID:    peer.id,
+			chunk:     &testChunk{ID: 0},
+			payload:   []byte("chunk"),
+			ok:        true,
+		}
+		<-decodeStarted
+
+		channel.inbox <- channelPeerSessionEnded{messageID: "msg1", peerID: peer.id, peer: peer}
+		synctest.Wait()
+
+		select {
+		case event := <-observer.disposed:
+			t.Fatalf("session disposed prematurely while decoding: %+v", event)
+		default:
+		}
+
+		releaseDecode()
+		synctest.Wait()
+
+		select {
+		case msg := <-subCh:
+			if msg.ChannelID != "test-channel" || msg.MessageID != "msg1" || string(msg.Data) != "decoded-payload" {
+				t.Fatalf("got %+v, want test-channel/msg1/decoded-payload", msg)
+			}
+		default:
+			t.Fatal("decoded payload not delivered after decode unblocked")
+		}
+
+		select {
+		case event := <-observer.disposed:
+			if event.channelID != "test-channel" || event.messageID != "msg1" || event.reason != "all_peers_done" {
+				t.Fatalf("session disposal = %+v, want test-channel/msg1/all_peers_done", event)
+			}
+		default:
+			t.Fatal("session was not disposed after decode completed")
+		}
+	})
+}
+
+func TestDecodeErrorDisposesSession(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		observer := &decodeErrorObserver{
+			sessionDisposedObserver: sessionDisposedObserver{disposed: make(chan sessionDisposedEvent, 2)},
+			chunkErr:                make(chan ChunkProcessError, 2),
+		}
+		decodeErr := errors.New("corrupt shards")
+		channel, peer, _ := startDecodingRelay(t, observer, func() ([]byte, error) { return nil, decodeErr })
+
+		start := time.Now()
+		channel.inbox <- channelChunkReadDone[*testChunk]{
+			messageID: "msg1",
+			peerID:    peer.id,
+			chunk:     &testChunk{ID: 0},
+			payload:   []byte("chunk"),
+			ok:        true,
+		}
+		synctest.Wait()
+
+		if time.Since(start) >= activeSessionTTL {
+			t.Fatal("test advanced to activeSessionTTL; decode error must dispose immediately")
+		}
+		select {
+		case gotErr := <-observer.chunkErr:
+			if gotErr.ChannelID != "test-channel" || gotErr.MessageID != "msg1" || !errors.Is(gotErr.Err, decodeErr) {
+				t.Fatalf("OnChunkError = %+v, want test-channel/msg1 wrapping %v", gotErr, decodeErr)
+			}
+		default:
+			t.Fatal("expected OnChunkError on decode failure")
+		}
+		select {
+		case event := <-observer.disposed:
+			if event.channelID != "test-channel" || event.messageID != "msg1" || event.reason != "decode_failed" {
+				t.Fatalf("session disposal = %+v, want test-channel/msg1/decode_failed", event)
+			}
+		default:
+			t.Fatal("session was not disposed on decode failure")
+		}
+	})
+}

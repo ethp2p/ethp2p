@@ -80,8 +80,9 @@ func (n *Net) latencyFor(p *simnet.Packet) time.Duration {
 }
 
 type nodeOptions struct {
-	beforeStart []func(*ethp2p.Stack)
-	libp2p      bool
+	beforeStart          []func(*ethp2p.Stack)
+	libp2p               bool
+	streamClassification transport.StreamClassification
 }
 
 // NodeOption configures a node before its engine starts.
@@ -90,6 +91,12 @@ type NodeOption func(*nodeOptions)
 // WithLibp2p enables libp2p ALPN coexistence on the node's endpoint.
 func WithLibp2p() NodeOption {
 	return func(o *nodeOptions) { o.libp2p = true }
+}
+
+// WithStreamClassification sets the dual-mode bidirectional stream
+// classification strategy on the node's endpoint.
+func WithStreamClassification(strategy transport.StreamClassification) NodeOption {
+	return func(o *nodeOptions) { o.streamClassification = strategy }
 }
 
 // BeforeStart runs after broadcast registration and before the stack starts.
@@ -119,7 +126,8 @@ func (n *Net) Node(name string, opts ...NodeOption) *Node {
 	link := simnet.LinkSettings{BitsPerSecond: 50 * simnet.Mibps}
 	settings := simnet.NodeBiDiLinkSettings{Uplink: link, Downlink: link}
 	packet := n.sim.NewEndpoint(addr, settings)
-	endpoint, err := transport.NewEndpoint(key, packet, transport.Shadow())
+	cfg := transport.Shadow().WithStreamClassification(o.streamClassification)
+	endpoint, err := transport.NewEndpoint(key, packet, cfg)
 	if err != nil {
 		panic(err)
 	}
@@ -176,8 +184,9 @@ func (n *Net) Connect(a, b *Node) {
 	n.links = append(n.links, &connection{a: a, b: b})
 }
 
-// Disconnect releases the stack connection and both nodes' accepted libp2p connections.
-// The latency entry remains so packets already in flight still have a route.
+// Disconnect releases the stack connection, ending the physical QUIC connection
+// and any coexisting libp2p views. The latency entry remains so packets already
+// in flight still have a route.
 func (n *Net) Disconnect(a, b *Node) {
 	kept := n.links[:0]
 	found := false
@@ -193,8 +202,6 @@ func (n *Net) Disconnect(a, b *Node) {
 	if !found {
 		panic("nodes are not connected")
 	}
-	a.closeLibConnsFor(b)
-	b.closeLibConnsFor(a)
 }
 
 func (n *Net) removeNodeLinks(node *Node) {

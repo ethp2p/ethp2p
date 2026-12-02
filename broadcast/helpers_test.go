@@ -158,10 +158,14 @@ func (r *rawBroadcastPeer) awaitGone(t *testing.T) error {
 // only protocol, a closed handle leaves no protocol holding it.
 func (r *rawBroadcastPeer) awaitRelease(t *testing.T) {
 	t.Helper()
-	_ = r.raw.PeerControl.SetReadDeadline(time.Now().Add(5 * time.Second))
-	code, err := r.raw.ReadGoAway()
-	if err != nil || code != wire.NoSharedProtocols {
-		t.Fatalf("GOAWAY = %v, %v; want NoSharedProtocols", code, err)
+	select {
+	case <-r.raw.Conn.Context().Done():
+	case <-r.ctx.Done():
+		t.Fatal("timeout awaiting connection release")
+	}
+	closed, ok := errors.AsType[*transport.ConnClosedError](context.Cause(r.raw.Conn.Context()))
+	if !ok || closed.Code != wire.NoSharedProtocols || !closed.Remote {
+		t.Fatalf("release cause = %v, want remote ConnClosedError{Code: NoSharedProtocols}", context.Cause(r.raw.Conn.Context()))
 	}
 }
 
@@ -444,6 +448,11 @@ func newOpeningObserver() *openingObserver {
 
 func newRawBroadcastPeer(t *testing.T, attach func(*Engine)) *rawBroadcastPeer {
 	t.Helper()
+	return newRawBroadcastPeerWith(t, attach)
+}
+
+func newRawBroadcastPeerWith(t *testing.T, attach func(*Engine), extraProtocols ...wire.Protocol) *rawBroadcastPeer {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	client, server := transporttest.NewEndpoint(t), transporttest.NewEndpoint(t)
 	stack, err := ethp2p.NewStack(server.Eth, ethp2p.Config{})
@@ -453,6 +462,11 @@ func newRawBroadcastPeer(t *testing.T, attach func(*Engine)) *rawBroadcastPeer {
 	reg, err := stack.Register(Protocol)
 	if err != nil {
 		t.Fatal(err)
+	}
+	for _, p := range extraProtocols {
+		if _, err := stack.Register(p); err != nil {
+			t.Fatal(err)
+		}
 	}
 	obs := newOpeningObserver()
 	engine := NewEngine(EngineConfig{Observer: obs})
@@ -479,7 +493,9 @@ func newRawBroadcastPeer(t *testing.T, attach func(*Engine)) *rawBroadcastPeer {
 		<-serveDone
 		<-engineDone
 	})
-	raw, err := transporttest.DialHello(ctx, client, server, transporttest.Hello{Protocols: []wire.Protocol{Protocol}})
+	protocols := append([]wire.Protocol{Protocol}, extraProtocols...)
+	slices.Sort(protocols)
+	raw, err := transporttest.DialHello(ctx, client, server, transporttest.Hello{Protocols: protocols})
 	if err != nil {
 		t.Fatal(err)
 	}

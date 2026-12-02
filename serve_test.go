@@ -84,12 +84,14 @@ func TestServeAdmitRejectsWithoutDisturbingExisting(t *testing.T) {
 	startTestStack(t, good)
 	startTestStack(t, bad)
 
+	readyToReject := make(chan struct{})
 	serveCtx, cancelServe := context.WithCancel(t.Context())
 	defer cancelServe()
 	serveDone := make(chan error, 1)
 	go func() {
 		serveDone <- Serve(serveCtx, server, func(p *PendingConn) wire.Code {
 			if p.PeerID() == badEp.Endpoint.PeerID() {
+				<-readyToReject
 				return wire.Refused
 			}
 			return wire.Unspecified
@@ -107,6 +109,7 @@ func TestServeAdmitRejectsWithoutDisturbingExisting(t *testing.T) {
 		t.Fatalf("bad Dial: %v", err)
 	}
 	badPeerOnBad := awaitPeer(t, badReg)
+	close(readyToReject)
 	awaitPeerDown(t, badPeerOnBad, wire.Refused)
 
 	assertNoPeer(t, serverReg)

@@ -5,6 +5,7 @@ import (
 	"sync"
 
 	"github.com/ethp2p/ethp2p/identity"
+	"github.com/ethp2p/ethp2p/internal/queue"
 	"github.com/ethp2p/ethp2p/wire"
 	"github.com/quic-go/quic-go"
 )
@@ -26,7 +27,7 @@ type Conn struct {
 	ep        *Endpoint
 	ctx       context.Context
 	cancel    context.CancelCauseFunc
-	closeOnce sync.Once // serializes local close in pure-ethp2p mode
+	closeOnce sync.Once // serializes local close
 	dual      *dualView // non-nil iff Endpoint.Libp2p was wired
 	remote    identity.PeerID
 }
@@ -36,6 +37,27 @@ func (c *Conn) RemotePeerID() identity.PeerID { return c.remote }
 
 // Outbound reports whether this endpoint dialed the connection.
 func (c *Conn) Outbound() bool { return c.outbound }
+
+// BidiEnabled reports whether bidirectional ethp2p streams are enabled on this
+// connection. It returns false when dual-view mode uses [ClassifyByDirection].
+func (c *Conn) BidiEnabled() bool {
+	return c.dual == nil || c.dual.classification == ClassifyByPrefix
+}
+
+// PreclassifiedBidi reports whether bidirectional streams on this connection
+// are preclassified by an internal header-peeking dispatcher.
+func (c *Conn) PreclassifiedBidi() bool {
+	return c.dual != nil && c.dual.classification == ClassifyByPrefix
+}
+
+// PendingBidiReads reports how many bidirectional streams are currently
+// awaiting header bytes during classification.
+func (c *Conn) PendingBidiReads() int {
+	if c.dual == nil {
+		return 0
+	}
+	return int(c.dual.classifying.Load())
+}
 
 // Context returns the view's context, cancelled with a [*ConnClosedError] (for
 // local view release, endpoint shutdown, or remote stack close) or the raw
@@ -49,70 +71,74 @@ func (c *Conn) errOrView(err error) error {
 	if c.ep.ctx.Err() != nil {
 		return &ConnClosedError{Code: wire.Closing}
 	}
-	return ethp2pError(err)
+	return ConnError(err)
+}
+
+func viewStreamOp[S any](
+	ctx, viewCtx context.Context,
+	mapErr func(error) error,
+	cancel func(S),
+	op func(context.Context) (S, error),
+) (S, error) {
+	var zero S
+	if viewCtx.Err() != nil {
+		return zero, context.Cause(viewCtx)
+	}
+	bound, cleanup := joinContext(ctx, viewCtx)
+	defer cleanup()
+
+	s, err := op(bound)
+	if err != nil {
+		return zero, mapErr(err)
+	}
+	if viewCtx.Err() != nil {
+		if cancel != nil {
+			cancel(s)
+		}
+		return zero, context.Cause(viewCtx)
+	}
+	return s, nil
+}
+
+func popStream(ctx context.Context, q *queue.Queue[*quic.Stream], viewCtx context.Context) (*quic.Stream, error) {
+	s, ok, err := q.Pop(ctx)
+	if err == nil && !ok {
+		return nil, context.Cause(viewCtx)
+	}
+	return s, err
 }
 
 // OpenStream opens a bidirectional stream, waiting for stream credit until ctx
-// or the view ends. The caller writes the stream header.
+// or the view ends. The caller writes the stream header. Returns [ErrBidiDisabled]
+// in direction-partitioned dual mode.
 func (c *Conn) OpenStream(ctx context.Context) (*quic.Stream, error) {
-	if c.ctx.Err() != nil {
-		return nil, context.Cause(c.ctx)
+	if !c.BidiEnabled() {
+		return nil, ErrBidiDisabled
 	}
-	bound, cleanup := joinContext(ctx, c.ctx)
-	defer cleanup()
-	s, err := c.conn.OpenStreamSync(bound)
-	if err != nil {
-		return nil, c.errOrView(err)
-	}
-	return s, nil
+	return viewStreamOp(ctx, c.ctx, c.errOrView, func(s *quic.Stream) { resetBi(s, wire.Closing) }, c.conn.OpenStreamSync)
 }
 
 // OpenUniStream opens a unidirectional stream, waiting for stream credit until
 // ctx or the view ends. The caller writes the stream header.
 func (c *Conn) OpenUniStream(ctx context.Context) (*quic.SendStream, error) {
-	if c.ctx.Err() != nil {
-		return nil, context.Cause(c.ctx)
-	}
-	bound, cleanup := joinContext(ctx, c.ctx)
-	defer cleanup()
-	s, err := c.conn.OpenUniStreamSync(bound)
-	if err != nil {
-		return nil, c.errOrView(err)
-	}
-	return s, nil
+	return viewStreamOp(ctx, c.ctx, c.errOrView, func(s *quic.SendStream) { s.CancelWrite(quicCode(wire.Closing)) }, c.conn.OpenUniStreamSync)
 }
 
 // AcceptStream blocks until the next incoming bidirectional ethp2p stream is
 // available, the view closes (returning its [*ConnClosedError] / close cause),
-// or ctx ends (returning ctx.Err()). The returned stream is unread.
+// or ctx ends (returning ctx.Err()). The returned stream is unread. Returns
+// [ErrBidiDisabled] in direction-partitioned dual mode.
 func (c *Conn) AcceptStream(ctx context.Context) (*quic.Stream, error) {
-	if c.ctx.Err() != nil {
-		return nil, context.Cause(c.ctx)
+	if !c.BidiEnabled() {
+		return nil, ErrBidiDisabled
 	}
-	bound, cleanup := joinContext(ctx, c.ctx)
-	defer cleanup()
-
-	var (
-		s   *quic.Stream
-		err error
-	)
-	if c.dual == nil {
-		s, err = c.conn.AcceptStream(bound)
-	} else {
-		var ok bool
-		s, ok, err = c.dual.ethp2pBidi.Pop(bound)
-		if err == nil && !ok {
-			return nil, context.Cause(c.ctx)
+	accept := c.conn.AcceptStream
+	if c.dual != nil {
+		accept = func(ctx context.Context) (*quic.Stream, error) {
+			return popStream(ctx, c.dual.ethp2pBidi, c.ctx)
 		}
 	}
-	if err != nil {
-		return nil, c.errOrView(err)
-	}
-	if c.ctx.Err() != nil {
-		resetBi(s, wire.Closing)
-		return nil, context.Cause(c.ctx)
-	}
-	return s, nil
+	return viewStreamOp(ctx, c.ctx, c.errOrView, func(s *quic.Stream) { resetBi(s, wire.Closing) }, accept)
 }
 
 // AcceptUniStream blocks until the next incoming unidirectional stream is
@@ -120,40 +146,26 @@ func (c *Conn) AcceptStream(ctx context.Context) (*quic.Stream, error) {
 // returned stream is unread; the peer's first unidirectional stream is its
 // control stream.
 func (c *Conn) AcceptUniStream(ctx context.Context) (*quic.ReceiveStream, error) {
-	if c.ctx.Err() != nil {
-		return nil, context.Cause(c.ctx)
-	}
-	bound, cleanup := joinContext(ctx, c.ctx)
-	defer cleanup()
-
-	s, err := c.conn.AcceptUniStream(bound)
-	if err != nil {
-		return nil, c.errOrView(err)
-	}
-	if c.ctx.Err() != nil {
-		s.CancelRead(quicCode(wire.Closing))
-		return nil, context.Cause(c.ctx)
-	}
-	return s, nil
+	return viewStreamOp(ctx, c.ctx, c.errOrView, func(s *quic.ReceiveStream) { s.CancelRead(quicCode(wire.Closing)) }, c.conn.AcceptUniStream)
 }
 
 // Close releases the view with Closing.
 func (c *Conn) Close() { c.CloseWithCode(wire.Closing) }
 
-// CloseWithCode releases the view: queued streams are reset with Closing, and
-// once the libp2p view is also released (or immediately in pure-ethp2p mode)
-// the connection closes with code. It sends no GOAWAY. The first closure cause
-// wins; later calls are no-ops.
+// CloseWithCode closes the connection with code, cancelling both the ethp2p
+// view and any coexisting libp2p view. Physical close happens before queued
+// streams are reset so resets cannot grant stream credit. The first closure
+// cause wins; later calls are no-ops.
 func (c *Conn) CloseWithCode(code wire.Code) {
-	if c.dual != nil {
-		c.dual.closeSide(c, sideEthp2p, quic.ApplicationErrorCode(code.Wire()), code.String(), func() {
-			c.cancel(&ConnClosedError{Code: code})
-		})
-		return
-	}
 	c.closeOnce.Do(func() {
 		c.cancel(&ConnClosedError{Code: code})
+		if c.dual != nil {
+			c.dual.cancelLibp2p(ErrConnClosed)
+		}
 		_ = c.conn.CloseWithError(quic.ApplicationErrorCode(code.Wire()), code.String())
+		if c.dual != nil {
+			c.dual.closeQueues()
+		}
 	})
 }
 
@@ -183,7 +195,7 @@ func newConn(raw *quic.Conn, ep *Endpoint, remote identity.PeerID, libEnabled bo
 			cancelEthp2p(&ConnClosedError{Code: wire.Closing})
 			return
 		}
-		cancelEthp2p(ethp2pError(context.Cause(raw.Context())))
+		cancelEthp2p(ConnError(context.Cause(raw.Context())))
 	})
 	close(stopCh)
 
@@ -195,14 +207,15 @@ func newConn(raw *quic.Conn, ep *Endpoint, remote identity.PeerID, libEnabled bo
 		remote: remote,
 	}
 	if libEnabled {
-		sc.dual = newDualView(raw)
+		sc.dual = newDualView(raw, ep.config.streamClassification)
 	}
 	return sc
 }
 
-// startDispatchers starts the bidirectional stream classifier in dual-view mode.
+// startDispatchers starts the bidirectional stream classifier in prefix-classified
+// dual-view mode.
 func (c *Conn) startDispatchers() {
-	if c.dual != nil {
+	if c.PreclassifiedBidi() {
 		c.ep.wg.Go(func() { c.dual.drainBidi(c) })
 	}
 }
