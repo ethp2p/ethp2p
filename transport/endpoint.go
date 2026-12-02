@@ -1,3 +1,5 @@
+// Package transport provides an authenticated QUIC endpoint for ethp2p with
+// optional stock go-libp2p coexistence over shared UDP sockets and connections.
 package transport
 
 import (
@@ -6,7 +8,9 @@ import (
 	"crypto/hkdf"
 	"crypto/sha256"
 	"crypto/tls"
+	"fmt"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -17,277 +21,280 @@ import (
 )
 
 const (
-	// maxConnsPendingDelivery bounds each side's queue of views awaiting
-	// accept, against an application that stops accepting.
-	maxConnsPendingDelivery = 16
-	// defaultClassifyTimeout bounds the wait for a bidirectional stream's first
-	// byte when dual-protocol libp2p sharing is enabled.
+	maxPendingAccepts      = 16
 	defaultClassifyTimeout = 5 * time.Second
 )
 
-type side uint32
-
-const (
-	sideLibp2p side = 1 << iota
-	sideEthp2p
-)
-
-// Endpoint is a QUIC endpoint serving ethp2p and optionally libp2p.
-// The application owns endpoint shutdown; ethp2p.Stack owns only its views.
-// A closed transport cannot be restarted.
+// Endpoint is a QUIC endpoint serving native ethp2p and optional dual-mode
+// libp2p connections on one [net.PacketConn]. The caller owns [Endpoint.Close]
+// and closing pc.
 type Endpoint struct {
-	raw        *quic.Transport
-	handshaker *handshaker
-	config     Config
-
-	ctx    context.Context
-	cancel context.CancelFunc
-
-	ethQ chan *Conn
-	lib  *libp2pState // nil unless Endpoint.Libp2p was wired before Start
-
-	// startMu guards wired and started.
-	// Libp2p() is strictly opt-in before Start(); Ethp2p() may be wired alone
-	// for pure-ethp2p operation.
-	startMu sync.Mutex
-	wired   side
-	started bool
-
-	// stopped is set by shutdown before ctx is cancelled. wgMu serializes
-	// background wg.Go spawns with shutdown's wg.Wait() so no goroutine can
-	// be added after Wait begins.
-	stopped atomic.Bool
-	wgMu    sync.RWMutex
-
+	raw             *quic.Transport
+	handshaker      *handshaker
+	config          Config
+	ethALPNs        []string
 	classifyTimeout time.Duration
-	// wg tracks the accept loop and any dual-view classifier goroutines.
-	// Shutdown joins them after raw.Close.
-	wg sync.WaitGroup
+	ctx             context.Context
+	cancel          context.CancelFunc
+	ethQ            chan *Conn
+
+	startMu          sync.Mutex
+	started          bool
+	lib              *libp2pState
+	libEnabled       atomic.Bool
+	nativeAtCapacity atomic.Bool
+
+	stopped   atomic.Bool
+	wgMu      sync.RWMutex
+	wg        sync.WaitGroup
+	closeOnce sync.Once
+	closeErr  error
 }
 
-// NewEndpoint creates a QUIC endpoint using key for authentication and config
-// for connection policy. Call [Endpoint.Ethp2p] (and optionally [Endpoint.Libp2p]
-// for dual-protocol coexistence) before [Endpoint.Start].
-// The caller remains responsible for closing packetConn.
-func NewEndpoint(key *identity.PrivKey, packetConn net.PacketConn, config Config) (*Endpoint, error) {
+// NewEndpoint creates a QUIC endpoint authenticated with key over pc using cfg.
+// Call [Endpoint.EnableLibp2p] before [Endpoint.Start] for dual-protocol mode.
+func NewEndpoint(key *identity.PrivKey, pc net.PacketConn, cfg Config) (*Endpoint, error) {
 	if key == nil {
 		return nil, errNilKey
 	}
-	if packetConn == nil {
+	if pc == nil {
 		return nil, errNilPacketConn
 	}
-	handshaker, err := newHandshaker(key)
+	hs, err := newHandshaker(key)
 	if err != nil {
 		return nil, err
 	}
-
-	ctx, cancel := context.WithCancel(context.Background())
 	resetBytes, err := hkdf.Key(sha256.New, key.Bytes(), nil, "ethp2p stateless reset", 32)
 	if err != nil {
-		cancel()
 		return nil, err
 	}
 	var resetKey quic.StatelessResetKey
 	copy(resetKey[:], resetBytes)
-	t := &Endpoint{
-		raw:             &quic.Transport{Conn: packetConn, StatelessResetKey: &resetKey},
-		handshaker:      handshaker,
-		config:          config,
+
+	ctx, cancel := context.WithCancel(context.Background())
+	ep := &Endpoint{
+		raw: &quic.Transport{
+			Conn:              pc,
+			StatelessResetKey: &resetKey,
+			ConnContext: func(ctx context.Context, _ *quic.ClientInfo) (context.Context, error) {
+				return context.WithValue(ctx, remoteIdentityContextKey{}, &remoteIdentitySlot{}), nil
+			},
+		},
+		handshaker:      hs,
+		config:          cfg,
+		ethALPNs:        cfg.ethALPNs(),
+		classifyTimeout: cmp.Or(cfg.classifyTimeout, defaultClassifyTimeout),
 		ctx:             ctx,
-		classifyTimeout: cmp.Or(config.classifyTimeout, defaultClassifyTimeout),
 		cancel:          cancel,
-		ethQ:            make(chan *Conn, maxConnsPendingDelivery),
+		ethQ:            make(chan *Conn, maxPendingAccepts),
 	}
-
-	// ConnContext installs the per-connection identity slot that the verify
-	// callback fills during the accept handshake and acceptLoop reads back.
-	// It is not used for dialed connections, which own their slot locally.
-	t.raw.ConnContext = func(ctx context.Context, _ *quic.ClientInfo) (context.Context, error) {
-		return context.WithValue(ctx, remoteIdentityContextKey{}, &remoteIdentitySlot{}), nil
-	}
-	return t, nil
+	return ep, nil
 }
 
-// Libp2p returns the opt-in libp2p view transport on this endpoint. Must be
-// called before [Endpoint.Start] when libp2p coexistence is desired; calling it
-// after a pure-ethp2p Start panics.
-func (t *Endpoint) Libp2p() *Libp2pTransport {
-	return &Libp2pTransport{t.wireSide(sideLibp2p, "Libp2p")}
-}
-
-// Ethp2p returns the ethp2p transport. Must be called before [Endpoint.Start]
-// unless running libp2p-only; calling it after a libp2p-only Start panics.
-func (t *Endpoint) Ethp2p() *Ethp2pTransport {
-	return &Ethp2pTransport{t.wireSide(sideEthp2p, "Ethp2p")}
-}
-
-func (t *Endpoint) wireSide(s side, name string) *Endpoint {
-	t.startMu.Lock()
-	defer t.startMu.Unlock()
-	if t.started && t.wired&s == 0 {
-		panic("transport: " + name + " called after Start")
+// EnableLibp2p enables dual-protocol libp2p coexistence on e and returns the
+// libp2p transport adapter. It must be called before [Endpoint.Start].
+func (e *Endpoint) EnableLibp2p() *Libp2pTransport {
+	e.startMu.Lock()
+	defer e.startMu.Unlock()
+	if e.started && e.lib == nil {
+		panic("transport: EnableLibp2p called after Start")
 	}
-	if !t.started {
-		t.wired |= s
-		if s == sideLibp2p && t.lib == nil {
-			t.lib = newLibp2pState()
-		}
+	if e.lib == nil {
+		e.lib = &libp2pState{ep: e, queue: make(chan Libp2pConn, maxPendingAccepts), done: make(chan struct{})}
+		e.libEnabled.Store(true)
 	}
-	return t
+	return &Libp2pTransport{endpoint: e}
 }
 
-func (t *Endpoint) isWired(s side) bool {
-	t.startMu.Lock()
-	defer t.startMu.Unlock()
-	return t.wired&s != 0
-}
-
-// PeerID returns the local identity.
-func (t *Endpoint) PeerID() identity.PeerID { return t.handshaker.peerID }
-
-// Addr returns the local packet connection address.
-func (t *Endpoint) Addr() net.Addr { return t.raw.Conn.LocalAddr() }
-
-// Close stops listening, closes all connections, and waits for transport
-// goroutines to exit. It does not close the supplied packet connection.
-// Repeated calls are safe. The application owns this call on shutdown.
-// [Libp2pTransport.Close] is a no-op.
-func (t *Endpoint) Close() error { return t.shutdown() }
-
-// Start begins listening once at least one view has been wired via
-// [Endpoint.Ethp2p] or [Endpoint.Libp2p]. It may be called once; per the client
-// choreography the application calls it once during startup and exits on error.
-func (t *Endpoint) Start() error {
-	t.startMu.Lock()
-	if t.wired == 0 {
-		t.startMu.Unlock()
-		return errNotWired
-	}
-	if t.started {
-		t.startMu.Unlock()
+// Start begins listening for incoming QUIC connections. It may be called once.
+func (e *Endpoint) Start() error {
+	e.startMu.Lock()
+	if e.started {
+		e.startMu.Unlock()
 		return errAlreadyStarted
 	}
-	if t.stopped.Load() {
-		t.startMu.Unlock()
+	if e.stopped.Load() {
+		e.startMu.Unlock()
 		return ErrClosed
 	}
-	t.started = true
-	ethEnabled, libEnabled := t.wired&sideEthp2p != 0, t.wired&sideLibp2p != 0
-	t.startMu.Unlock()
+	e.started = true
+	e.startMu.Unlock()
 
-	ln, err := t.raw.Listen(t.handshaker.serverConfig(ethEnabled, libEnabled), t.config.quicConfig())
+	ln, err := e.raw.Listen(e.handshaker.serverConfig(e.serverALPNs), e.config.quicConfig())
 	if err != nil {
 		return err
 	}
-	t.wg.Go(func() { t.acceptLoop(ln, ethEnabled, libEnabled) })
+	e.wgMu.RLock()
+	if e.stopped.Load() {
+		e.wgMu.RUnlock()
+		_ = ln.Close()
+		return ErrClosed
+	}
+	e.wg.Go(func() { e.acceptLoop(ln) })
+	e.wgMu.RUnlock()
 	return nil
 }
 
-// enterDial reserves a slot in wg unless shutdown has begun. Callers must
-// call t.wg.Done() when enterDial returns true.
-func (t *Endpoint) enterDial() bool {
-	t.wgMu.RLock()
-	defer t.wgMu.RUnlock()
-	if t.stopped.Load() {
-		return false
-	}
-	t.wg.Add(1)
-	return true
+// Close stops listening, closes all connections, and joins all endpoint
+// goroutines. It does not close the caller's [net.PacketConn].
+func (e *Endpoint) Close() error {
+	e.closeOnce.Do(func() {
+		e.stopped.Store(true)
+		e.cancel()
+		e.closeErr = e.raw.Close()
+		e.wgMu.Lock()
+		e.wgMu.Unlock()
+		e.wg.Wait()
+		for {
+			select {
+			case c := <-e.ethQ:
+				_ = c.CloseWithCode(wire.Closing)
+			default:
+				if e.libEnabled.Load() {
+					e.lib.detach()
+				}
+				return
+			}
+		}
+	})
+	return e.closeErr
 }
 
-// dialRaw performs a tracked outbound QUIC dial bounded by both ctx and t.ctx.
-// On success the caller must invoke the returned release function once dispatchers
-// have been started.
-func (t *Endpoint) dialRaw(ctx context.Context, addr net.Addr, tlsConf *tls.Config) (*quic.Conn, func(), error) {
-	if !t.enterDial() {
+// PeerID returns the local authenticated identity.
+func (e *Endpoint) PeerID() identity.PeerID { return e.handshaker.peerID }
+
+// Addr returns the local address of the underlying packet connection.
+func (e *Endpoint) Addr() net.Addr { return e.raw.Conn.LocalAddr() }
+
+// SetNativeAtCapacity toggles ALPN-time capacity decline in dual mode so
+// inbound handshakes and [Libp2pTransport.Dial] negotiate plain [AlpnLibp2p].
+func (e *Endpoint) SetNativeAtCapacity(atCap bool) { e.nativeAtCapacity.Store(atCap) }
+
+// Accept waits for the next native ethp2p connection. Returns [ErrClosed]
+// after [Endpoint.Close].
+func (e *Endpoint) Accept(ctx context.Context) (*Conn, error) {
+	select {
+	case c := <-e.ethQ:
+		if e.ctx.Err() != nil {
+			_ = c.CloseWithCode(wire.Closing)
+			return nil, ErrClosed
+		}
+		return c, nil
+	case <-e.ctx.Done():
+		return nil, ErrClosed
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// Dial connects to addr and authenticates the peer (pinning expected when
+// non-empty). If the peer negotiates [AlpnLibp2p], Dial offers the connection
+// to libp2p (when enabled) and returns [ErrDialLegacyPeer].
+func (e *Endpoint) Dial(ctx context.Context, addr net.Addr, expected identity.PeerID) (*Conn, error) {
+	libEnabled := e.libEnabled.Load()
+	protos := e.ethALPNs
+	if libEnabled {
+		protos = append(slices.Clone(protos), AlpnLibp2p)
+	}
+	var slot remoteIdentitySlot
+	raw, release, err := e.dialRaw(ctx, addr, e.handshaker.connConfig(&slot, expected, protos))
+	if err != nil {
+		return nil, ConnError(err)
+	}
+	defer release()
+
+	alpn := raw.ConnectionState().TLS.NegotiatedProtocol
+	if alpn == AlpnLibp2p {
+		if libEnabled {
+			e.lib.offer(raw)
+		} else {
+			_ = raw.CloseWithError(appNoError, "legacy peer")
+		}
+		return nil, ErrDialLegacyPeer
+	}
+	profile, ok := profileFromALPN(alpn)
+	if !ok {
+		_ = raw.CloseWithError(appFailure, "unsupported negotiated protocol")
+		return nil, fmt.Errorf("unsupported negotiated protocol %q", alpn)
+	}
+	conn := e.attachConn(raw, slot.pubKey.PeerID(), profile, true, false)
+	return conn, nil
+}
+
+func (e *Endpoint) serverALPNs() []string {
+	if !e.libEnabled.Load() {
+		return e.ethALPNs
+	}
+	if e.nativeAtCapacity.Load() {
+		return []string{AlpnLibp2p}
+	}
+	return append(slices.Clone(e.ethALPNs), AlpnLibp2p)
+}
+
+func (e *Endpoint) dialRaw(ctx context.Context, addr net.Addr, tlsConf *tls.Config) (*quic.Conn, func(), error) {
+	e.wgMu.RLock()
+	if e.stopped.Load() {
+		e.wgMu.RUnlock()
 		return nil, nil, ErrClosed
 	}
-	bound, cleanup := joinContext(ctx, t.ctx)
-	raw, err := t.raw.Dial(bound, addr, tlsConf, t.config.quicConfig())
+	e.wg.Add(1)
+	e.wgMu.RUnlock()
+
+	bound, cleanup := joinContext(ctx, e.ctx)
+	raw, err := e.raw.Dial(bound, addr, tlsConf, e.config.quicConfig())
 	cleanup()
 	if err != nil {
-		t.wg.Done()
-		if t.ctx.Err() != nil {
+		e.wg.Done()
+		if e.ctx.Err() != nil {
 			return nil, nil, ErrClosed
 		}
 		return nil, nil, err
 	}
-	return raw, t.wg.Done, nil
+	if e.ctx.Err() != nil {
+		_ = raw.CloseWithError(appNoError, "closing")
+		e.wg.Done()
+		return nil, nil, ErrClosed
+	}
+	return raw, e.wg.Done, nil
 }
 
-// attachEthp2p wraps an authenticated QUIC connection as a *Conn, optionally
-// queues it for Accept (closing it on queue overflow), and starts dispatchers.
-func (t *Endpoint) attachEthp2p(raw *quic.Conn, remote identity.PeerID, outbound, libEnabled, queueEth bool) (*Conn, bool) {
-	conn := newConn(raw, t, remote, libEnabled)
-	conn.outbound = outbound
-	if queueEth && !t.tryOfferEthp2p(conn) {
-		conn.CloseWithCode(wire.Unspecified)
+func (e *Endpoint) attachConn(raw *quic.Conn, remote identity.PeerID, profile Profile, outbound, waitReady bool) *Conn {
+	conn := newConn(raw, e, remote, profile, outbound, e.libEnabled.Load(), waitReady)
+	conn.startPrefix()
+	return conn
+}
+
+func (e *Endpoint) enqueueConn(raw *quic.Conn, remote identity.PeerID, profile Profile, outbound, waitReady bool) (*Conn, bool) {
+	conn := newConn(raw, e, remote, profile, outbound, e.libEnabled.Load(), waitReady)
+	select {
+	case e.ethQ <- conn:
+	default:
+		_ = conn.CloseWithCode(wire.Unspecified)
 		return nil, false
 	}
-	conn.startDispatchers()
+	conn.startPrefix()
 	return conn, true
 }
 
-// tryOfferEthp2p queues a new ethp2p view in ethQ without blocking.
-func (t *Endpoint) tryOfferEthp2p(c *Conn) bool {
-	select {
-	case t.ethQ <- c:
-		return true
-	default:
-		return false
-	}
-}
-
-func (t *Endpoint) acceptLoop(ln *quic.Listener, ethEnabled, libEnabled bool) {
+func (e *Endpoint) acceptLoop(ln *quic.Listener) {
 	for {
-		raw, err := ln.Accept(t.ctx)
+		raw, err := ln.Accept(e.ctx)
 		if err != nil {
 			return
 		}
-
-		state := raw.ConnectionState()
-		switch state.TLS.NegotiatedProtocol {
+		switch alpn := raw.ConnectionState().TLS.NegotiatedProtocol; alpn {
 		case AlpnLibp2p:
-			if !libEnabled {
+			if !e.libEnabled.Load() {
 				_ = raw.CloseWithError(appFailure, "libp2p not enabled")
 				continue
 			}
-			// peer is legacy: the libp2p view is the whole connection
-			t.lib.offer(raw)
-		case AlpnEthp2p:
-			if !ethEnabled {
-				_ = raw.CloseWithError(appFailure, "ethp2p not enabled")
-				continue
-			}
-			conn, ok := t.attachEthp2p(raw, acceptedPeerID(raw), false, libEnabled, true)
-			if !ok {
-				continue
-			}
-			if libEnabled {
-				t.lib.offer(newLibp2pConn(conn))
-			}
+			e.lib.offer(raw)
+		case AlpnEthp2pPrefix, AlpnEthp2pDir:
+			profile, _ := profileFromALPN(alpn)
+			peer := raw.Context().Value(remoteIdentityContextKey{}).(*remoteIdentitySlot).pubKey.PeerID()
+			e.enqueueConn(raw, peer, profile, false, false)
 		default:
 			_ = raw.CloseWithError(appFailure, "unsupported negotiated protocol")
 		}
 	}
-}
-
-// acceptedPeerID returns the peer identity authenticated during the accept
-// handshake. An ethp2p_0 connection always has one, because the ALPN could only
-// be negotiated after the verify callback accepted the peer's certificate.
-func acceptedPeerID(raw *quic.Conn) identity.PeerID {
-	return raw.Context().Value(remoteIdentityContextKey{}).(*remoteIdentitySlot).pubKey.PeerID()
-}
-
-// shutdown cancels transport waits and closes the endpoint before joining
-// its goroutines. Closing the endpoint unblocks stream acceptance and
-// classification on every connection, including views still queued for delivery.
-func (t *Endpoint) shutdown() error {
-	t.stopped.Store(true)
-	t.cancel()
-	err := t.raw.Close()
-	t.wgMu.Lock()
-	t.wgMu.Unlock()
-	t.wg.Wait()
-	return err
 }

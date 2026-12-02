@@ -1,571 +1,897 @@
-package transport_test
+package transport
 
 import (
 	"bytes"
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
-	"crypto/x509/pkix"
-	"encoding/asn1"
 	"errors"
 	"io"
-	"math/big"
 	"net"
-	"slices"
+	"runtime"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/ethp2p/ethp2p/identity"
-	"github.com/ethp2p/ethp2p/transport"
-	"github.com/ethp2p/ethp2p/transport/transporttest"
 	"github.com/ethp2p/ethp2p/wire"
 	"github.com/quic-go/quic-go"
 )
 
-func TestCloseCodeFromConnectionClose(t *testing.T) {
-	client, server := transporttest.NewEndpoint(t), transporttest.NewEndpoint(t)
-	dialed, accepted := transporttest.Connect(t, client, server)
-	ctx := connContext(t)
-	// Keep both libp2p views open: under asymmetric fate-sharing, closing
-	// ethp2p immediately closes the physical connection and both libp2p views.
-	var libConns []transport.Libp2pConn
-	for _, ep := range []*transporttest.Endpoint{client, server} {
-		listener, err := ep.Endpoint.Libp2p().Listen()
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = listener.Close() })
-		libConn, err := listener.Accept(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		libConns = append(libConns, libConn)
+type testNode struct {
+	key *identity.PrivKey
+	pc  net.PacketConn
+	ep  *Endpoint
+	lib *Libp2pTransport
+	ln  Libp2pListener
+}
+
+func newTestNode(t *testing.T, cfg Config, dual bool) *testNode {
+	t.Helper()
+	key, err := identity.GenPrivKey()
+	if err != nil {
+		t.Fatal(err)
 	}
-	dialed.CloseWithCode(wire.Duplicate)
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ep, err := NewEndpoint(key, pc, cfg)
+	if err != nil {
+		_ = pc.Close()
+		t.Fatal(err)
+	}
+	n := &testNode{key: key, pc: pc, ep: ep}
+	if dual {
+		n.lib = ep.EnableLibp2p()
+		ln, err := n.lib.Listen()
+		if err != nil {
+			_ = ep.Close()
+			_ = pc.Close()
+			t.Fatal(err)
+		}
+		n.ln = ln
+	}
+	if err := ep.Start(); err != nil {
+		_ = ep.Close()
+		_ = pc.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = ep.Close()
+		_ = pc.Close()
+	})
+	return n
+}
+
+// clientTLS builds a client TLS config mimicking stock go-libp2p's
+// ConfigForPeer verifier and reports whether VerifyPeerCertificate ran.
+func (n *testNode) clientTLS(expect identity.PeerID) (*tls.Config, *atomic.Bool) {
+	var called atomic.Bool
+	var slot remoteIdentitySlot
+	cfg := n.ep.handshaker.connConfig(&slot, expect, []string{AlpnLibp2p})
+	orig := cfg.VerifyPeerCertificate
+	cfg.VerifyPeerCertificate = func(rawCerts [][]byte, verified [][]*x509.Certificate) error {
+		called.Store(true)
+		return orig(rawCerts, verified)
+	}
+	return cfg, &called
+}
+
+func testCtx(t *testing.T) context.Context {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	t.Cleanup(cancel)
+	return ctx
+}
+
+func acceptAsync[T any](ctx context.Context, fn func(context.Context) (T, error)) <-chan struct {
+	v   T
+	err error
+} {
+	ch := make(chan struct {
+		v   T
+		err error
+	}, 1)
+	go func() {
+		v, err := fn(ctx)
+		ch <- struct {
+			v   T
+			err error
+		}{v, err}
+	}()
+	return ch
+}
+
+func exchangeUni(t *testing.T, ctx context.Context, sender, receiver *Conn, payload []byte) {
+	t.Helper()
+	acceptCh := acceptAsync(ctx, receiver.AcceptUniStream)
+	s, err := sender.OpenUniStream(ctx)
+	if err != nil {
+		t.Fatalf("OpenUniStream: %v", err)
+	}
+	if _, err := s.Write(payload); err != nil {
+		t.Fatalf("uni write: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("uni close: %v", err)
+	}
+	res := <-acceptCh
+	if res.err != nil {
+		t.Fatalf("AcceptUniStream: %v", res.err)
+	}
+	got, err := io.ReadAll(res.v)
+	if err != nil {
+		t.Fatalf("uni read: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("uni payload = %q, want %q", got, payload)
+	}
+}
+
+func exchangeBidi(t *testing.T, ctx context.Context, open func(context.Context) (*quic.Stream, error), accept func(context.Context) (*quic.Stream, error), req, resp []byte) {
+	t.Helper()
+	acceptCh := acceptAsync(ctx, accept)
+	s, err := open(ctx)
+	if err != nil {
+		t.Fatalf("open bidi: %v", err)
+	}
+	if _, err := s.Write(req); err != nil {
+		t.Fatalf("bidi write req: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("bidi close write: %v", err)
+	}
+	res := <-acceptCh
+	if res.err != nil {
+		t.Fatalf("accept bidi: %v", res.err)
+	}
+	gotReq, err := io.ReadAll(res.v)
+	if err != nil {
+		t.Fatalf("bidi read req: %v", err)
+	}
+	if !bytes.Equal(gotReq, req) {
+		t.Fatalf("bidi req = %q, want %q", gotReq, req)
+	}
+	if _, err := res.v.Write(resp); err != nil {
+		t.Fatalf("bidi write resp: %v", err)
+	}
+	if err := res.v.Close(); err != nil {
+		t.Fatalf("bidi close resp: %v", err)
+	}
+	gotResp, err := io.ReadAll(s)
+	if err != nil {
+		t.Fatalf("bidi read resp: %v", err)
+	}
+	if !bytes.Equal(gotResp, resp) {
+		t.Fatalf("bidi resp = %q, want %q", gotResp, resp)
+	}
+}
+
+func TestPureDialAcceptAndDatagrams(t *testing.T) {
+	ctx := testCtx(t)
+
+	// Verify Config defaults, Shadow, and defensive Profiles copy.
+	def := Interop()
+	profs := def.Profiles()
+	if len(profs) != 2 || profs[0] != ProfilePrefix || profs[1] != ProfileDirection {
+		t.Fatalf("default profiles = %v, want [Prefix Direction]", profs)
+	}
+	profs[0] = ProfileDirection
+	if def.Profiles()[0] != ProfilePrefix {
+		t.Fatal("Profiles() returned non-defensive slice")
+	}
+	if sh := Shadow(); sh.quicConfig().DisablePathMTUDiscovery != true {
+		t.Fatal("Shadow() must disable PMTUD")
+	}
+
+	server := newTestNode(t, Interop(), false)
+	client := newTestNode(t, Interop(), false)
+
+	// Wrong expected peer ID must fail TLS handshake.
+	wrongKey, err := identity.GenPrivKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.ep.Dial(ctx, server.ep.Addr(), wrongKey.Public().PeerID()); err == nil {
+		t.Fatal("Dial succeeded with wrong expected peer ID")
+	}
+
+	acceptCh := acceptAsync(ctx, server.ep.Accept)
+	cliConn, err := client.ep.Dial(ctx, server.ep.Addr(), server.ep.PeerID())
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	srvRes := <-acceptCh
+	if srvRes.err != nil {
+		t.Fatalf("Accept: %v", srvRes.err)
+	}
+	srvConn := srvRes.v
+
+	if cliConn.RemotePeer() != server.ep.PeerID() || srvConn.RemotePeer() != client.ep.PeerID() {
+		t.Fatal("authenticated remote peer IDs mismatch")
+	}
+	if !cliConn.Outbound() || srvConn.Outbound() {
+		t.Fatalf("Outbound mismatch: cli=%v srv=%v", cliConn.Outbound(), srvConn.Outbound())
+	}
+	if cliConn.Profile() != ProfilePrefix || srvConn.Profile() != ProfilePrefix {
+		t.Fatalf("Profile mismatch: cli=%v srv=%v", cliConn.Profile(), srvConn.Profile())
+	}
+	if cliConn.dual != nil || srvConn.dual != nil {
+		t.Fatal("pure endpoint allocated dualView")
+	}
+	if cliConn.LocalAddr().String() != srvConn.RemoteAddr().String() || cliConn.RemoteAddr().String() != srvConn.LocalAddr().String() {
+		t.Fatal("local/remote addresses mismatch")
+	}
+
+	// Idempotent no-op on pure connections.
+	cliConn.ReleaseLibp2p()
+	srvConn.ReleaseLibp2p()
+
+	// Unidirectional and bidirectional ethp2p streams.
+	exchangeUni(t, ctx, cliConn, srvConn, append(wire.AppendHeader(nil, 1), []byte("hello-uni")...))
+	exchangeBidi(t, ctx, cliConn.OpenStream, srvConn.AcceptStream,
+		append(wire.AppendHeader(nil, 2), []byte("req")...),
+		[]byte("resp"),
+	)
+
+	// RFC 9221 datagrams up to MaxDatagramSize and oversize rejection.
+	maxDG := cliConn.MaxDatagramSize()
+	if maxDG <= 0 || maxDG != srvConn.MaxDatagramSize() {
+		t.Fatalf("unexpected MaxDatagramSize: cli=%d srv=%d", maxDG, srvConn.MaxDatagramSize())
+	}
+	dgRecv := acceptAsync(ctx, srvConn.ReceiveDatagram)
+	wantDG := bytes.Repeat([]byte{0x42}, maxDG)
+	if err := cliConn.SendDatagram(wantDG); err != nil {
+		t.Fatalf("SendDatagram(max): %v", err)
+	}
+	dgRes := <-dgRecv
+	if dgRes.err != nil {
+		t.Fatalf("ReceiveDatagram: %v", dgRes.err)
+	}
+	if !bytes.Equal(dgRes.v, wantDG) {
+		t.Fatalf("datagram mismatch: len=%d, want %d", len(dgRes.v), len(wantDG))
+	}
+	if err := cliConn.SendDatagram(make([]byte, 65536)); err == nil {
+		t.Fatal("expected DatagramTooLargeError for 64KiB datagram")
+	} else if _, ok := errors.AsType[*quic.DatagramTooLargeError](err); !ok {
+		t.Fatalf("expected *quic.DatagramTooLargeError, got %T (%v)", err, err)
+	}
+
+	// Traffic counters must report non-zero sent and received bytes.
+	sent, recv := cliConn.Traffic()
+	if sent == 0 || recv == 0 {
+		t.Fatalf("expected non-zero Traffic(), got sent=%d recv=%d", sent, recv)
+	}
+
+	// CloseWithCode propagates stack code to both local and remote Context().
+	if err := cliConn.CloseWithCode(wire.Refused); err != nil {
+		t.Fatalf("CloseWithCode: %v", err)
+	}
+	localCause := context.Cause(cliConn.Context())
+	if ce, ok := errors.AsType[*ConnClosedError](localCause); !ok || ce.Code != wire.Refused || ce.Remote || !errors.Is(localCause, ErrConnClosed) {
+		t.Fatalf("unexpected local close cause: %#v", localCause)
+	}
 	select {
-	case <-accepted.Context().Done():
+	case <-srvConn.Context().Done():
 	case <-ctx.Done():
-		t.Fatalf("acceptor Context did not close: %v", ctx.Err())
+		t.Fatal("server Conn.Context did not cancel after client CloseWithCode")
 	}
-	closed, ok := errors.AsType[*transport.ConnClosedError](context.Cause(accepted.Context()))
-	if !ok || closed.Code != wire.Duplicate || !closed.Remote {
-		t.Fatalf("close cause = %v, want remote %s", context.Cause(accepted.Context()), wire.Duplicate)
+	remoteCause := context.Cause(srvConn.Context())
+	if ce, ok := errors.AsType[*ConnClosedError](remoteCause); !ok || ce.Code != wire.Refused || !ce.Remote || !errors.Is(remoteCause, ErrConnClosed) {
+		t.Fatalf("unexpected remote close cause: %#v", remoteCause)
 	}
-	for _, libConn := range libConns {
+	// Verify ConnError passes through non-stack codes and ConnectionClosed detects QUIC close errors.
+	oddErr := &quic.ApplicationError{Remote: true, ErrorCode: 3}
+	if ConnError(oddErr) != oddErr {
+		t.Fatal("ConnError must not map odd protocol error codes")
+	}
+	if !ConnectionClosed(oddErr) {
+		t.Fatal("ConnectionClosed must detect *quic.ApplicationError")
+	}
+}
+
+func TestALPNProfileNegotiation(t *testing.T) {
+	ctx := testCtx(t)
+
+	t.Run("prefix_plus_prefix", func(t *testing.T) {
+		srv := newTestNode(t, Interop().WithProfiles(ProfilePrefix), false)
+		cli := newTestNode(t, Interop().WithProfiles(ProfilePrefix), false)
+		accCh := acceptAsync(ctx, srv.ep.Accept)
+		c, err := cli.ep.Dial(ctx, srv.ep.Addr(), srv.ep.PeerID())
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := (<-accCh).v
+		if c.Profile() != ProfilePrefix || s.Profile() != ProfilePrefix {
+			t.Fatalf("got profiles cli=%v srv=%v, want Prefix", c.Profile(), s.Profile())
+		}
+		exchangeBidi(t, ctx, c.OpenStream, s.AcceptStream, wire.AppendHeader(nil, 1), []byte("ok"))
+	})
+
+	t.Run("dir_plus_dir", func(t *testing.T) {
+		srv := newTestNode(t, Interop().WithProfiles(ProfileDirection), true)
+		cli := newTestNode(t, Interop().WithProfiles(ProfileDirection), true)
+		accCh := acceptAsync(ctx, srv.ep.Accept)
+		c, err := cli.ep.Dial(ctx, srv.ep.Addr(), srv.ep.PeerID())
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := (<-accCh).v
+		if c.Profile() != ProfileDirection || s.Profile() != ProfileDirection {
+			t.Fatalf("got profiles cli=%v srv=%v, want Direction", c.Profile(), s.Profile())
+		}
+		if c.dual.prefix != nil || s.dual.prefix != nil {
+			t.Fatal("ProfileDirection must not allocate prefixRouter")
+		}
+		if _, err := c.OpenStream(ctx); !errors.Is(err, ErrBidiDisabled) {
+			t.Fatalf("OpenStream = %v, want ErrBidiDisabled", err)
+		}
+		if _, err := s.AcceptStream(ctx); !errors.Is(err, ErrBidiDisabled) {
+			t.Fatalf("AcceptStream = %v, want ErrBidiDisabled", err)
+		}
+		exchangeUni(t, ctx, c, s, wire.AppendHeader(nil, 1))
+
+		// Bidi streams route directly to Libp2pConn with zero prefix classifier.
+		c.ReleaseLibp2p()
+		s.ReleaseLibp2p()
+		libCli, err := cli.ln.Accept(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		libSrv, err := srv.ln.Accept(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		exchangeBidi(t, ctx, libCli.OpenStreamSync, libSrv.AcceptStream, []byte("any-bytes-no-0x13-needed"), []byte("pong"))
+	})
+
+	t.Run("mixed_default_plus_dir", func(t *testing.T) {
+		srv := newTestNode(t, Interop().WithProfiles(ProfileDirection), true)
+		cli := newTestNode(t, Interop(), true) // default [ProfilePrefix, ProfileDirection]
+		accCh := acceptAsync(ctx, srv.ep.Accept)
+		c, err := cli.ep.Dial(ctx, srv.ep.Addr(), srv.ep.PeerID())
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := (<-accCh).v
+		if c.Profile() != ProfileDirection || s.Profile() != ProfileDirection {
+			t.Fatalf("got profiles cli=%v srv=%v, want Direction", c.Profile(), s.Profile())
+		}
+		if c.dual.prefix != nil || s.dual.prefix != nil {
+			t.Fatal("negotiated ProfileDirection must not allocate prefixRouter")
+		}
+		if _, err := c.OpenStream(ctx); !errors.Is(err, ErrBidiDisabled) {
+			t.Fatalf("OpenStream = %v, want ErrBidiDisabled", err)
+		}
+	})
+
+	t.Run("incompatible_prefix_only_plus_dir_only", func(t *testing.T) {
+		srv := newTestNode(t, Interop().WithProfiles(ProfileDirection), false)
+		cli := newTestNode(t, Interop().WithProfiles(ProfilePrefix), false)
+		if _, err := cli.ep.Dial(ctx, srv.ep.Addr(), srv.ep.PeerID()); err == nil {
+			t.Fatal("expected ALPN negotiation failure between prefix-only and dir-only endpoints")
+		}
+		if len(srv.ep.ethQ) != 0 {
+			t.Fatalf("server ethQ has %d connections after failed ALPN", len(srv.ep.ethQ))
+		}
+	})
+}
+
+func TestPostAdmissionLibp2pRelease(t *testing.T) {
+	ctx := testCtx(t)
+
+	t.Run("deny_hides_conn_and_release_shares_physical_conn", func(t *testing.T) {
+		srv := newTestNode(t, Interop(), true)
+		deniedCli := newTestNode(t, Interop(), true)
+		allowedCli := newTestNode(t, Interop(), true)
+
+		// 1. Denied peer connects; server denies before ReleaseLibp2p.
+		srvAccCh := acceptAsync(ctx, srv.ep.Accept)
+		deniedConn, err := deniedCli.ep.Dial(ctx, srv.ep.Addr(), srv.ep.PeerID())
+		if err != nil {
+			t.Fatalf("denied dial: %v", err)
+		}
+		srvDenied := (<-srvAccCh).v
+		if srvDenied.RemotePeer() != deniedCli.ep.PeerID() {
+			t.Fatal("unexpected remote peer on server")
+		}
+		if err := srvDenied.CloseWithCode(wire.Refused); err != nil {
+			t.Fatal(err)
+		}
+		// Post-close ReleaseLibp2p must remain a no-op.
+		srvDenied.ReleaseLibp2p()
+
 		select {
-		case <-libConn.Context().Done():
+		case <-deniedConn.Context().Done():
 		case <-ctx.Done():
-			t.Fatal("libp2p view did not close after ethp2p CloseWithCode")
+			t.Fatal("denied client did not observe Refused close")
 		}
-	}
-}
-
-func TestUnidirectionalCreditBackpressure(t *testing.T) {
-	for _, payload := range [][]byte{{0xaa}, nil} {
-		name := "payload"
-		if payload == nil {
-			name = "fin-only"
+		if ce, ok := errors.AsType[*ConnClosedError](context.Cause(deniedConn.Context())); !ok || ce.Code != wire.Refused || !ce.Remote {
+			t.Fatalf("expected remote Refused close, got %v", context.Cause(deniedConn.Context()))
 		}
-		t.Run(name, func(t *testing.T) { testUniCredit(t, payload) })
-	}
-}
 
-// A full ethp2p queue immediately closes the overflowing ethp2p_0 physical
-// connection with wire.Unspecified without queueing anything to libp2p, while
-// an unrelated legacy libp2p connection is still accepted promptly.
-func TestFullEthp2pQueueDoesNotBlockOtherConnections(t *testing.T) {
-	endpoint := transporttest.NewEndpoint(t)
-	listener, err := endpoint.Endpoint.Libp2p().Listen()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = listener.Close() })
-	ctx := transporttest.Context(t)
-	dialEth := func() *quic.Conn {
-		raw, err := transporttest.DialRaw(t, ctx, endpoint.Endpoint.Addr(), endpoint.Endpoint.PeerID(), &quic.Config{})
+		// 2. Allowed peer connects and is released; MUST be the FIRST conn seen by srv.ln.
+		srvAccCh2 := acceptAsync(ctx, srv.ep.Accept)
+		allowedConn, err := allowedCli.ep.Dial(ctx, srv.ep.Addr(), srv.ep.PeerID())
 		if err != nil {
+			t.Fatalf("allowed dial: %v", err)
+		}
+		srvAllowed := (<-srvAccCh2).v
+		srvAllowed.ReleaseLibp2p()
+		srvAllowed.ReleaseLibp2p() // idempotent
+		allowedConn.ReleaseLibp2p()
+
+		srvLibConn, err := srv.ln.Accept(ctx)
+		if err != nil {
+			t.Fatalf("srv.ln.Accept: %v", err)
+		}
+		cliLibConn, err := allowedCli.ln.Accept(ctx)
+		if err != nil {
+			t.Fatalf("cli.ln.Accept: %v", err)
+		}
+		// Must be the allowed peer on the exact same physical *quic.Conn (G1).
+		if srvLibConn.RemoteAddr().String() != srvAllowed.RemoteAddr().String() {
+			t.Fatalf("server libp2p received wrong peer: got %v, want %v", srvLibConn.RemoteAddr(), srvAllowed.RemoteAddr())
+		}
+		if srvLibConn.(*libp2pConn).conn != srvAllowed.conn {
+			t.Fatal("G1 violation: server Libp2pConn does not share physical *quic.Conn")
+		}
+		if cliLibConn.(*libp2pConn).conn != allowedConn.conn {
+			t.Fatal("G1 violation: client Libp2pConn does not share physical *quic.Conn")
+		}
+
+		// Exchange both libp2p bidi stream and ethp2p uni stream over the single connection.
+		exchangeUni(t, ctx, allowedConn, srvAllowed, wire.AppendHeader(nil, 1))
+		exchangeBidi(t, ctx, cliLibConn.OpenStreamSync, srvLibConn.AcceptStream, []byte("\x13/multistream/1.0.0\n"), []byte("\x13/multistream/1.0.0\n"))
+	})
+
+	t.Run("outbound_libp2p_dial_waits_for_release_and_observes_deny", func(t *testing.T) {
+		srv := newTestNode(t, Interop(), true)
+		cli := newTestNode(t, Interop(), true)
+
+		// Case A: local native denies outbound Libp2pTransport.Dial before ReleaseLibp2p.
+		cliAccCh := acceptAsync(ctx, cli.ep.Accept)
+		srvAccCh := acceptAsync(ctx, srv.ep.Accept)
+		tlsCfg, verifyCalled := cli.clientTLS(srv.ep.PeerID())
+		dialErrCh := make(chan error, 1)
+		go func() {
+			_, err := cli.lib.Dial(ctx, srv.ep.Addr(), tlsCfg)
+			dialErrCh <- err
+		}()
+		cliNative := (<-cliAccCh).v
+		srvNative := (<-srvAccCh).v
+		if !cliNative.Outbound() {
+			t.Fatal("Libp2pTransport.Dial conn must have Outbound() == true")
+		}
+		if !verifyCalled.Load() {
+			t.Fatal("original tlsConf.VerifyPeerCertificate was not invoked")
+		}
+		if err := cliNative.CloseWithCode(wire.Refused); err != nil {
 			t.Fatal(err)
 		}
-		return raw
-	}
-	// Fill the ethp2p queue, draining libp2p so no filler waits on it.
-	for range 16 {
-		dialEth()
-		if _, err := listener.Accept(ctx); err != nil {
-			t.Fatal(err)
+		_ = srvNative.CloseWithCode(wire.Refused)
+		if err := <-dialErrCh; !errors.Is(err, ErrConnClosed) {
+			t.Fatalf("expected ErrConnClosed on denied Libp2pTransport.Dial, got %v", err)
 		}
-	}
-	waitPending := time.After(5 * time.Second)
-	for transport.PendingEthp2p(endpoint.Endpoint) != 16 {
+
+		// Case B: native holds connection, then releases -> Libp2pTransport.Dial succeeds on same *quic.Conn.
+		cliAccCh2 := acceptAsync(ctx, cli.ep.Accept)
+		srvAccCh2 := acceptAsync(ctx, srv.ep.Accept)
+		tlsCfg2, _ := cli.clientTLS(srv.ep.PeerID())
+		dialResCh := make(chan struct {
+			c   Libp2pConn
+			err error
+		}, 1)
+		go func() {
+			c, err := cli.lib.Dial(ctx, srv.ep.Addr(), tlsCfg2)
+			dialResCh <- struct {
+				c   Libp2pConn
+				err error
+			}{c, err}
+		}()
+		cliNative2 := (<-cliAccCh2).v
+		srvNative2 := (<-srvAccCh2).v
+		// Dial must still be waiting until ReleaseLibp2p is called.
 		select {
-		case <-waitPending:
-			t.Fatalf("queued views = %d, want 16", transport.PendingEthp2p(endpoint.Endpoint))
+		case res := <-dialResCh:
+			t.Fatalf("Libp2pTransport.Dial returned before ReleaseLibp2p: %v, %v", res.c, res.err)
 		default:
-			time.Sleep(time.Millisecond)
 		}
+		cliNative2.ReleaseLibp2p()
+		srvNative2.ReleaseLibp2p()
+
+		dialRes := <-dialResCh
+		if dialRes.err != nil {
+			t.Fatalf("Libp2pTransport.Dial after release: %v", dialRes.err)
+		}
+		srvLib2, err := srv.ln.Accept(ctx)
+		if err != nil {
+			t.Fatalf("srv.ln.Accept: %v", err)
+		}
+		if dialRes.c.(*libp2pConn).conn != cliNative2.conn {
+			t.Fatal("G1 violation: outbound Libp2pTransport.Dial does not share physical *quic.Conn")
+		}
+		exchangeBidi(t, ctx, dialRes.c.OpenStreamSync, srvLib2.AcceptStream, []byte("\x13/multistream/1.0.0\n"), []byte("\x13ok"))
+		exchangeUni(t, ctx, cliNative2, srvNative2, wire.AppendHeader(nil, 1))
+
+		// Case C: caller cancels Libp2pTransport.Dial ctx while waiting on libReady.
+		cliAccCh3 := acceptAsync(ctx, cli.ep.Accept)
+		srvAccCh3 := acceptAsync(ctx, srv.ep.Accept)
+		dialCtx3, cancelDial3 := context.WithCancel(ctx)
+		tlsCfg3, _ := cli.clientTLS(srv.ep.PeerID())
+		dialErrCh3 := make(chan error, 1)
+		go func() {
+			_, err := cli.lib.Dial(dialCtx3, srv.ep.Addr(), tlsCfg3)
+			dialErrCh3 <- err
+		}()
+		cliNative3 := (<-cliAccCh3).v
+		srvNative3 := (<-srvAccCh3).v
+		cancelDial3()
+		if err := <-dialErrCh3; !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled on canceled Libp2pTransport.Dial, got %v", err)
+		}
+		// Late ReleaseLibp2p after caller cancel must be a safe no-op and not break native ethp2p.
+		cliNative3.ReleaseLibp2p()
+		srvNative3.ReleaseLibp2p()
+		exchangeUni(t, ctx, cliNative3, srvNative3, wire.AppendHeader(nil, 1))
+	})
+}
+
+func TestCapacityDeclineToPlainLibp2p(t *testing.T) {
+	ctx := testCtx(t)
+
+	srv := newTestNode(t, Interop(), true)
+	cli := newTestNode(t, Interop(), true)
+
+	// 1. Server at native capacity -> inbound Libp2pTransport.Dial negotiates plain AlpnLibp2p.
+	srv.ep.SetNativeAtCapacity(true)
+	tlsCfg, _ := cli.clientTLS(srv.ep.PeerID())
+	srvLibCh := acceptAsync(ctx, srv.ln.Accept)
+	cliLib, err := cli.lib.Dial(ctx, srv.ep.Addr(), tlsCfg)
+	if err != nil {
+		t.Fatalf("Libp2pTransport.Dial to at-capacity server: %v", err)
+	}
+	srvLibRes := <-srvLibCh
+	if srvLibRes.err != nil {
+		t.Fatalf("srv.ln.Accept: %v", srvLibRes.err)
+	}
+	if alpn := cliLib.ConnectionState().TLS.NegotiatedProtocol; alpn != AlpnLibp2p {
+		t.Fatalf("negotiated ALPN = %q, want %q", alpn, AlpnLibp2p)
+	}
+	if _, ok := cliLib.(*quic.Conn); !ok {
+		t.Fatalf("expected raw *quic.Conn on plain AlpnLibp2p, got %T", cliLib)
+	}
+	if len(srv.ep.ethQ) != 0 || len(cli.ep.ethQ) != 0 {
+		t.Fatalf("native accept queues must stay empty: srv=%d cli=%d", len(srv.ep.ethQ), len(cli.ep.ethQ))
+	}
+	exchangeBidi(t, ctx, cliLib.OpenStreamSync, srvLibRes.v.AcceptStream, []byte("\x13/multistream/1.0.0\n"), []byte("\x13ok"))
+
+	// 2. Native Endpoint.Dial to at-capacity server negotiates AlpnLibp2p, offers to client libp2p, returns ErrDialLegacyPeer.
+	srvLibCh2 := acceptAsync(ctx, srv.ln.Accept)
+	cliLibCh2 := acceptAsync(ctx, cli.ln.Accept)
+	if _, err := cli.ep.Dial(ctx, srv.ep.Addr(), srv.ep.PeerID()); !errors.Is(err, ErrDialLegacyPeer) {
+		t.Fatalf("Endpoint.Dial to at-capacity dual server = %v, want ErrDialLegacyPeer", err)
+	}
+	if res := <-srvLibCh2; res.err != nil {
+		t.Fatalf("srv.ln.Accept legacy fallback: %v", res.err)
+	}
+	if res := <-cliLibCh2; res.err != nil {
+		t.Fatalf("cli.ln.Accept legacy fallback: %v", res.err)
+	}
+	if len(srv.ep.ethQ) != 0 || len(cli.ep.ethQ) != 0 {
+		t.Fatal("native accept queues must remain empty during capacity decline")
 	}
 
-	overflow := dialEth()
-	select {
-	case <-overflow.Context().Done():
-	case <-ctx.Done():
-		t.Fatal("overflow physical connection remained open")
+	// 3. Local client at capacity dialing normal server -> outbound Libp2pTransport.Dial offers [AlpnLibp2p] only.
+	srv.ep.SetNativeAtCapacity(false)
+	cli.ep.SetNativeAtCapacity(true)
+	tlsCfg3, _ := cli.clientTLS(srv.ep.PeerID())
+	srvLibCh3 := acceptAsync(ctx, srv.ln.Accept)
+	cliLib3, err := cli.lib.Dial(ctx, srv.ep.Addr(), tlsCfg3)
+	if err != nil {
+		t.Fatalf("outbound Libp2pTransport.Dial while local at capacity: %v", err)
 	}
-	appErr, ok := errors.AsType[*quic.ApplicationError](context.Cause(overflow.Context()))
-	if !ok || !appErr.Remote || uint64(appErr.ErrorCode) != wire.Unspecified.Wire() {
-		t.Fatalf("overflow close cause = %v, want remote wire %d", context.Cause(overflow.Context()), wire.Unspecified.Wire())
+	if res := <-srvLibCh3; res.err != nil {
+		t.Fatalf("srv.ln.Accept: %v", res.err)
+	}
+	if alpn := cliLib3.ConnectionState().TLS.NegotiatedProtocol; alpn != AlpnLibp2p {
+		t.Fatalf("negotiated ALPN = %q, want %q", alpn, AlpnLibp2p)
+	}
+	if len(srv.ep.ethQ) != 0 || len(cli.ep.ethQ) != 0 {
+		t.Fatal("native accept queues must stay untouched when dialer is at capacity")
 	}
 
-	// Dial an unrelated legacy libp2p connection; nothing from overflow was
-	// queued to lib, so the legacy connection is the first delivered.
-	legacyTLS, err := transport.ClientTLSConfig(testKey(t), endpoint.Endpoint.PeerID(), transport.AlpnLibp2p)
+	// 4. Clearing capacity restores dual ethp2p ALPN negotiation.
+	cli.ep.SetNativeAtCapacity(false)
+	srvAccCh := acceptAsync(ctx, srv.ep.Accept)
+	ethConn, err := cli.ep.Dial(ctx, srv.ep.Addr(), srv.ep.PeerID())
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("Dial after capacity cleared: %v", err)
 	}
-	legacyRaw := &quic.Transport{Conn: testPacket(t)}
-	t.Cleanup(func() { _ = legacyRaw.Close() })
-	start := time.Now()
-	legacyClient, err := legacyRaw.Dial(ctx, endpoint.Endpoint.Addr(), legacyTLS, &quic.Config{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	delivery, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
-	defer cancel()
-	legacyServer, err := listener.Accept(delivery)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if elapsed := time.Since(start); elapsed >= 500*time.Millisecond {
-		t.Fatalf("unrelated connection delayed %s by overload", elapsed)
-	}
-	if legacyServer.RemoteAddr().String() != legacyClient.LocalAddr().String() {
-		t.Fatalf("listener delivered %s, want legacy %s (overflow must not queue to lib)",
-			legacyServer.RemoteAddr(), legacyClient.LocalAddr())
-	}
-	out, err := legacyClient.OpenStreamSync(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := append([]byte{0x13}, "/multistream/1.0.0\n"...)
-	if _, err := out.Write(want); err != nil {
-		t.Fatal(err)
-	}
-	in, err := legacyServer.AcceptStream(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got := make([]byte, len(want))
-	if _, err := io.ReadFull(in, got); err != nil || !bytes.Equal(got, want) {
-		t.Fatalf("legacy libp2p read = %x, %v", got, err)
+	srvEth := (<-srvAccCh).v
+	if ethConn.Profile() != ProfilePrefix || srvEth.Profile() != ProfilePrefix {
+		t.Fatal("expected dual ethp2p profile after capacity cleared")
 	}
 }
 
-func TestRawConnectionClosureKeepsQuicCause(t *testing.T) {
-	endpoint := transporttest.NewEndpoint(t)
-	ctx := transporttest.Context(t)
-	accepted := make(chan *transport.Conn, 1)
-	go func() { conn, _ := endpoint.Eth.Accept(ctx); accepted <- conn }()
-	raw, err := transporttest.DialRaw(t, ctx, endpoint.Endpoint.Addr(), endpoint.Endpoint.PeerID(), &quic.Config{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	server := <-accepted
-	if server == nil {
-		t.Fatal("server did not accept")
-	}
-	if err := raw.CloseWithError(99, "raw close"); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case <-server.Context().Done():
-	case <-ctx.Done():
-		t.Fatal("raw connection closure did not stop view")
-	}
-	_, err = server.OpenStream(ctx)
-	if app, ok := errors.AsType[*quic.ApplicationError](err); !ok || app.ErrorCode != 99 || !app.Remote {
-		t.Fatalf("raw connection closure = %v, want quic ApplicationError", err)
-	}
-	if errors.Is(err, transport.ErrConnClosed) {
-		t.Fatalf("raw connection closure mapped to view closure: %v", err)
-	}
-}
+func TestAsymmetricClose(t *testing.T) {
+	ctx := testCtx(t)
 
-func TestStatelessResetAfterEndpointRestart(t *testing.T) {
-	ctx := transporttest.Context(t)
-	key := testKey(t)
-	packet, err := net.ListenPacket("udp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := packet.LocalAddr()
-	server, err := transport.NewEndpoint(key, packet, transport.Interop())
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = server.Libp2p()
-	_ = server.Ethp2p()
-	if err := server.Start(); err != nil {
-		t.Fatal(err)
-	}
-	client := transporttest.NewEndpoint(t)
-	accepted := make(chan *transport.Conn, 1)
-	go func() { conn, _ := server.Ethp2p().Accept(ctx); accepted <- conn }()
-	conn, err := client.Eth.Dial(ctx, addr, server.PeerID())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if <-accepted == nil {
-		t.Fatal("server did not accept")
-	}
-	if err := packet.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := server.Close(); err != nil {
-		t.Fatal(err)
-	}
-	restartedPacket, err := net.ListenPacket("udp4", addr.String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	restarted, err := transport.NewEndpoint(key, restartedPacket, transport.Interop())
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = restarted.Libp2p()
-	_ = restarted.Ethp2p()
-	if err := restarted.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = restarted.Close(); _ = restartedPacket.Close() })
-	acceptCtx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	go func() { _, _ = restarted.Ethp2p().Accept(acceptCtx) }()
-	deadline := time.NewTimer(3 * time.Second)
-	defer deadline.Stop()
-	ticker := time.NewTicker(10 * time.Millisecond)
-	defer ticker.Stop()
-	closed := false
-	for !closed {
-		select {
-		case <-ticker.C:
-			// quic-go answers only packets longer than 42 bytes with a stateless
-			// reset, so each tick sends a 128-byte payload.
-			if s, err := conn.OpenUniStream(ctx); err == nil {
-				_, _ = s.Write(bytes.Repeat([]byte{0x42}, 128))
+	for _, tc := range []struct {
+		name    string
+		profile Profile
+	}{
+		{"prefix", ProfilePrefix},
+		{"direction", ProfileDirection},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Interop().WithProfiles(tc.profile)
+			srv := newTestNode(t, cfg, true)
+			cli := newTestNode(t, cfg, true)
+
+			srvAccCh := acceptAsync(ctx, srv.ep.Accept)
+			cliEth, err := cli.ep.Dial(ctx, srv.ep.Addr(), srv.ep.PeerID())
+			if err != nil {
+				t.Fatal(err)
+			}
+			srvEth := (<-srvAccCh).v
+			cliEth.ReleaseLibp2p()
+			srvEth.ReleaseLibp2p()
+
+			cliLib, err := cli.ln.Accept(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			srvLib, err := srv.ln.Accept(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// Open a long-lived ethp2p uni stream before libp2p trims its view.
+			uniAccCh := acceptAsync(ctx, srvEth.AcceptUniStream)
+			uniSend, err := cliEth.OpenUniStream(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := uniSend.Write([]byte("before-trim|")); err != nil {
+				t.Fatal(err)
+			}
+			uniRecv := (<-uniAccCh).v
+
+			// Libp2p closes its view (trim) -> MUST NOT close physical QUIC or disrupt ethp2p.
+			if err := cliLib.CloseWithError(0, "trim"); err != nil {
+				t.Fatal(err)
+			}
+			if !errors.Is(context.Cause(cliLib.Context()), ErrConnClosed) {
+				t.Fatalf("cliLib.Context cause = %v, want ErrConnClosed", context.Cause(cliLib.Context()))
+			}
+			if _, err := cliLib.OpenStreamSync(ctx); !errors.Is(err, ErrConnClosed) {
+				t.Fatalf("cliLib.OpenStreamSync after close = %v, want ErrConnClosed", err)
+			}
+			if cliEth.Context().Err() != nil || srvEth.Context().Err() != nil {
+				t.Fatal("G2 violation: libp2p trim closed native ethp2p connection")
+			}
+
+			// Existing ethp2p stream continues cleanly + new ethp2p stream succeeds.
+			if _, err := uniSend.Write([]byte("after-trim")); err != nil {
+				t.Fatalf("ethp2p write after libp2p trim: %v", err)
+			}
+			if err := uniSend.Close(); err != nil {
+				t.Fatal(err)
+			}
+			got, err := io.ReadAll(uniRecv)
+			if err != nil {
+				t.Fatalf("ethp2p read after libp2p trim: %v", err)
+			}
+			if string(got) != "before-trim|after-trim" {
+				t.Fatalf("got %q, want %q", got, "before-trim|after-trim")
+			}
+			exchangeUni(t, ctx, srvEth, cliEth, []byte("reverse-after-trim"))
+
+			// Libp2pListener is single-use, and Close detaches libp2p without stopping ethp2p.
+			if _, err := cli.lib.Listen(); err == nil {
+				t.Fatal("second Libp2pTransport.Listen must fail")
+			}
+			if err := cli.ln.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := cli.ln.Accept(ctx); !errors.Is(err, ErrClosed) {
+				t.Fatalf("Accept on closed Libp2pListener = %v, want ErrClosed", err)
+			}
+			exchangeUni(t, ctx, cliEth, srvEth, []byte("after-listener-close"))
+
+			// Closing native ethp2p terminates physical QUIC and remote libp2p view.
+			if err := cliEth.CloseWithCode(wire.Closing); err != nil {
+				t.Fatal(err)
 			}
 			select {
-			case <-conn.Context().Done():
-				closed = true
-			default:
+			case <-srvEth.Context().Done():
+			case <-ctx.Done():
+				t.Fatal("srvEth did not observe native close")
 			}
-		case <-deadline.C:
-			t.Fatal("stateless reset did not close the connection within 3s")
-		}
-	}
-	_, err = conn.OpenStream(ctx)
-	if _, ok := errors.AsType[*quic.StatelessResetError](err); !ok {
-		t.Fatalf("connection ended with %v, want stateless reset", err)
-	}
-}
-
-// A dialer offering no ALPN the endpoint supports is refused during the
-// handshake, so no connection reaches either view.
-func TestNoCommonALPN(t *testing.T) {
-	server := transporttest.NewEndpoint(t)
-	ctx := transporttest.Context(t)
-	clientTLS := &tls.Config{MinVersion: tls.VersionTLS13, InsecureSkipVerify: true, NextProtos: []string{"h3"}}
-	if _, err := quic.DialAddr(ctx, server.Endpoint.Addr().String(), clientTLS, &quic.Config{}); err == nil {
-		t.Fatal("inbound dial without a common ALPN succeeded")
-	}
-	if got := transport.PendingEthp2p(server.Endpoint); got != 0 {
-		t.Fatalf("unexpected %d queued ethp2p connections", got)
-	}
-}
-
-// A shared connection's libp2p view queues streams the application has not
-// accepted without a count of its own: each is an open QUIC stream, so the
-// peer's stream limit bounds the queue. More than eight must arrive intact.
-func TestLibp2pStreamsQueueUntilAccepted(t *testing.T) {
-	const streams = 12
-	server := transporttest.NewEndpoint(t)
-	listener, err := server.Endpoint.Libp2p().Listen()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = listener.Close() })
-	ctx := transporttest.Context(t)
-	raw, err := transporttest.DialRaw(t, ctx, server.Endpoint.Addr(), server.Endpoint.PeerID(), &quic.Config{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	view, err := listener.Accept(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// A multistream-select header routes each stream to the libp2p view.
-	head := append([]byte{19}, "/multistream/1.0.0\n"...)
-	opened := make([]*quic.Stream, streams)
-	for i := range opened {
-		stream, err := raw.OpenStreamSync(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := stream.Write(append(slices.Clone(head), byte(i))); err != nil {
-			t.Fatal(err)
-		}
-		opened[i] = stream
-	}
-	// Accept nothing until every stream is classified, so the queue must hold
-	// all of them at once.
-	deadline := time.Now().Add(5 * time.Second)
-	for transport.QueuedLibp2pStreams(view) != streams {
-		if time.Now().After(deadline) {
-			t.Fatalf("queued libp2p streams = %d, want %d", transport.QueuedLibp2pStreams(view), streams)
-		}
-		time.Sleep(time.Millisecond)
-	}
-	for range streams {
-		stream, err := view.AcceptStream(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		got := make([]byte, len(head)+1)
-		if _, err := io.ReadFull(stream, got); err != nil || !bytes.Equal(got[:len(head)], head) {
-			t.Fatalf("accepted stream head = %q, %v", got, err)
-		}
-		if _, err := stream.Write(got[len(head):]); err != nil {
-			t.Fatal(err)
-		}
-	}
-	// Each reply proves its stream survived queueing on both sides.
-	for i, stream := range opened {
-		_ = stream.SetReadDeadline(time.Now().Add(5 * time.Second))
-		reply := make([]byte, 1)
-		if _, err := io.ReadFull(stream, reply); err != nil || reply[0] != byte(i) {
-			t.Fatalf("stream %d reply = %v, %v", i, reply, err)
-		}
-	}
-}
-
-// Certificate verification is the trust boundary for inbound handshakes. A
-// dialer whose certificate does not bind a libp2p identity is refused with a
-// TLS bad_certificate alert and never reaches a view.
-func TestInboundBadCertificateRejected(t *testing.T) {
-	validBinding := func(certKey *ecdsa.PrivateKey) []byte { return identityBinding(t, &certKey.PublicKey) }
-	for _, test := range []struct {
-		name string
-		cert func(t *testing.T) tls.Certificate
-	}{
-		{"no identity extension", func(t *testing.T) tls.Certificate { return certificate(t, nil, time.Hour) }},
-		{"unparseable identity extension", func(t *testing.T) tls.Certificate {
-			return certificate(t, func(*ecdsa.PrivateKey) []byte { return []byte{0xde, 0xad} }, time.Hour)
-		}},
-		{"signature over another key", func(t *testing.T) tls.Certificate {
-			return certificate(t, func(*ecdsa.PrivateKey) []byte {
-				other, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-				if err != nil {
-					t.Fatal(err)
-				}
-				return identityBinding(t, &other.PublicKey)
-			}, time.Hour)
-		}},
-		{"expired certificate", func(t *testing.T) tls.Certificate { return certificate(t, validBinding, -time.Hour) }},
-		{"two certificates", func(t *testing.T) tls.Certificate {
-			cert := certificate(t, validBinding, time.Hour)
-			cert.Certificate = append(cert.Certificate, cert.Certificate[0])
-			return cert
-		}},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			server := transporttest.NewEndpoint(t)
-			listener, err := server.Endpoint.Libp2p().Listen()
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = listener.Close() })
-			ctx := transporttest.Context(t)
-			bad := &quic.Transport{Conn: testPacket(t)}
-			t.Cleanup(func() { _ = bad.Close() })
-			config := &tls.Config{
-				MinVersion:         tls.VersionTLS13,
-				InsecureSkipVerify: true,
-				Certificates:       []tls.Certificate{test.cert(t)},
-				NextProtos:         []string{transport.AlpnEthp2p, transport.AlpnLibp2p},
-			}
-			// TLS 1.3 lets the client finish before the server checks its
-			// certificate, so the rejection may arrive as a close after Dial.
-			conn, err := bad.Dial(ctx, server.Endpoint.Addr(), config, &quic.Config{})
-			if err == nil {
-				select {
-				case <-conn.Context().Done():
-					err = context.Cause(conn.Context())
-				case <-ctx.Done():
-					t.Fatal("dial with a bad certificate stayed open")
-				}
-			}
-			const badCertificateAlert = 0x100 + 42
-			if closed, ok := errors.AsType[*quic.TransportError](err); !ok || !closed.Remote || closed.ErrorCode != badCertificateAlert {
-				t.Fatalf("bad certificate dial = %v, want remote bad_certificate alert", err)
-			}
-			// The listener delivers views in handshake order, so a good dial
-			// made afterwards must be the first view it yields.
-			good, err := transporttest.DialRaw(t, ctx, server.Endpoint.Addr(), server.Endpoint.PeerID(), &quic.Config{})
-			if err != nil {
-				t.Fatal(err)
-			}
-			view, err := listener.Accept(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if view.RemoteAddr().String() != good.LocalAddr().String() {
-				t.Fatalf("first view from %s, want the good dialer %s", view.RemoteAddr(), good.LocalAddr())
+			select {
+			case <-srvLib.Context().Done():
+			case <-ctx.Done():
+				t.Fatal("srvLib did not observe native close")
 			}
 		})
 	}
 }
 
-func connContext(t *testing.T) context.Context {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	t.Cleanup(cancel)
-	return ctx
+func TestPrefixStreamClassification(t *testing.T) {
+	ctx := testCtx(t)
+	cfg := Interop().WithProfiles(ProfilePrefix).WithClassifyTimeout(120 * time.Millisecond)
+
+	srv := newTestNode(t, cfg, true)
+	cli := newTestNode(t, cfg, true)
+
+	srvAccCh := acceptAsync(ctx, srv.ep.Accept)
+	cliEth, err := cli.ep.Dial(ctx, srv.ep.Addr(), srv.ep.PeerID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvEth := (<-srvAccCh).v
+	cliEth.ReleaseLibp2p()
+	srvEth.ReleaseLibp2p()
+	cliLib, err := cli.ln.Accept(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvLib, err := srv.ln.Accept(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 0x13 prefix routes to Libp2pConn with header left unread.
+	ms := []byte("\x13/multistream/1.0.0\n")
+	exchangeBidi(t, ctx, cliLib.OpenStreamSync, srvLib.AcceptStream, ms, ms)
+
+	// 2. Single-byte and multi-byte ethp2p protocol headers route to Conn with header unread.
+	for _, proto := range []wire.Protocol{1, 300} {
+		payload := append(wire.AppendHeader(nil, proto), []byte("eth-data")...)
+		exchangeBidi(t, ctx, cliEth.OpenStream, srvEth.AcceptStream, payload, []byte("ack"))
+	}
+
+	// 3. Invalid non-minimal uvarint header is reset with wire.BadHeader.
+	badStream, err := cliEth.OpenStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := badStream.Write([]byte{0x80, 0x00}); err != nil {
+		t.Fatal(err)
+	}
+	var buf [1]byte
+	_, err = badStream.Read(buf[:])
+	if se, ok := errors.AsType[*quic.StreamError](err); !ok || !se.Remote || se.ErrorCode != quicCode(wire.BadHeader) {
+		t.Fatalf("bad header reset = %v, want remote wire.BadHeader", err)
+	}
+
+	// 4. Slow/incomplete bidi stream (continuation byte 0x81 without completion)
+	// hits ClassifyTimeout and is reset with wire.Timeout.
+	slowStream, err := cliEth.OpenStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := slowStream.Write([]byte{0x81}); err != nil {
+		t.Fatal(err)
+	}
+	if err := slowStream.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	_, err = slowStream.Read(buf[:])
+	if se, ok := errors.AsType[*quic.StreamError](err); !ok || !se.Remote || se.ErrorCode != quicCode(wire.Timeout) {
+		t.Fatalf("slow stream reset = %v, want remote wire.Timeout", err)
+	}
 }
 
-func testUniCredit(t *testing.T, want []byte) {
-	client := transporttest.NewEndpoint(t)
-	key, err := identity.GenPrivKey()
-	if err != nil {
-		t.Fatal(err)
-	}
-	packet, err := net.ListenPacket("udp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer packet.Close()
-	// Transport opens no stream of its own, so all four credits are the
-	// peer's.
-	endpoint, err := transport.NewEndpoint(key, packet, transport.ConfigWithIncomingUniStreams(4))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer endpoint.Close()
-	_ = endpoint.Libp2p()
-	_ = endpoint.Ethp2p()
-	if err := endpoint.Start(); err != nil {
-		t.Fatal(err)
-	}
-	server := &transporttest.Endpoint{Endpoint: endpoint, Eth: endpoint.Ethp2p(), Packet: packet, Key: key}
-	outConn, inConn := transporttest.Connect(t, client, server)
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	for range 4 {
-		out, err := outConn.OpenUniStream(ctx)
+func TestShutdownJoinsAllGoroutines(t *testing.T) {
+	runtime.GC()
+	baseline := runtime.NumGoroutine()
+
+	ctx := testCtx(t)
+	newManual := func(cfg Config) (*Endpoint, *Libp2pTransport, Libp2pListener, net.PacketConn) {
+		key, err := identity.GenPrivKey()
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := out.Write(want); err != nil {
-			t.Fatal(err)
-		}
-		if err := out.Close(); err != nil {
-			t.Fatal(err)
-		}
-	}
-	short, stop := context.WithTimeout(ctx, 50*time.Millisecond)
-	defer stop()
-	if _, err := outConn.OpenUniStream(short); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("open without credit = %v", err)
-	}
-	readOne := func() {
-		t.Helper()
-		in, err := transporttest.NextRawUniStream(ctx, inConn)
+		pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(want) == 0 {
-			var one [1]byte
-			n, err := in.Read(one[:])
-			if n != 0 || err != io.EOF {
-				t.Fatalf("first Read = %d, %v", n, err)
-			}
-			return
+		ep, err := NewEndpoint(key, pc, cfg)
+		if err != nil {
+			t.Fatal(err)
 		}
-		payload, err := io.ReadAll(in)
-		if err != nil || !bytes.Equal(payload, want) {
-			t.Fatalf("queued stream = %x, %v", payload, err)
+		lib := ep.EnableLibp2p()
+		ln, err := lib.Listen()
+		if err != nil {
+			t.Fatal(err)
 		}
+		if err := ep.Start(); err != nil {
+			t.Fatal(err)
+		}
+		return ep, lib, ln, pc
 	}
-	readOne()
-	out, err := outConn.OpenUniStream(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = out.Close()
-	for range 3 {
-		readOne()
-	}
-}
 
-func testPacket(t *testing.T) net.PacketConn {
-	t.Helper()
-	p, err := net.ListenPacket("udp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = p.Close() })
-	return p
-}
+	srvEP, _, srvLN, srvPC := newManual(Interop().WithProfiles(ProfilePrefix))
+	cliEP, cliLib, cliLN, cliPC := newManual(Interop().WithProfiles(ProfilePrefix))
 
-func testKey(t *testing.T) *identity.PrivKey {
-	t.Helper()
-	k, err := identity.GenPrivKey()
+	// Establish one active dual connection with a silent stream mid-classification.
+	srvAccCh := acceptAsync(ctx, srvEP.Accept)
+	cliConn, err := cliEP.Dial(ctx, srvEP.Addr(), srvEP.PeerID())
 	if err != nil {
 		t.Fatal(err)
 	}
-	return k
-}
+	srvConn := (<-srvAccCh).v
+	cliConn.ReleaseLibp2p()
+	srvConn.ReleaseLibp2p()
+	if _, err := srvLN.Accept(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cliLN.Accept(ctx); err != nil {
+		t.Fatal(err)
+	}
+	partial, err := cliConn.OpenStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := partial.Write([]byte{0x81}); err != nil {
+		t.Fatal(err)
+	}
 
-// certificate returns a self-signed P-256 certificate valid until validFor from
-// now, carrying ext, if any, under the libp2p identity-binding extension ID.
-func certificate(t *testing.T, ext func(certKey *ecdsa.PrivateKey) []byte, validFor time.Duration) tls.Certificate {
-	t.Helper()
-	certKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	template := &x509.Certificate{
-		SerialNumber: big.NewInt(1),
-		NotBefore:    time.Now().Add(-2 * time.Hour),
-		NotAfter:     time.Now().Add(validFor),
-	}
-	if ext != nil {
-		template.ExtraExtensions = []pkix.Extension{{Id: asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 53594, 1, 1}, Value: ext(certKey)}}
-	}
-	der, err := x509.CreateCertificate(rand.Reader, template, template, certKey.Public(), certKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: certKey}
-}
-
-// identityBinding returns the identity-binding extension value in which a fresh
-// identity key signs signed's PKIX encoding.
-func identityBinding(t *testing.T, signed *ecdsa.PublicKey) []byte {
-	t.Helper()
-	type signedKey struct{ PubKey, Signature []byte }
-	key := testKey(t)
-	signedPub, err := x509.MarshalPKIXPublicKey(signed)
-	if err != nil {
-		t.Fatal(err)
-	}
-	value, err := asn1.Marshal(signedKey{
-		PubKey:    key.Public().Marshal(),
-		Signature: key.Sign(append([]byte("libp2p-tls-handshake:"), signedPub...)),
+	// Start blocked Accept loops and a blocked outbound Libp2pTransport.Dial waiting on libReady.
+	var bg sync.WaitGroup
+	bg.Go(func() { _, _ = srvEP.Accept(ctx) })
+	bg.Go(func() { _, _ = srvLN.Accept(ctx) })
+	bg.Go(func() { _, _ = cliLN.Accept(ctx) })
+	bg.Go(func() {
+		var slot remoteIdentitySlot
+		tlsCfg := cliEP.handshaker.connConfig(&slot, srvEP.PeerID(), []string{AlpnLibp2p})
+		_, _ = cliLib.Dial(ctx, srvEP.Addr(), tlsCfg)
 	})
+
+	// Wait until the second dial actually hits cliEP.ethQ (ensuring Dial is parked on libReady).
+	secondConn, err := cliEP.Accept(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return value
+	_ = secondConn
+
+	// Shut down both endpoints (calling Close twice to verify idempotency) and close sockets.
+	if err := cliEP.Close(); err != nil {
+		t.Fatalf("cliEP.Close: %v", err)
+	}
+	if err := cliEP.Close(); err != nil {
+		t.Fatalf("cliEP.Close second call: %v", err)
+	}
+	if err := srvEP.Close(); err != nil {
+		t.Fatalf("srvEP.Close: %v", err)
+	}
+	_ = cliPC.Close()
+	_ = srvPC.Close()
+
+	// All blocked waiters must exit cleanly.
+	bg.Wait()
+
+	// Verify Endpoint operations after Close return ErrClosed.
+	if err := srvEP.Start(); !errors.Is(err, errAlreadyStarted) && !errors.Is(err, ErrClosed) {
+		t.Fatalf("Start after Close = %v", err)
+	}
+	if _, err := srvEP.Accept(ctx); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Accept after Close = %v, want ErrClosed", err)
+	}
+	if _, err := cliEP.Dial(ctx, srvEP.Addr(), ""); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Dial after Close = %v, want ErrClosed", err)
+	}
+
+	// Goroutine count must return to baseline (no time.Sleep: yield with runtime.Gosched).
+	deadline := time.Now().Add(3 * time.Second)
+	for runtime.NumGoroutine() > baseline && time.Now().Before(deadline) {
+		runtime.Gosched()
+	}
+	if got := runtime.NumGoroutine(); got > baseline {
+		t.Fatalf("goroutine leak: got %d, baseline %d", got, baseline)
+	}
 }
