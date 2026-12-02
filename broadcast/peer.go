@@ -1,527 +1,645 @@
 package broadcast
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
-	"maps"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	ethp2p "github.com/ethp2p/ethp2p"
-	bcastpb "github.com/ethp2p/ethp2p/broadcast/pb"
-	"github.com/ethp2p/ethp2p/frame"
+	"github.com/ethp2p/ethp2p"
 	"github.com/ethp2p/ethp2p/identity"
-	"github.com/ethp2p/ethp2p/internal/streamio"
 	"github.com/ethp2p/ethp2p/wire"
 	"github.com/quic-go/quic-go"
 )
 
 const (
-	handshakeTimeout = 10 * time.Second
-	streamQueueCap   = 64
-	// maxOpeningReads bounds concurrent opening-message reads per peer, so a
-	// peer that stalls its streams stalls only its own openers.
-	maxOpeningReads  = 8
-	chunkReadTimeout = 5 * time.Second
-	maxChunkDataSize = 1 << 20 // 1 MiB
+	headerReadTimeout = 5 * time.Second
+	enoughCooldown    = 100 * time.Millisecond
+	earlyEnoughTTL    = 2 * time.Minute
+	maxEarlyEnough    = 1024
+	maxEnoughSent     = 1024
+	maxRemoteSubs     = 1024
+	enoughQueueCap    = 64
 )
 
-// openingTimeout bounds the read of one opening message, and of the
-// PREAMBLE that follows OPEN. Mutable only in tests.
-var openingTimeout = 5 * time.Second
-
-var errChannelClosed = errors.New("channel closed")
-
-type inboundHS struct {
-	stream *quic.ReceiveStream
-	msg    *bcastpb.Bcast_Handshake
+type enoughKey struct {
+	topic TopicID
+	obj   ObjectID
 }
 
-// PeerConn holds the broadcast state for one connected remote peer.
-type PeerConn struct {
-	engine    *Engine
-	announced []ChannelID
-	id        identity.PeerID
-	handle    *ethp2p.Peer
+type controlMsg struct {
+	sub   bool
+	topic TopicID
+}
 
-	// subs is the remote's channel subscriptions, guarded by Engine.mu.
-	subs     map[ChannelID]struct{}
-	channels atomic.Pointer[map[ChannelID]*channelHandle] // CoW under Engine.mu
+type sendTask struct {
+	topic    *Topic
+	sessID   uint64
+	objID    ObjectID
+	manifest Manifest
+	evidence []byte
+	header   []byte
+	body     []byte
+	urgency  int8
+}
 
-	hsReceived atomic.Bool
-	inHS       chan inboundHS // cap 1
-	handshook  chan struct{}  // closed once onPeerReady completes
-	earlySem   chan struct{}  // bounds streams parked awaiting handshake
-	sessionSem chan struct{}  // bounds concurrent inbound session readers
+type abortCause struct {
+	outcome SendOutcome
+	code    wire.Code
+}
 
-	out outState
+func (abortCause) Error() string { return "broadcast: send aborted" }
 
-	ctx    context.Context
+type inflightEntry struct {
+	topic  TopicID
+	obj    ObjectID
 	cancel context.CancelCauseFunc
-	done   chan struct{}
-	wg     sync.WaitGroup
 }
 
-func newPeerConn(engine *Engine, bindCtx context.Context, id identity.PeerID, handle *ethp2p.Peer) *PeerConn {
-	ctx, cancelContext := context.WithCancelCause(bindCtx)
-	var stopEngineCancel func() bool
-	if engine != nil && engine.ctx != nil {
-		stopEngineCancel = context.AfterFunc(engine.ctx, func() { cancelContext(nil) })
+type peer struct {
+	engine     *Engine
+	ep         *ethp2p.Peer
+	id         identity.PeerID
+	key        PeerKey
+	ctx        context.Context
+	cancel     context.CancelFunc
+	wg         sync.WaitGroup
+	gotControl atomic.Bool
+
+	ctrlMu    sync.Mutex
+	ctrlQ     []controlMsg
+	ctrlWake  chan struct{}
+	enoughOut chan enoughKey
+
+	schedMu     sync.Mutex
+	remoteSubs  map[TopicID]struct{}
+	ready       map[TopicID]*Topic
+	readySeq    map[TopicID]uint64
+	rrCursor    map[int]int
+	earlyEnough map[enoughKey]time.Time
+	inflight    map[uint64]inflightEntry
+	nextSendID  uint64
+	outWake     chan struct{}
+}
+
+func newPeer(e *Engine, ep *ethp2p.Peer, initialSubs []TopicID) *peer {
+	ctx, cancel := context.WithCancel(e.ctx)
+	stop := context.AfterFunc(ep.Context(), cancel)
+	p := &peer{
+		engine: e, ep: ep, id: ep.ID(), key: PeerKey(ep.ConnID()),
+		ctx: ctx, cancel: func() { stop(); cancel() },
+		ctrlWake: make(chan struct{}, 1), enoughOut: make(chan enoughKey, enoughQueueCap),
+		remoteSubs: make(map[TopicID]struct{}), ready: make(map[TopicID]*Topic),
+		readySeq: make(map[TopicID]uint64), rrCursor: make(map[int]int),
+		earlyEnough: make(map[enoughKey]time.Time), inflight: make(map[uint64]inflightEntry),
+		outWake: make(chan struct{}, 1),
 	}
-	cancel := func(cause error) {
-		if stopEngineCancel != nil {
-			stopEngineCancel()
-		}
-		cancelContext(cause)
+	for _, id := range initialSubs {
+		p.ctrlQ = append(p.ctrlQ, controlMsg{sub: true, topic: id})
 	}
-	p := &PeerConn{
-		engine:     engine,
-		id:         id,
-		handle:     handle,
-		inHS:       make(chan inboundHS, 1),
-		handshook:  make(chan struct{}),
-		earlySem:   make(chan struct{}, streamQueueCap),
-		sessionSem: make(chan struct{}, streamQueueCap),
-		ctx:        ctx,
-		cancel:     cancel,
+	if len(p.ctrlQ) > 0 {
+		p.ctrlWake <- struct{}{}
 	}
-	p.out.init()
 	return p
 }
 
-func (p *PeerConn) startOn(wg *sync.WaitGroup) {
-	p.done = make(chan struct{})
-	wg.Go(p.serve)
-}
+func (p *peer) close() { p.cancel(); p.ep.Stop() }
 
-// Close cancels the peer connection binding and waits for its goroutines to
-// exit (if started).
-func (p *PeerConn) Close() {
-	p.cancel(nil)
-	if p.done != nil {
-		<-p.done
+func (p *peer) run() {
+	p.wg.Go(p.controlLoop)
+	p.wg.Go(p.readStreams)
+	p.wg.Go(p.readDatagrams)
+	p.wg.Go(p.outboundLoop)
+	p.wg.Wait()
+
+	p.cancelInflight(func(inflightEntry) bool { return true }, SendFailed, wire.Closing)
+	for _, t := range p.engine.removePeer(p.key) {
+		t.post(func() { t.onPeerLeave(p.key) })
 	}
 }
 
-func (p *PeerConn) setChannelLocked(id ChannelID, h *channelHandle) {
-	old := p.channels.Load()
-	var next map[ChannelID]*channelHandle
-	if old != nil {
-		next = maps.Clone(*old)
-	} else {
-		next = make(map[ChannelID]*channelHandle)
-	}
-	if h == nil {
-		delete(next, id)
-	} else {
-		next[id] = h
-	}
-	p.channels.Store(&next)
+func (p *peer) sendControl(sub bool, topic TopicID) {
+	p.ctrlMu.Lock()
+	p.ctrlQ = append(p.ctrlQ, controlMsg{sub: sub, topic: topic})
+	p.ctrlMu.Unlock()
+	signalNonBlocking(p.ctrlWake)
 }
 
-func (p *PeerConn) lookupChannel(id ChannelID) *channelHandle {
-	m := p.channels.Load()
-	if m == nil {
-		return nil
+func (p *peer) sendEnough(topic TopicID, obj ObjectID) {
+	select {
+	case p.enoughOut <- enoughKey{topic: topic, obj: obj}:
+	default:
 	}
-	return (*m)[id]
 }
 
-func (p *PeerConn) exitCause() error {
-	cause := context.Cause(p.ctx)
-	if errors.Is(cause, context.Canceled) {
-		return nil
-	}
-	return cause
+func (p *peer) isRemoteSubscribed(topic TopicID) bool {
+	p.schedMu.Lock()
+	defer p.schedMu.Unlock()
+	_, ok := p.remoteSubs[topic]
+	return ok
 }
 
-func (p *PeerConn) serve() {
-	hsCtx, hsCancel := context.WithTimeout(p.ctx, handshakeTimeout)
-	var (
-		ctrlIn  *quic.ReceiveStream
-		ctrlOut *quic.SendStream
-		outErr  error
-		hsOutCh = make(chan struct{})
-	)
+func (p *peer) hasEarlyEnough(topic TopicID, obj ObjectID) bool {
+	p.schedMu.Lock()
+	defer p.schedMu.Unlock()
+	key := enoughKey{topic: topic, obj: obj}
+	ts, ok := p.earlyEnough[key]
+	if ok && time.Since(ts) > earlyEnoughTTL {
+		delete(p.earlyEnough, key)
+		return false
+	}
+	return ok
+}
 
-	defer func() {
-		p.cancel(nil)
-		hsCancel()
-		p.out.close()
-		p.wg.Wait()
+func (p *peer) notifyTopicReady(t *Topic) {
+	p.schedMu.Lock()
+	if _, sub := p.remoteSubs[t.id]; sub {
+		p.ready[t.id] = t
+		p.readySeq[t.id]++
+	}
+	p.schedMu.Unlock()
+	signalNonBlocking(p.outWake)
+}
 
-		code := streamFailureCode(p.ctx.Err())
-		select {
-		case in := <-p.inHS:
-			ethp2p.CancelRead(in.stream, code)
-		default:
-		}
-		if ctrlIn != nil {
-			ethp2p.CancelRead(ctrlIn, code)
-		}
-		if ctrlOut != nil {
-			ethp2p.CancelWrite(ctrlOut, code)
-		}
-		if p.handle != nil {
-			p.handle.Close(wire.Unspecified)
-		}
-		if p.engine != nil {
-			p.engine.onPeerGone(p, p.exitCause())
-		}
-		close(p.done)
-	}()
+func (p *peer) cancelObject(topic TopicID, obj ObjectID, reason SendOutcome, code wire.Code) {
+	p.cancelInflight(func(e inflightEntry) bool { return e.topic == topic && e.obj == obj }, reason, code)
+}
 
-	if p.ctx.Err() != nil {
+func (p *peer) cancelTopic(topic TopicID) {
+	p.schedMu.Lock()
+	delete(p.ready, topic)
+	p.schedMu.Unlock()
+	p.cancelInflight(func(e inflightEntry) bool { return e.topic == topic }, SendCancelled, wire.Closing)
+}
+
+func (p *peer) cancelInflight(match func(inflightEntry) bool, reason SendOutcome, code wire.Code) {
+	p.schedMu.Lock()
+	var cancels []context.CancelCauseFunc
+	for _, e := range p.inflight {
+		if match(e) {
+			cancels = append(cancels, e.cancel)
+		}
+	}
+	p.schedMu.Unlock()
+	cause := abortCause{outcome: reason, code: code}
+	for _, fn := range cancels {
+		fn(cause)
+	}
+}
+
+func (p *peer) controlLoop() {
+	s, err := p.ep.OpenUniStream(p.ctx)
+	if err != nil {
+		p.cancel()
 		return
 	}
+	s.SetPriority(0, false)
+	stop := context.AfterFunc(p.ctx, func() { s.CancelWrite(quicCode(wire.Closing)) })
+	defer stop()
 
-	p.wg.Go(p.runInboundAccept)
-	p.wg.Go(func() {
-		ctrlOut, outErr = p.writeHandshake(hsCtx)
-		close(hsOutCh)
-	})
-
-	var remote []ChannelID
-	inDone, outDone := false, false
-	for !inDone || !outDone {
-		var inCh <-chan inboundHS
-		if !inDone {
-			inCh = p.inHS
+	if _, err := s.Write(wire.AppendHeader(nil, wireKindControl)); err != nil {
+		p.cancel()
+		return
+	}
+	enoughSent := make(map[enoughKey]time.Time)
+	flush := func() bool {
+		for {
+			p.ctrlMu.Lock()
+			batch := p.ctrlQ
+			p.ctrlQ = nil
+			p.ctrlMu.Unlock()
+			if len(batch) == 0 {
+				return true
+			}
+			var buf []byte
+			for _, msg := range batch {
+				buf = appendControlFrame(buf, msg.sub, msg.topic)
+			}
+			if _, err := s.Write(buf); err != nil {
+				return false
+			}
 		}
-		var outCh <-chan struct{}
-		if !outDone {
-			outCh = hsOutCh
-		}
+	}
+	if !flush() {
+		p.cancel()
+		return
+	}
+	for {
 		select {
 		case <-p.ctx.Done():
 			return
-		case <-hsCtx.Done():
-			p.cancel(fmt.Errorf("broadcast handshake: %w", context.DeadlineExceeded))
-			return
-		case in := <-inCh:
-			inDone = true
-			ctrlIn = in.stream
-			remote = make([]ChannelID, len(in.msg.Channels))
-			for i, ch := range in.msg.Channels {
-				remote[i] = ChannelID(ch)
+		case <-p.ctrlWake:
+			if !flush() {
+				p.cancel()
+				return
 			}
-		case <-outCh:
-			outDone = true
-			if outErr != nil {
-				p.cancel(fmt.Errorf("broadcast handshake: %w", outErr))
+		case k := <-p.enoughOut:
+			if p.ep.MaxDatagramSize() == 0 {
+				continue
+			}
+			now := time.Now()
+			if last, ok := enoughSent[k]; ok && now.Sub(last) < enoughCooldown {
+				continue
+			}
+			evictOldest(enoughSent, maxEnoughSent, enoughCooldown, now)
+			enoughSent[k] = now
+			_ = p.ep.SendDatagram(appendEnoughDatagram(nil, k.topic, k.obj))
+		}
+	}
+}
+
+func (p *peer) readDatagrams() {
+	for {
+		raw, err := p.ep.ReceiveDatagram(p.ctx)
+		if err != nil {
+			return
+		}
+		topicID, objID, ok := decodeEnoughDatagram(raw)
+		if !ok {
+			continue
+		}
+		now := time.Now()
+		p.schedMu.Lock()
+		evictOldest(p.earlyEnough, maxEarlyEnough, earlyEnoughTTL, now)
+		p.earlyEnough[enoughKey{topic: topicID, obj: objID}] = now
+		p.schedMu.Unlock()
+
+		p.cancelObject(topicID, objID, SendRemoteRedundant, Redundant)
+		if t := p.engine.topic(topicID); t != nil {
+			t.post(func() {
+				if sess := t.sessions[objID]; sess != nil {
+					sess.peerDone[p.key] = true
+				}
+			})
+		}
+	}
+}
+
+func (p *peer) readStreams() {
+	defer p.cancel()
+	for {
+		s, err := p.ep.AcceptUniStream(p.ctx)
+		if err != nil {
+			return
+		}
+		stop := context.AfterFunc(p.ctx, func() { s.CancelRead(quicCode(wire.Closing)) })
+		_ = s.SetReadDeadline(time.Now().Add(headerReadTimeout))
+		kind, err := wire.ReadHeader(s)
+		if err != nil {
+			stop()
+			s.CancelRead(quicCode(wire.BadHeader))
+			continue
+		}
+		switch kind {
+		case wireKindControl:
+			if !p.gotControl.CompareAndSwap(false, true) {
+				stop()
+				s.CancelRead(quicCode(wire.ControlViolation))
+				continue
+			}
+			_ = s.SetReadDeadline(time.Time{})
+			p.wg.Go(func() { defer stop(); p.readControl(s) })
+		case wireKindObject, wireKindShard:
+			select {
+			case p.engine.verifySem <- struct{}{}:
+				p.wg.Go(func() {
+					defer func() { <-p.engine.verifySem; stop() }()
+					p.handleInboundPiece(kind, s)
+				})
+			case <-p.ctx.Done():
+				stop()
+				s.CancelRead(quicCode(wire.Closing))
+				return
+			}
+		default:
+			stop()
+			s.CancelRead(quicCode(wire.BadHeader))
+		}
+	}
+}
+
+func (p *peer) readControl(s *quic.ReceiveStream) {
+	for {
+		sub, topicID, err := readControlFrame(s)
+		if err != nil {
+			if !errors.Is(err, io.EOF) && p.ctx.Err() == nil {
+				s.CancelRead(quicCode(wire.ControlViolation))
+			}
+			return
+		}
+		if sub {
+			p.schedMu.Lock()
+			if len(p.remoteSubs) < maxRemoteSubs {
+				p.remoteSubs[topicID] = struct{}{}
+			}
+			p.schedMu.Unlock()
+			if t := p.engine.topic(topicID); t != nil {
+				t.post(func() { t.onPeerJoin(p) })
+			}
+		} else {
+			p.schedMu.Lock()
+			delete(p.remoteSubs, topicID)
+			p.schedMu.Unlock()
+			p.cancelTopic(topicID)
+			if t := p.engine.topic(topicID); t != nil {
+				t.post(func() { t.onPeerLeave(p.key) })
+			}
+		}
+	}
+}
+
+func (p *peer) handleInboundPiece(kind wire.Protocol, s *quic.ReceiveStream) {
+	head, err := readPieceHead(s, kind, p.engine.limits.MaxObjectSize)
+	if err != nil {
+		s.CancelRead(quicCode(wire.Refused))
+		if t := p.engine.topic(head.topic); t != nil {
+			t.emitFault(p.id, head.manifest.ObjectID, FaultMalformedWire, err)
+		}
+		return
+	}
+	_ = s.SetReadDeadline(time.Time{})
+
+	t := p.engine.topic(head.topic)
+	if t == nil {
+		s.CancelRead(quicCode(NotInterested))
+		return
+	}
+	fail := func(code wire.Code, fk FaultKind, ferr error) {
+		s.CancelRead(quicCode(code))
+		if fk != 0 {
+			t.emitFault(p.id, head.manifest.ObjectID, fk, ferr)
+		}
+	}
+	if head.manifest.SchemeID != t.cfg.Scheme.ID() {
+		fail(wire.Refused, FaultMalformedWire, fmt.Errorf("broadcast: scheme ID %d != %d", head.manifest.SchemeID, t.cfg.Scheme.ID()))
+		return
+	}
+
+	var sessID uint64
+	var verifier Session
+	for {
+		var chk inboundCheck
+		if !t.call(p.ctx, func() { chk = t.checkInbound(p, head.manifest, head.pieceHeader) }) {
+			fail(NotInterested, 0, nil)
+			return
+		}
+		switch chk.action {
+		case inActionReject:
+			fail(chk.code, 0, nil)
+			return
+		case inActionFault:
+			fail(chk.code, chk.faultKind, chk.err)
+			return
+		case inActionWaitAdmit:
+			select {
+			case <-chk.waitCh:
+				continue
+			case <-p.ctx.Done():
+				fail(wire.Closing, 0, nil)
+				return
+			case <-t.done:
+				fail(NotInterested, 0, nil)
+				return
+			}
+		case inActionAccept:
+			sessID, verifier = chk.sessID, chk.verifier
+		case inActionAdmit:
+			var ok bool
+			if sessID, verifier, ok = p.runAdmit(t, s, head, chk.admitToken); !ok {
 				return
 			}
 		}
+		break
 	}
-	hsCancel()
 
-	if p.engine != nil && !p.engine.onPeerReady(p, remote) {
+	limit := min(int64(p.engine.limits.MaxObjectSize), int64(head.manifest.ObjectLength)+maxShardBodySlack)
+	if kind == wireKindObject {
+		limit = int64(head.manifest.ObjectLength)
+	}
+	body, err := readBounded(s, limit)
+	if err == nil && kind == wireKindObject && int64(len(body)) != limit {
+		err = fmt.Errorf("%w: object length %d != %d", errMalformedWire, len(body), limit)
+	}
+	if err != nil {
+		if errors.Is(err, errBodyTooLarge) || errors.Is(err, errMalformedWire) {
+			fail(wire.Refused, FaultMalformedWire, err)
+		}
 		return
 	}
-	close(p.handshook)
-
-	// Transfer control stream ownership to reader/writer goroutines.
-	in, out := ctrlIn, ctrlOut
-	ctrlIn, ctrlOut = nil, nil
-	p.wg.Go(func() { p.runCtrlReader(in) })
-	p.wg.Go(func() { p.runCtrlWriter(out) })
-	p.wg.Go(p.runChunkWriter)
-
-	<-p.ctx.Done()
-}
-
-// writeHandshake opens the outbound control stream and sends HANDSHAKE
-// concurrently with inbound HANDSHAKE reception so large channel lists never
-// deadlock against QUIC stream flow control.
-func (p *PeerConn) writeHandshake(hsCtx context.Context) (*quic.SendStream, error) {
-	channelStrings := make([]string, len(p.announced))
-	for i, ch := range p.announced {
-		channelStrings[i] = string(ch)
-	}
-	hsMsg := &bcastpb.Bcast_Handshake{Channels: channelStrings}
-
-	out, err := p.handle.OpenUniStream(hsCtx)
+	piece, err := verifier.Verify(head.pieceHeader, body)
 	if err != nil {
-		return nil, err
-	}
-	err = streamio.Do(hsCtx, 0, out.SetWriteDeadline, func(cause error) {
-		ethp2p.CancelWrite(out, streamFailureCode(cause))
-	}, func() error {
-		return writeFrame(out, handshakeFrame, hsMsg)
-	})
-	if err != nil {
-		if hsCtx.Err() == nil {
-			ethp2p.CancelWrite(out, streamFailureCode(err))
+		t.emitFault(p.id, head.manifest.ObjectID, FaultBadPieceProof, err)
+		if p.engine.obs != nil {
+			p.engine.obs.OnPieceRecv(t.id, head.manifest.ObjectID, p.id, VerdictInvalid, len(body))
 		}
-		return nil, err
+		return
 	}
-	return out, nil
+	t.post(func() { t.onPieceVerified(sessID, head.manifest.ObjectID, p.key, p.id, piece, len(body)) })
 }
 
-func (p *PeerConn) runInboundAccept() {
-	openSem := make(chan struct{}, maxOpeningReads)
+func (p *peer) runAdmit(t *Topic, s *quic.ReceiveStream, head inboundHead, token uint64) (uint64, Session, bool) {
+	abort := func(err error, code wire.Code, fk FaultKind) {
+		t.call(context.Background(), func() {
+			t.finishAdmit(head, token, nil, time.Time{}, err)
+		})
+		s.CancelRead(quicCode(code))
+		if fk != 0 {
+			t.emitFault(p.id, head.manifest.ObjectID, fk, err)
+		}
+	}
+
+	schemeSess, err := t.cfg.Scheme.Open(head.manifest)
+	if err != nil {
+		abort(err, wire.Refused, FaultMalformedWire)
+		return 0, nil, false
+	}
+
+	serveUntil := time.Now().Add(defaultServeTTL)
+	if t.cfg.Admit != nil {
+		admitCtx, cleanup := joinContext(p.ctx, t.ctx)
+		offer := Offer{
+			From: p.id, ID: head.manifest.ObjectID, Size: head.manifest.ObjectLength,
+			Commitment: head.manifest.Commitment, Evidence: bytes.Clone(head.evidence),
+		}
+		su, aerr := t.cfg.Admit(admitCtx, offer)
+		cleanup()
+		if aerr != nil {
+			switch {
+			case isInvalidErr(aerr):
+				abort(aerr, wire.Refused, FaultBadOffer)
+			case errors.Is(aerr, ErrNotWanted):
+				abort(aerr, NotInterested, 0)
+			default:
+				abort(aerr, wire.Refused, 0)
+			}
+			return 0, nil, false
+		}
+		if !su.IsZero() {
+			serveUntil = su
+		}
+	}
+
+	var sessID uint64
+	var wants bool
+	var code wire.Code
+	if !t.call(context.Background(), func() {
+		sessID, wants, code = t.finishAdmit(head, token, schemeSess, serveUntil, nil)
+	}) || !wants {
+		s.CancelRead(quicCode(cmp.Or(code, NotInterested)))
+		return 0, nil, false
+	}
+	return sessID, schemeSess, true
+}
+
+func (p *peer) hasReady() bool {
+	p.schedMu.Lock()
+	defer p.schedMu.Unlock()
+	return len(p.ready) > 0
+}
+
+func (p *peer) outboundLoop() {
+	sem := make(chan struct{}, p.engine.limits.MaxOutboundPerPeer)
 	for {
+		if !p.hasReady() {
+			select {
+			case <-p.outWake:
+				continue
+			case <-p.ctx.Done():
+				return
+			}
+		}
 		select {
-		case openSem <- struct{}{}:
+		case sem <- struct{}{}:
 		case <-p.ctx.Done():
 			return
 		}
-		s, err := p.handle.AcceptUniStream(p.ctx)
-		if err != nil {
-			<-openSem
-			return
+		t, seq := p.pickReadyTopic()
+		if t == nil {
+			<-sem
+			continue
+		}
+		task, ok := t.pullNext(p.ctx, p.key)
+		if !ok {
+			<-sem
+			p.schedMu.Lock()
+			if p.readySeq[t.id] == seq {
+				delete(p.ready, t.id)
+			}
+			p.schedMu.Unlock()
+			continue
 		}
 		p.wg.Go(func() {
-			p.openWithRelease(s, func() { <-openSem })
+			defer func() { <-sem; signalNonBlocking(p.outWake) }()
+			p.sendPiece(task)
 		})
 	}
 }
 
-func (p *PeerConn) openWithRelease(s *quic.ReceiveStream, release func()) {
-	releaseOnce := func() {
-		if release != nil {
-			release()
-			release = nil
+func (p *peer) pickReadyTopic() (*Topic, uint64) {
+	p.schedMu.Lock()
+	defer p.schedMu.Unlock()
+	var bestPrio int
+	var cands []*Topic
+	for id, t := range p.ready {
+		if _, sub := p.remoteSubs[id]; !sub {
+			delete(p.ready, id)
+			continue
+		}
+		switch {
+		case len(cands) == 0 || t.cfg.Priority > bestPrio:
+			bestPrio, cands = t.cfg.Priority, append(cands[:0], t)
+		case t.cfg.Priority == bestPrio:
+			cands = append(cands, t)
 		}
 	}
-	defer releaseOnce()
-
-	var (
-		typ  frame.Type
-		data []byte
-	)
-	err := streamio.Do(p.ctx, openingTimeout, s.SetReadDeadline, func(cause error) {
-		ethp2p.CancelRead(s, streamFailureCode(cause))
-	}, func() error {
-		var readErr error
-		typ, data, readErr = frame.ReadLimit(s, openingLimit)
-		return readErr
-	})
-	if p.ctx.Err() != nil {
-		return
+	if len(cands) == 0 {
+		return nil, 0
 	}
-	if err != nil {
-		if isPeerFault(err) {
-			p.violate(s, fmt.Errorf("opening message: %w", err))
-			return
-		}
-		ethp2p.CancelRead(s, streamCancellationCode(err))
-		return
-	}
-
-	switch typ {
-	case handshakeFrame:
-		msg := new(bcastpb.Bcast_Handshake)
-		if err := unmarshalFrame(data, msg); err != nil {
-			p.violate(s, err)
-			return
-		}
-		releaseOnce()
-		if !p.hsReceived.CompareAndSwap(false, true) {
-			p.violate(s, errors.New("second HANDSHAKE"))
-			return
-		}
-		select {
-		case p.inHS <- inboundHS{stream: s, msg: msg}:
-		case <-p.ctx.Done():
-			ethp2p.CancelRead(s, streamFailureCode(p.ctx.Err()))
-		}
-	case openFrame:
-		msg := new(bcastpb.Sess_Open)
-		if err := unmarshalFrame(data, msg); err != nil {
-			p.violate(s, err)
-			return
-		}
-		releaseOnce()
-		p.dispatchOpening(s, msg, nil)
-	case headerFrame:
-		msg := new(bcastpb.Chunk_Header)
-		if err := unmarshalFrame(data, msg); err != nil {
-			p.violate(s, err)
-			return
-		}
-		releaseOnce()
-		p.dispatchOpening(s, nil, msg)
-	default:
-		p.violate(s, fmt.Errorf("frame type %d cannot open a stream", typ))
-	}
+	slices.SortFunc(cands, func(a, b *Topic) int { return cmp.Compare(a.id, b.id) })
+	idx := p.rrCursor[bestPrio] % len(cands)
+	p.rrCursor[bestPrio] = idx + 1
+	return cands[idx], p.readySeq[cands[idx].id]
 }
 
-func (p *PeerConn) dispatchOpening(s *quic.ReceiveStream, openMsg *bcastpb.Sess_Open, hdrMsg *bcastpb.Chunk_Header) {
-	select {
-	case <-p.handshook:
-	default:
-		select {
-		case p.earlySem <- struct{}{}:
-		default:
-			ethp2p.CancelRead(s, wire.Unspecified)
-			return
-		}
-		select {
-		case <-p.handshook:
-			<-p.earlySem
-		case <-p.ctx.Done():
-			<-p.earlySem
-			ethp2p.CancelRead(s, streamFailureCode(p.ctx.Err()))
-			return
-		}
-	}
-
-	if openMsg != nil {
-		select {
-		case p.sessionSem <- struct{}{}:
-		default:
-			ethp2p.CancelRead(s, wire.Unspecified)
-			return
-		}
-		defer func() { <-p.sessionSem }()
-		p.runInboundSession(s, openMsg)
+func (p *peer) sendPiece(task sendTask) {
+	if p.hasEarlyEnough(task.topic.id, task.objID) {
+		task.topic.post(func() {
+			task.topic.onSendDone(task.sessID, task.objID, p.key, p.id, task.header, SendResult{Outcome: SendRemoteRedundant})
+		})
 		return
 	}
+	sendCtx, cancel := context.WithCancelCause(p.ctx)
+	defer cancel(nil)
 
-	ch := p.lookupChannel(ChannelID(hdrMsg.Channel))
-	if ch == nil {
-		ethp2p.CancelRead(s, wire.Refused)
-		return
-	}
-	p.routeChunk(ch, s, hdrMsg)
-}
-
-func (p *PeerConn) violate(s *quic.ReceiveStream, err error) {
-	ethp2p.CancelRead(s, wire.Refused)
-	p.cancel(peerViolation(err))
-}
-
-func peerViolation(err error) error { return fmt.Errorf("%w: %w", ErrPeerViolation, err) }
-
-// runInboundSession reads a session stream after its OPEN: a PREAMBLE frame,
-// then UPDATE frames. FIN means the peer disposed its session; a reset with
-// Reconstructed means it reconstructed the object.
-func (p *PeerConn) runInboundSession(s *quic.ReceiveStream, so *bcastpb.Sess_Open) {
-	preamble := new(bcastpb.Sess_Preamble)
-	err := streamio.Do(p.ctx, openingTimeout, s.SetReadDeadline, func(cause error) {
-		ethp2p.CancelRead(s, streamFailureCode(cause))
-	}, func() error {
-		return readFrame(s, preambleFrame, preamble)
-	})
-	if p.ctx.Err() != nil {
-		return
-	}
-	if err != nil {
-		ethp2p.CancelRead(s, streamCancellationCode(err))
-		return
-	}
-
-	channelID := ChannelID(so.Channel)
-	messageID := MessageID(so.ObjectId)
-
-	if p.engine != nil && p.engine.config.Observer != nil {
-		p.engine.config.Observer.OnPreambleOpened(p.id, channelID, messageID)
-	}
-
-	ch := p.lookupChannel(channelID)
-	if ch == nil {
-		if p.ctx.Err() != nil {
-			ethp2p.CancelRead(s, streamFailureCode(p.ctx.Err()))
-		} else {
-			ethp2p.CancelRead(s, wire.Refused)
-		}
-		return
-	}
-
-	select {
-	case ch.inbox <- channelSessionOpen{
-		peerID:   p.id,
-		msg:      so,
-		preamble: preamble.Data,
-	}:
-	case <-ch.ctx.Done():
-		ethp2p.CancelRead(s, wire.Unspecified)
-		return
-	case <-p.ctx.Done():
-		ethp2p.CancelRead(s, streamFailureCode(p.ctx.Err()))
-		return
-	}
-
-	reconstructed := false
+	p.schedMu.Lock()
+	p.nextSendID++
+	id := p.nextSendID
+	p.inflight[id] = inflightEntry{topic: task.topic.id, obj: task.objID, cancel: cancel}
+	p.schedMu.Unlock()
 	defer func() {
-		if reconstructed {
-			return
-		}
-		select {
-		case ch.inbox <- channelPeerSessionEnded{messageID: messageID, peerID: p.id, peer: p}:
-		case <-ch.ctx.Done():
-		case <-p.ctx.Done():
-		}
+		p.schedMu.Lock()
+		delete(p.inflight, id)
+		p.schedMu.Unlock()
 	}()
 
-	uCtx, uCleanup := joinContext(p.ctx, ch.ctx, errChannelClosed)
-	defer uCleanup()
-	onCancel := func(cause error) {
-		if errors.Is(cause, errChannelClosed) {
-			ethp2p.CancelRead(s, wire.Unspecified)
-			return
-		}
-		ethp2p.CancelRead(s, streamFailureCode(cause))
-	}
-
-	for {
-		ru := new(bcastpb.Sess_Update)
-		err := streamio.Do(uCtx, 0, s.SetReadDeadline, onCancel, func() error {
-			return readFrame(s, updateFrame, ru)
-		})
-		if uCtx.Err() != nil {
-			return
-		}
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				return
-			}
-			if code, ok := ethp2p.ResetCode(err); ok {
-				if code == Reconstructed {
-					reconstructed = true
-					select {
-					case ch.inbox <- channelPeerReconstructed{messageID: messageID, peerID: p.id}:
-					case <-ch.ctx.Done():
-					case <-p.ctx.Done():
-					}
-				}
-				return
-			}
-			ethp2p.CancelRead(s, streamCancellationCode(err))
-			return
-		}
-		select {
-		case ch.inbox <- channelRoutingUpdate{peerID: p.id, messageID: messageID, msg: ru}:
-		case <-ch.ctx.Done():
-			ethp2p.CancelRead(s, wire.Unspecified)
-			return
-		case <-p.ctx.Done():
-			ethp2p.CancelRead(s, streamFailureCode(p.ctx.Err()))
-			return
-		}
-	}
+	res := p.writePieceStream(sendCtx, task)
+	task.topic.post(func() {
+		task.topic.onSendDone(task.sessID, task.objID, p.key, p.id, task.header, res)
+	})
 }
 
-// routeChunk hands a chunk stream, positioned after its HEADER, to its channel.
-func (p *PeerConn) routeChunk(ch *channelHandle, s *quic.ReceiveStream, header *bcastpb.Chunk_Header) {
-	if ch == nil {
-		ethp2p.CancelRead(s, wire.Refused)
-		return
-	}
-	select {
-	case ch.inbox <- channelChunkStream{peerID: p.id, frame: header, stream: s}:
-		// Channel.drainInbox starts only after ch.ctx ends, so a send it
-		// missed is visible here.
-		if ch.ctx.Err() != nil {
-			ethp2p.CancelRead(s, wire.Unspecified)
+func (p *peer) writePieceStream(sendCtx context.Context, task sendTask) SendResult {
+	s, err := p.ep.OpenUniStream(sendCtx)
+	if err != nil {
+		if ae, ok := errors.AsType[abortCause](context.Cause(sendCtx)); ok {
+			return SendResult{Outcome: ae.outcome}
 		}
-	case <-ch.ctx.Done():
-		ethp2p.CancelRead(s, wire.Unspecified)
-	case <-p.ctx.Done():
-		ethp2p.CancelRead(s, streamFailureCode(p.ctx.Err()))
+		return SendResult{Outcome: SendFailed}
 	}
+	stop := context.AfterFunc(sendCtx, func() {
+		code := wire.Closing
+		if ae, ok := errors.AsType[abortCause](context.Cause(sendCtx)); ok {
+			code = ae.code
+		}
+		s.CancelWrite(quicCode(code))
+	})
+	defer stop()
+
+	// Non-incremental RFC 9218 stream priority avoids shard interleaving across outbound workers.
+	s.SetPriority(task.urgency, false)
+	head := appendPieceStreamHead(nil, task.topic.id, task.manifest, task.evidence, task.header, task.body)
+
+	var written int
+	if sendCtx.Err() != nil {
+		err = sendCtx.Err()
+	} else if _, err = s.Write(head); err == nil {
+		if len(task.body) > 0 {
+			written, err = s.Write(task.body)
+		}
+		if err == nil {
+			err = s.Close()
+		}
+	}
+	if err == nil {
+		return SendResult{Outcome: SendWritten, PayloadBytes: written}
+	}
+	if ae, ok := errors.AsType[abortCause](context.Cause(sendCtx)); ok {
+		return SendResult{Outcome: ae.outcome, PayloadBytes: written}
+	}
+	if se, ok := errors.AsType[*quic.StreamError](err); ok && se.Remote {
+		switch wire.ParseCode(uint64(se.ErrorCode)) {
+		case Redundant:
+			return SendResult{Outcome: SendRemoteRedundant, PayloadBytes: written}
+		case NotInterested:
+			return SendResult{Outcome: SendCancelled, PayloadBytes: written}
+		}
+	}
+	s.CancelWrite(quicCode(wire.Closing))
+	return SendResult{Outcome: SendFailed, PayloadBytes: written}
 }

@@ -1,67 +1,150 @@
 package broadcast
 
 import (
+	"errors"
+	"sync"
+
 	"github.com/ethp2p/ethp2p/identity"
 )
 
-// SessionRole distinguishes origin sessions (the publisher) from relay
-// sessions (nodes forwarding chunks they received from others).
-type SessionRole uint8
+// FaultKind classifies an attributable peer fault reported via [TopicConfig.OnFault].
+type FaultKind uint8
 
 const (
-	SessionRoleOrigin SessionRole = iota
-	SessionRoleRelay
+	// FaultBadOffer indicates TopicConfig.Admit rejected an offer wrapped with [Invalid].
+	FaultBadOffer FaultKind = iota + 1
+	// FaultBadPieceProof indicates Session.Verify or Session.Add rejected a piece.
+	FaultBadPieceProof
+	// FaultMalformedWire indicates malformed wire framing, invalid bounds, or scheme mismatch.
+	FaultMalformedWire
+	// FaultInvalidObject indicates a single-source object failed decode or Delivery.Reject.
+	FaultInvalidObject
 )
 
-// Observer is the observer interface for broadcast system events.
-// Strategy-specific typed observations (e.g. chunk indices, generations)
-// are handled by strategy-internal observers.
-// Callbacks run inline on engine, channel or peer goroutines. They must return
-// promptly and must not wait for work on those goroutines (including reentrant
-// synchronous broadcast calls), or they can prevent inboxes from draining.
-type Observer interface {
-	OnChannelAttached(channelID ChannelID, err error)
-	OnChannelDropped(channelID ChannelID)
-
-	OnPeerHandshook(peerID identity.PeerID, channels []ChannelID)
-	OnPeerSubscribed(peerID identity.PeerID, channelID ChannelID)
-	OnPeerUnsubscribed(peerID identity.PeerID, channelID ChannelID)
-	// OnPeerGone reports the end of a binding and its cause: nil when the
-	// binding ended without one (PeerDown, a local close), else the handshake
-	// error or an error wrapping ErrPeerViolation. It fires for every binding
-	// that ends while the engine runs, including one whose handshake never
-	// completed, so it can arrive without OnPeerHandshook. Bindings ended by
-	// Engine.Close are not reported: the engine actor has stopped.
-	OnPeerGone(peerID identity.PeerID, err error)
-
-	OnSessionStarted(channelID ChannelID, messageID MessageID, role SessionRole)
-	OnSessionDecoded(channelID ChannelID, messageID MessageID)
-	OnSessionDisposed(channelID ChannelID, messageID MessageID, reason string)
-
-	OnChunkSent(peer identity.PeerID, channelID ChannelID, messageID MessageID, bytesSent int)
-	OnChunkRcvd(peer identity.PeerID, channelID ChannelID, messageID MessageID, verdict Verdict)
-	OnChunkError(err ChunkProcessError)
-
-	OnRoutingUpdate(peer identity.PeerID, channelID ChannelID, messageID MessageID)
-	OnPreambleOpened(peer identity.PeerID, channelID ChannelID, messageID MessageID)
-	OnStrategyProgress(channelID ChannelID, messageID MessageID, chunksHave, chunksNeed int)
+// Fault describes a misbehaving peer event delivered asynchronously to [TopicConfig.OnFault].
+type Fault struct {
+	Peer   identity.PeerID
+	Topic  TopicID
+	Object ObjectID
+	Kind   FaultKind
+	Err    error
 }
 
-// NoOpObserver is a no-op implementation of Observer.
-type NoOpObserver struct{}
+type invalidError struct{ err error }
 
-func (NoOpObserver) OnChannelAttached(ChannelID, error)                         {}
-func (NoOpObserver) OnChannelDropped(ChannelID)                                 {}
-func (NoOpObserver) OnPeerHandshook(identity.PeerID, []ChannelID)               {}
-func (NoOpObserver) OnPeerSubscribed(identity.PeerID, ChannelID)                {}
-func (NoOpObserver) OnPeerUnsubscribed(identity.PeerID, ChannelID)              {}
-func (NoOpObserver) OnPeerGone(identity.PeerID, error)                          {}
-func (NoOpObserver) OnSessionStarted(ChannelID, MessageID, SessionRole)         {}
-func (NoOpObserver) OnSessionDecoded(ChannelID, MessageID)                      {}
-func (NoOpObserver) OnSessionDisposed(ChannelID, MessageID, string)             {}
-func (NoOpObserver) OnChunkSent(identity.PeerID, ChannelID, MessageID, int)     {}
-func (NoOpObserver) OnChunkRcvd(identity.PeerID, ChannelID, MessageID, Verdict) {}
-func (NoOpObserver) OnChunkError(ChunkProcessError)                             {}
-func (NoOpObserver) OnRoutingUpdate(identity.PeerID, ChannelID, MessageID)      {}
-func (NoOpObserver) OnPreambleOpened(identity.PeerID, ChannelID, MessageID)     {}
-func (NoOpObserver) OnStrategyProgress(ChannelID, MessageID, int, int)          {}
+func (e *invalidError) Error() string { return e.err.Error() }
+func (e *invalidError) Unwrap() error { return e.err }
+
+// Invalid wraps a [TopicConfig.Admit] error to signal a peer fault for Offer.From.
+func Invalid(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &invalidError{err: err}
+}
+
+func isInvalidErr(err error) bool {
+	_, ok := errors.AsType[*invalidError](err)
+	return ok
+}
+
+// TopicStats is a point-in-time snapshot of one [Topic]'s counters and gauges.
+type TopicStats struct {
+	Peers                int
+	ActiveSessions       int
+	PendingDeliveries    int
+	PendingBytes         int
+	UnresolvedDeliveries int
+	Published            uint64
+	Delivered            uint64
+	RefusedOverloaded    uint64
+	ExpiredUnresolved    uint64
+	PayloadBytesSent     uint64
+	PayloadBytesRecv     uint64
+	WastedBytesSent      uint64
+}
+
+// Observer receives non-blocking telemetry callbacks across an [Engine].
+type Observer interface {
+	OnPublish(topic TopicID, id ObjectID, size int)
+	OnPieceRecv(topic TopicID, id ObjectID, from identity.PeerID, verdict Verdict, bytes int)
+	OnPieceSent(topic TopicID, id ObjectID, to identity.PeerID, outcome SendOutcome, bytes int)
+	OnDecoded(topic TopicID, id ObjectID, size int)
+}
+
+const maxQueuedFaults = 4096
+
+type faultDispatcher struct {
+	fn     func(Fault)
+	mu     sync.Mutex
+	queue  []Fault
+	closed bool
+	wake   chan struct{}
+}
+
+func newFaultDispatcher(fn func(Fault), wg *sync.WaitGroup) *faultDispatcher {
+	if fn == nil {
+		return nil
+	}
+	d := &faultDispatcher{fn: fn, wake: make(chan struct{}, 1)}
+	wg.Go(d.run)
+	return d
+}
+
+func (d *faultDispatcher) emit(f Fault) {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	if !d.closed && len(d.queue) < maxQueuedFaults {
+		d.queue = append(d.queue, f)
+	}
+	d.mu.Unlock()
+	signalNonBlocking(d.wake)
+}
+
+func (d *faultDispatcher) close() {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	d.closed, d.queue = true, nil
+	d.mu.Unlock()
+	signalNonBlocking(d.wake)
+}
+
+func (d *faultDispatcher) run() {
+	for {
+		d.mu.Lock()
+		if d.closed {
+			d.mu.Unlock()
+			return
+		}
+		if len(d.queue) == 0 {
+			d.mu.Unlock()
+			<-d.wake
+			continue
+		}
+		f := popHead(&d.queue)
+		d.mu.Unlock()
+		d.fn(f)
+	}
+}
+
+func popHead[T any](s *[]T) T {
+	var zero T
+	v := (*s)[0]
+	(*s)[0] = zero
+	*s = (*s)[1:]
+	if len(*s) == 0 {
+		*s = nil
+	}
+	return v
+}
+
+func signalNonBlocking(ch chan struct{}) {
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}

@@ -1,0 +1,807 @@
+package broadcast
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/ethp2p/ethp2p/identity"
+	"github.com/ethp2p/ethp2p/wire"
+)
+
+const (
+	topicInboxCap     = 256
+	maxRetiredEntries = 4096
+)
+
+type sessionState uint8
+
+const (
+	sessReceiving sessionState = iota
+	sessDecoding
+	sessPending
+	sessServing
+)
+
+type objSession struct {
+	id            uint64
+	objID         ObjectID
+	manifest      Manifest
+	evidence      []byte
+	schemeSess    Session
+	state         sessionState
+	serveable     bool
+	reserved      bool
+	reservedBytes int
+	serveUntil    time.Time
+	peerDone      map[PeerKey]bool
+	suppliers     map[identity.PeerID]struct{}
+}
+
+type admitEntry struct {
+	token         uint64
+	reservedBytes int
+	done          chan struct{}
+}
+
+type inAction uint8
+
+const (
+	inActionAccept inAction = iota
+	inActionAdmit
+	inActionWaitAdmit
+	inActionReject
+	inActionFault
+)
+
+type inboundCheck struct {
+	action     inAction
+	sessID     uint64
+	admitToken uint64
+	verifier   Session
+	waitCh     chan struct{}
+	code       wire.Code
+	faultKind  FaultKind
+	err        error
+}
+
+// Topic is one broadcast topic managed by a single-goroutine actor.
+type Topic struct {
+	engine  *Engine
+	id      TopicID
+	cfg     TopicConfig
+	urgency atomic.Int32
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	stopCh chan struct{}
+	done   chan struct{}
+	inbox  chan func()
+
+	faultWG   sync.WaitGroup
+	faults    *faultDispatcher
+	closeOnce sync.Once
+	statsMu   sync.Mutex
+	lastStats TopicStats
+
+	// Actor-owned state (touched exclusively by Topic.run).
+	nextID        uint64
+	members       map[PeerKey]*peer
+	sessions      map[ObjectID]*objSession
+	admitting     map[ObjectID]*admitEntry
+	retired       map[ObjectID]time.Time
+	pending       []*Delivery
+	pendingBytes  int
+	inFlightSlots int
+	inFlightBytes int
+	waiters       []*recvReq
+	deliveries    map[uint64]*Delivery
+	unresolvedCnt int
+	stats         TopicStats
+}
+
+func newTopic(e *Engine, id TopicID, cfg TopicConfig) *Topic {
+	ctx, cancel := context.WithCancel(e.ctx)
+	t := &Topic{
+		engine: e, id: id, cfg: cfg, ctx: ctx, cancel: cancel,
+		stopCh: make(chan struct{}), done: make(chan struct{}), inbox: make(chan func(), topicInboxCap),
+		members: make(map[PeerKey]*peer), sessions: make(map[ObjectID]*objSession),
+		admitting: make(map[ObjectID]*admitEntry), retired: make(map[ObjectID]time.Time),
+		deliveries: make(map[uint64]*Delivery),
+	}
+	t.urgency.Store(3)
+	t.faults = newFaultDispatcher(cfg.OnFault, &t.faultWG)
+	return t
+}
+
+// ID returns this topic's identifier.
+func (t *Topic) ID() TopicID { return t.id }
+
+// Publish encodes obj off-actor, runs optional [PublishOptions.Attest], and
+// registers the object for serving until opts.ServeUntil. It copies obj.Data
+// before returning and does not echo locally to [Topic.Receive].
+func (t *Topic) Publish(ctx context.Context, obj Object, opts PublishOptions) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if t.ctx.Err() != nil {
+		return ErrClosed
+	}
+	if len(obj.Data) > t.engine.limits.MaxObjectSize || len(opts.Evidence) > maxEvidenceLen {
+		return errBodyTooLarge
+	}
+
+	manifest, sess, err := t.cfg.Scheme.Encode(obj.ID, bytes.Clone(obj.Data))
+	if err != nil {
+		return err
+	}
+	if manifest.SchemeID != t.cfg.Scheme.ID() {
+		return fmt.Errorf("broadcast: scheme encode ID mismatch (%d != %d)", manifest.SchemeID, t.cfg.Scheme.ID())
+	}
+
+	evidence := bytes.Clone(opts.Evidence)
+	if opts.Attest != nil {
+		attestCtx, cleanup := joinContext(ctx, t.ctx)
+		ev, err := opts.Attest(attestCtx, manifest)
+		cleanup()
+		if err != nil {
+			return err
+		}
+		if len(ev) > maxEvidenceLen {
+			return errBodyTooLarge
+		}
+		evidence = bytes.Clone(ev)
+	}
+
+	serveUntil := opts.ServeUntil
+	if serveUntil.IsZero() {
+		serveUntil = time.Now().Add(defaultServeTTL)
+	}
+	var pubErr error
+	if !t.call(ctx, func() { pubErr = t.publishActor(obj.ID, manifest, sess, evidence, serveUntil) }) {
+		return cmp.Or(ctx.Err(), ErrClosed)
+	}
+	return pubErr
+}
+
+// Receive waits for the next decoded inbound [Delivery]. If ctx is cancelled,
+// no queued delivery is dropped.
+func (t *Topic) Receive(ctx context.Context) (*Delivery, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	req := &recvReq{ctx: ctx, reply: make(chan *Delivery, 1)}
+	if !t.call(ctx, func() { t.enqueueRecv(req) }) {
+		return nil, cmp.Or(ctx.Err(), ErrClosed)
+	}
+	select {
+	case d := <-req.reply:
+		if d == nil {
+			return nil, cmp.Or(ctx.Err(), ErrClosed)
+		}
+		return d, nil
+	case <-t.done:
+		return nil, ErrClosed
+	case <-ctx.Done():
+		t.call(context.Background(), func() {
+			t.waiters = slices.DeleteFunc(t.waiters, func(w *recvReq) bool { return w == req })
+			select {
+			case d := <-req.reply:
+				if d != nil {
+					t.stats.Delivered--
+					if !t.deliverToWaiter(d) {
+						t.pending = append([]*Delivery{d}, t.pending...)
+						t.pendingBytes += d.size
+					}
+				}
+			default:
+			}
+		})
+		return nil, ctx.Err()
+	}
+}
+
+// Retire stops serving id, cancels in-flight outbound sends for id, and
+// suppresses late inbound pieces for id.
+func (t *Topic) Retire(id ObjectID) {
+	t.call(context.Background(), func() { t.retireActor(id, time.Now()) })
+}
+
+// Peers returns the connected peers currently subscribed to this topic.
+func (t *Topic) Peers() []identity.PeerID {
+	var out []identity.PeerID
+	t.call(context.Background(), func() {
+		seen := make(map[identity.PeerID]struct{}, len(t.members))
+		for _, m := range t.members {
+			if _, ok := seen[m.id]; !ok {
+				seen[m.id] = struct{}{}
+				out = append(out, m.id)
+			}
+		}
+		slices.Sort(out)
+	})
+	return out
+}
+
+// Stats returns a point-in-time snapshot of this topic's counters and gauges.
+func (t *Topic) Stats() TopicStats {
+	var st TopicStats
+	if t.call(context.Background(), func() { t.evictExpired(time.Now()); st = t.snapshotStats() }) {
+		return st
+	}
+	t.statsMu.Lock()
+	defer t.statsMu.Unlock()
+	return t.lastStats
+}
+
+// Close unsubscribes from the topic, stops its actor and fault dispatcher, and
+// cancels in-flight sends. It is idempotent.
+func (t *Topic) Close() error { t.shutdown(true); return nil }
+
+func (t *Topic) shutdown(notifyPeers bool) {
+	t.closeOnce.Do(func() {
+		peers := t.engine.removeTopic(t)
+		t.cancel()
+		close(t.stopCh)
+		if notifyPeers {
+			for _, p := range peers {
+				p.cancelTopic(t.id)
+				p.sendControl(false, t.id)
+			}
+		}
+	})
+	<-t.done
+	t.faults.close()
+	t.faultWG.Wait()
+}
+
+func (t *Topic) emitFault(peer identity.PeerID, obj ObjectID, kind FaultKind, err error) {
+	t.faults.emit(Fault{Peer: peer, Topic: t.id, Object: obj, Kind: kind, Err: err})
+}
+
+func (t *Topic) post(fn func()) bool {
+	select {
+	case t.inbox <- fn:
+		return true
+	case <-t.done:
+		return false
+	}
+}
+
+func (t *Topic) call(ctx context.Context, fn func()) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	done := make(chan struct{})
+	select {
+	case t.inbox <- func() { fn(); close(done) }:
+	case <-t.done:
+		return false
+	case <-ctx.Done():
+		return false
+	}
+	select {
+	case <-done:
+		return true
+	case <-t.done:
+		return false
+	}
+}
+
+func (t *Topic) run() {
+	var timer *time.Timer
+	var timerCh <-chan time.Time
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+		for _, ad := range t.admitting {
+			close(ad.done)
+		}
+		clear(t.admitting)
+		for _, w := range t.waiters {
+			w.reply <- nil
+		}
+		t.waiters = nil
+		for _, m := range t.members {
+			m.cancelTopic(t.id)
+		}
+		t.statsMu.Lock()
+		t.lastStats = t.snapshotStats()
+		t.statsMu.Unlock()
+		close(t.done)
+	}()
+
+	resetTimer := func() {
+		if timer != nil {
+			timer.Stop()
+			timer, timerCh = nil, nil
+		}
+		if next, ok := t.earliestExpiry(); ok {
+			timer = time.NewTimer(max(time.Until(next), 0))
+			timerCh = timer.C
+		}
+	}
+	for {
+		select {
+		case <-t.stopCh:
+			return
+		case <-timerCh:
+			t.evictExpired(time.Now())
+			resetTimer()
+		case fn := <-t.inbox:
+			fn()
+			resetTimer()
+		}
+	}
+}
+
+func (t *Topic) onPeerJoin(p *peer) {
+	if p.ctx.Err() != nil || !p.isRemoteSubscribed(t.id) {
+		return
+	}
+	t.members[p.key] = p
+	hasWork := false
+	for _, sess := range t.sessions {
+		if p.hasEarlyEnough(t.id, sess.objID) {
+			sess.peerDone[p.key] = true
+		} else if sess.serveable {
+			hasWork = true
+		}
+	}
+	if hasWork {
+		p.notifyTopicReady(t)
+	}
+}
+
+func (t *Topic) onPeerLeave(key PeerKey) {
+	delete(t.members, key)
+	for _, sess := range t.sessions {
+		delete(sess.peerDone, key)
+		sess.schemeSess.Detach(key)
+	}
+}
+
+func (t *Topic) publishActor(id ObjectID, m Manifest, schemeSess Session, ev []byte, serveUntil time.Time) error {
+	t.evictExpired(time.Now())
+	if _, ret := t.retired[id]; ret {
+		return ErrRetired
+	}
+	if existing := t.sessions[id]; existing != nil {
+		if existing.manifest.Commitment != m.Commitment {
+			return fmt.Errorf("broadcast: conflicting commitment for %x", id[:4])
+		}
+		if serveUntil.After(existing.serveUntil) {
+			existing.serveUntil = serveUntil
+		}
+		if existing.state == sessReceiving || existing.state == sessDecoding {
+			t.releaseReservation(existing)
+			existing.schemeSess, existing.evidence = schemeSess, ev
+			for _, p := range t.members {
+				p.sendEnough(t.id, id)
+			}
+		}
+		if !existing.serveable || existing.state != sessServing {
+			existing.serveable, existing.state = true, sessServing
+			t.wakeAllMembers()
+		}
+		return nil
+	}
+	if len(t.sessions)+len(t.admitting) >= t.engine.limits.MaxActivePerTopic {
+		return ErrOverloaded
+	}
+	t.installSession(id, m, ev, schemeSess, sessServing, true, serveUntil, false, 0)
+	t.stats.Published++
+	if t.engine.obs != nil {
+		t.engine.obs.OnPublish(t.id, id, int(m.ObjectLength))
+	}
+	t.wakeAllMembers()
+	return nil
+}
+
+func (t *Topic) checkInbound(p *peer, m Manifest, pieceHeader []byte) inboundCheck {
+	t.evictExpired(time.Now())
+	objID := m.ObjectID
+	if _, ret := t.retired[objID]; ret {
+		p.sendEnough(t.id, objID)
+		return inboundCheck{action: inActionReject, code: Redundant}
+	}
+	if sess := t.sessions[objID]; sess != nil {
+		if sess.manifest.Commitment != m.Commitment ||
+			sess.manifest.ObjectLength != m.ObjectLength ||
+			!bytes.Equal(sess.manifest.Params, m.Params) {
+			return inboundCheck{
+				action: inActionFault, code: wire.Refused,
+				faultKind: FaultBadOffer, err: errors.New("broadcast: conflicting manifest"),
+			}
+		}
+		if sess.state != sessReceiving {
+			p.sendEnough(t.id, objID)
+			return inboundCheck{action: inActionReject, code: Redundant}
+		}
+		if !sess.schemeSess.Wants(pieceHeader) {
+			return inboundCheck{action: inActionReject, code: Redundant}
+		}
+		return inboundCheck{action: inActionAccept, sessID: sess.id, verifier: sess.schemeSess}
+	}
+	if ad := t.admitting[objID]; ad != nil {
+		return inboundCheck{action: inActionWaitAdmit, waitCh: ad.done}
+	}
+
+	objBytes := int(m.ObjectLength)
+	if t.inFlightSlots+len(t.pending)+1 > t.cfg.MaxPending ||
+		t.inFlightBytes+t.pendingBytes+objBytes > t.cfg.MaxBytes ||
+		len(t.sessions)+len(t.admitting)+1 > t.engine.limits.MaxActivePerTopic {
+		t.stats.RefusedOverloaded++
+		return inboundCheck{action: inActionReject, code: wire.Refused}
+	}
+	t.nextID++
+	t.inFlightSlots++
+	t.inFlightBytes += objBytes
+	t.admitting[objID] = &admitEntry{token: t.nextID, reservedBytes: objBytes, done: make(chan struct{})}
+	return inboundCheck{action: inActionAdmit, admitToken: t.nextID}
+}
+
+func (t *Topic) finishAdmit(
+	head inboundHead,
+	token uint64,
+	schemeSess Session,
+	serveUntil time.Time,
+	err error,
+) (uint64, bool, wire.Code) {
+	objID := head.manifest.ObjectID
+	ad := t.admitting[objID]
+	if ad == nil || ad.token != token {
+		return 0, false, Redundant
+	}
+	delete(t.admitting, objID)
+	defer close(ad.done)
+
+	_, retired := t.retired[objID]
+	if err != nil || retired || t.sessions[objID] != nil || !serveUntil.After(time.Now()) {
+		t.inFlightSlots--
+		t.inFlightBytes -= ad.reservedBytes
+		if err != nil {
+			return 0, false, wire.Refused
+		}
+		return 0, false, Redundant
+	}
+	m := head.manifest
+	m.Params = bytes.Clone(m.Params)
+	sess := t.installSession(objID, m, bytes.Clone(head.evidence), schemeSess, sessReceiving, false, serveUntil, true, ad.reservedBytes)
+	if !sess.schemeSess.Wants(head.pieceHeader) {
+		return sess.id, false, Redundant
+	}
+	return sess.id, true, wire.Unspecified
+}
+
+func (t *Topic) onPieceVerified(sessID uint64, objID ObjectID, fromKey PeerKey, fromID identity.PeerID, piece Piece, rawBytes int) {
+	sess := t.sessions[objID]
+	if sess == nil || sess.id != sessID {
+		return
+	}
+	if sess.state != sessReceiving {
+		if m := t.members[fromKey]; m != nil {
+			m.sendEnough(t.id, objID)
+		}
+		if t.engine.obs != nil {
+			t.engine.obs.OnPieceRecv(t.id, objID, fromID, VerdictRedundant, rawBytes)
+		}
+		return
+	}
+	t.stats.PayloadBytesRecv += uint64(rawBytes)
+	verdict, decodable := sess.schemeSess.Add(fromKey, piece)
+	if _, connected := t.members[fromKey]; !connected {
+		sess.schemeSess.Detach(fromKey)
+	}
+	if t.engine.obs != nil {
+		t.engine.obs.OnPieceRecv(t.id, objID, fromID, verdict, rawBytes)
+	}
+	if verdict == VerdictInvalid {
+		t.emitFault(fromID, objID, FaultBadPieceProof, errors.New("broadcast: piece rejected by session"))
+		return
+	}
+	if verdict == VerdictAccepted {
+		sess.suppliers[fromID] = struct{}{}
+		if t.cfg.Relay == VerifiedCutThrough {
+			sess.serveable = true
+			t.wakeAllMembers()
+		}
+	}
+	if decodable {
+		sess.state = sessDecoding
+		for _, m := range t.members {
+			m.sendEnough(t.id, objID)
+		}
+		t.engine.enqueueDecode(decodeJob{topic: t, sessID: sess.id, objID: objID, sess: sess.schemeSess})
+	}
+}
+
+func (t *Topic) onDecodeDone(sessID uint64, objID ObjectID, data []byte, err error) {
+	sess := t.sessions[objID]
+	if sess == nil || sess.id != sessID || sess.state != sessDecoding {
+		return
+	}
+	if err != nil {
+		sup := sess.suppliers
+		t.dropSession(objID)
+		if peerID, ok := singleSupplier(sup); ok {
+			t.emitFault(peerID, objID, FaultInvalidObject, err)
+		}
+		return
+	}
+	t.releaseReservation(sess)
+	if t.engine.obs != nil {
+		t.engine.obs.OnDecoded(t.id, objID, len(data))
+	}
+	sess.state = sessPending
+	d := &Delivery{ID: objID, Data: data, topic: t, sessID: sess.id, size: len(data), serveUntil: sess.serveUntil}
+	if !time.Now().Before(sess.serveUntil) {
+		d.state = delivExpired
+		t.stats.ExpiredUnresolved++
+		t.dropSession(objID)
+	} else {
+		t.unresolvedCnt++
+	}
+	if len(t.deliveries) >= maxRetiredEntries {
+		for k, v := range t.deliveries {
+			if v.state != delivUnresolved {
+				delete(t.deliveries, k)
+			}
+		}
+	}
+	t.deliveries[sess.id] = d
+	if !t.deliverToWaiter(d) {
+		t.pending = append(t.pending, d)
+		t.pendingBytes += d.size
+	}
+}
+
+func (t *Topic) pullNext(ctx context.Context, key PeerKey) (sendTask, bool) {
+	var task sendTask
+	var ok bool
+	t.call(ctx, func() {
+		t.evictExpired(time.Now())
+		if _, member := t.members[key]; !member {
+			return
+		}
+		for _, sess := range t.sessions {
+			if !sess.serveable || sess.peerDone[key] {
+				continue
+			}
+			if header, body, has := sess.schemeSess.Next(key); has {
+				task = sendTask{
+					topic: t, sessID: sess.id, objID: sess.objID, manifest: sess.manifest,
+					evidence: sess.evidence, header: header, body: body, urgency: int8(t.urgency.Load()),
+				}
+				ok = true
+				return
+			}
+		}
+	})
+	return task, ok
+}
+
+func (t *Topic) onSendDone(sessID uint64, objID ObjectID, toKey PeerKey, toID identity.PeerID, header []byte, res SendResult) {
+	t.stats.PayloadBytesSent += uint64(res.PayloadBytes)
+	if res.Outcome != SendWritten {
+		t.stats.WastedBytesSent += uint64(res.PayloadBytes)
+	}
+	if t.engine.obs != nil {
+		t.engine.obs.OnPieceSent(t.id, objID, toID, res.Outcome, res.PayloadBytes)
+	}
+	if sess := t.sessions[objID]; sess != nil && sess.id == sessID {
+		sess.schemeSess.Sent(toKey, header, res)
+		if m := t.members[toKey]; m != nil && sess.serveable && !sess.peerDone[toKey] {
+			m.notifyTopicReady(t)
+		}
+	}
+}
+
+func (t *Topic) enqueueRecv(req *recvReq) {
+	if req.ctx.Err() != nil {
+		req.reply <- nil
+		return
+	}
+	if len(t.pending) > 0 {
+		d := popHead(&t.pending)
+		t.pendingBytes -= d.size
+		t.stats.Delivered++
+		req.reply <- d
+		return
+	}
+	t.waiters = append(t.waiters, req)
+}
+
+func (t *Topic) applyVerdict(sessID uint64, objID ObjectID, kind verdictKind, rejectErr error) error {
+	now := time.Now()
+	t.evictExpired(now)
+	d := t.deliveries[sessID]
+	delete(t.deliveries, sessID)
+	if d == nil || d.state != delivUnresolved {
+		if _, ret := t.retired[objID]; ret || (d != nil && d.state == delivRetired) {
+			return ErrRetired
+		}
+		return ErrExpired
+	}
+	t.unresolvedCnt--
+	sess := t.sessions[objID]
+	if kind == verdictAccept {
+		if sess == nil || sess.id != sessID {
+			return ErrRetired
+		}
+		sess.state, sess.serveable = sessServing, true
+		t.wakeAllMembers()
+		return nil
+	}
+	var sup map[identity.PeerID]struct{}
+	if sess != nil && sess.id == sessID {
+		sup = sess.suppliers
+		t.dropSession(objID)
+	}
+	t.markRetired(objID, maxTime(d.serveUntil, now.Add(defaultServeTTL)))
+	if kind == verdictReject {
+		if peerID, ok := singleSupplier(sup); ok {
+			t.emitFault(peerID, objID, FaultInvalidObject, rejectErr)
+		}
+	}
+	return nil
+}
+
+func (t *Topic) retireActor(id ObjectID, now time.Time) {
+	expiry := now.Add(defaultServeTTL)
+	if sess := t.sessions[id]; sess != nil {
+		expiry = maxTime(expiry, sess.serveUntil)
+		t.dropSession(id)
+	}
+	for _, d := range t.deliveries {
+		if d.ID != id || d.state != delivUnresolved {
+			continue
+		}
+		expiry = maxTime(expiry, d.serveUntil)
+		d.state = delivRetired
+		t.unresolvedCnt--
+		if idx := slices.Index(t.pending, d); idx >= 0 {
+			t.pendingBytes -= d.size
+			t.pending = slices.Delete(t.pending, idx, idx+1)
+		}
+	}
+	t.markRetired(id, expiry)
+}
+
+func (t *Topic) installSession(
+	objID ObjectID,
+	m Manifest,
+	ev []byte,
+	schemeSess Session,
+	state sessionState,
+	serveable bool,
+	serveUntil time.Time,
+	reserved bool,
+	reservedBytes int,
+) *objSession {
+	t.nextID++
+	sess := &objSession{
+		id: t.nextID, objID: objID, manifest: m, evidence: ev, schemeSess: schemeSess,
+		state: state, serveable: serveable, serveUntil: serveUntil,
+		reserved: reserved, reservedBytes: reservedBytes,
+		peerDone: make(map[PeerKey]bool), suppliers: make(map[identity.PeerID]struct{}),
+	}
+	for key, m := range t.members {
+		if m.hasEarlyEnough(t.id, objID) {
+			sess.peerDone[key] = true
+		}
+	}
+	t.sessions[objID] = sess
+	return sess
+}
+
+func (t *Topic) dropSession(objID ObjectID) {
+	if sess := t.sessions[objID]; sess != nil {
+		t.releaseReservation(sess)
+		delete(t.sessions, objID)
+	}
+	for _, m := range t.members {
+		m.cancelObject(t.id, objID, SendCancelled, wire.Closing)
+	}
+}
+
+func (t *Topic) releaseReservation(sess *objSession) {
+	if sess.reserved {
+		sess.reserved = false
+		t.inFlightSlots--
+		t.inFlightBytes -= sess.reservedBytes
+		sess.reservedBytes = 0
+	}
+}
+
+func (t *Topic) deliverToWaiter(d *Delivery) bool {
+	for len(t.waiters) > 0 {
+		w := popHead(&t.waiters)
+		if w.ctx.Err() != nil {
+			w.reply <- nil
+			continue
+		}
+		t.stats.Delivered++
+		w.reply <- d
+		return true
+	}
+	return false
+}
+
+func (t *Topic) evictExpired(now time.Time) {
+	for objID, sess := range t.sessions {
+		if !now.Before(sess.serveUntil) {
+			t.dropSession(objID)
+		}
+	}
+	for _, d := range t.deliveries {
+		if d.state == delivUnresolved && !now.Before(d.serveUntil) {
+			d.state = delivExpired
+			t.unresolvedCnt--
+			t.stats.ExpiredUnresolved++
+		}
+	}
+	for objID, exp := range t.retired {
+		if !now.Before(exp) {
+			delete(t.retired, objID)
+		}
+	}
+}
+
+func (t *Topic) earliestExpiry() (time.Time, bool) {
+	var minT time.Time
+	found := false
+	for _, sess := range t.sessions {
+		if !found || sess.serveUntil.Before(minT) {
+			minT, found = sess.serveUntil, true
+		}
+	}
+	for _, d := range t.deliveries {
+		if d.state == delivUnresolved && (!found || d.serveUntil.Before(minT)) {
+			minT, found = d.serveUntil, true
+		}
+	}
+	return minT, found
+}
+
+func (t *Topic) markRetired(id ObjectID, exp time.Time) {
+	evictOldest(t.retired, maxRetiredEntries, 0, time.Time{})
+	t.retired[id] = exp
+}
+
+func (t *Topic) wakeAllMembers() {
+	for _, m := range t.members {
+		m.notifyTopicReady(t)
+	}
+}
+
+func (t *Topic) snapshotStats() TopicStats {
+	st := t.stats
+	st.Peers, st.ActiveSessions = len(t.members), len(t.sessions)
+	st.PendingDeliveries, st.PendingBytes, st.UnresolvedDeliveries = len(t.pending), t.pendingBytes, t.unresolvedCnt
+	return st
+}
+
+func singleSupplier(sup map[identity.PeerID]struct{}) (identity.PeerID, bool) {
+	if len(sup) != 1 {
+		return "", false
+	}
+	for id := range sup {
+		return id, true
+	}
+	return "", false
+}
+
+func maxTime(a, b time.Time) time.Time {
+	if b.After(a) {
+		return b
+	}
+	return a
+}

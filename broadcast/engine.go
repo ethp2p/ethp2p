@@ -1,297 +1,322 @@
 package broadcast
 
 import (
+	"cmp"
 	"context"
+	"errors"
+	"fmt"
 	"maps"
+	"runtime"
 	"slices"
 	"sync"
+	"time"
 
-	ethp2p "github.com/ethp2p/ethp2p"
+	"github.com/ethp2p/ethp2p"
 	"github.com/ethp2p/ethp2p/identity"
-	"github.com/ethp2p/ethp2p/wire"
 )
 
-// EngineConfig holds configuration for an Engine.
-type EngineConfig struct {
-	Observer Observer
+var (
+	// ErrClosed reports operations on a closed [Engine] or [Topic].
+	ErrClosed = errors.New("broadcast: closed")
+	// ErrNotWanted may be returned by [TopicConfig.Admit] to refuse an offer without peer fault.
+	ErrNotWanted = errors.New("broadcast: not wanted")
+	// ErrExpired reports [Delivery.Accept] called after the object's ServeUntil deadline.
+	ErrExpired = errors.New("broadcast: expired")
+	// ErrRetired reports [Delivery.Accept] or [Topic.Publish] on a retired object.
+	ErrRetired = errors.New("broadcast: retired")
+	// ErrDuplicate reports [Engine.Join] for a topic already joined on this engine.
+	ErrDuplicate = errors.New("broadcast: topic already joined")
+	// ErrOverloaded reports that local MaxPending, MaxBytes, or MaxActivePerTopic capacity is full.
+	ErrOverloaded = errors.New("broadcast: overloaded")
+)
+
+const defaultServeTTL = 30 * time.Second
+
+// TopicID names a broadcast topic.
+type TopicID string
+
+// ObjectID uniquely identifies a broadcast object within a topic.
+type ObjectID [32]byte
+
+// Object is a payload published onto a [Topic].
+type Object struct {
+	ID   ObjectID
+	Data []byte
 }
 
-// Engine manages broadcast channels, peer lifecycles, and routing.
-// Lock hierarchy: Engine.mu -> PeerConn.out.mu (leaf). Channel.run never
-// acquires Engine.mu, and sends to h.inbox always select on h.done and e.ctx.
+// RelayMode controls when an inbound object may be forwarded to peers.
+type RelayMode uint8
+
+const (
+	// AfterValidation buffers inbound pieces until decoded and accepted via [Delivery.Accept].
+	AfterValidation RelayMode = iota
+	// VerifiedCutThrough forwards each inbound piece once Admit and Session.Verify pass.
+	VerifiedCutThrough
+)
+
+// Limits configures resource bounds and telemetry for an [Engine].
+type Limits struct {
+	MaxObjectSize      int // default 16 MiB
+	MaxOutboundPerPeer int // default 8 concurrent uni streams
+	MaxActivePerTopic  int // default 256
+	MaxVerifyWorkers   int // default GOMAXPROCS
+	MaxDecodeWorkers   int // default max(2, GOMAXPROCS/2)
+	Observer           Observer
+}
+
+// Offer describes an unknown inbound object presented to [TopicConfig.Admit]
+// before reading its payload body.
+type Offer struct {
+	From       identity.PeerID
+	ID         ObjectID
+	Size       uint32
+	Commitment [32]byte
+	Evidence   []byte
+}
+
+// TopicConfig configures a joined [Topic].
+type TopicConfig struct {
+	Scheme     Scheme
+	Relay      RelayMode
+	Admit      func(context.Context, Offer) (serveUntil time.Time, err error) // nil = admit with default 30s TTL
+	MaxPending int                                                            // default 32
+	MaxBytes   int                                                            // default 64 MiB
+	Priority   int                                                            // higher = strictly preferred on busy peers
+	OnFault    func(Fault)                                                    // optional reliable fault callback (invoked off-actor)
+}
+
+// PublishOptions configures one [Topic.Publish] call.
+type PublishOptions struct {
+	ServeUntil time.Time
+	Evidence   []byte
+	Attest     func(context.Context, Manifest) ([]byte, error) // optional, called post-Encode
+}
+
+type decodeJob struct {
+	topic  *Topic
+	sessID uint64
+	objID  ObjectID
+	sess   Session
+}
+
+// Engine multiplexes broadcast [Topic]s over an [ethp2p.Stack] registration for [Protocol].
 type Engine struct {
-	config EngineConfig
+	reg       *ethp2p.Registration
+	limits    Limits
+	obs       Observer
+	verifySem chan struct{}
 
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
-	mu        sync.Mutex
-	channels  map[ChannelID]*channelHandle
-	peers     map[identity.PeerID]*PeerConn // handshook peers keyed by ID
-	livePeers map[*PeerConn]struct{}        // all started PeerConns until onPeerGone
+	mu     sync.Mutex
+	closed bool
+	topics map[TopicID]*Topic
+	peers  map[PeerKey]*peer
+
+	decodeMu     sync.Mutex
+	decodeClosed bool
+	decodeActive int
+	decodeQ      []decodeJob
 }
 
-// NewEngine constructs a ready Engine.
-func NewEngine(config EngineConfig) *Engine {
-	if config.Observer == nil {
-		config.Observer = NoOpObserver{}
+// New registers [Protocol] on stack and starts accepting broadcast peers.
+func New(stack *ethp2p.Stack, limits Limits) (*Engine, error) {
+	if stack == nil {
+		return nil, errors.New("broadcast: nil stack")
+	}
+	if min(limits.MaxObjectSize, limits.MaxOutboundPerPeer, limits.MaxActivePerTopic, limits.MaxVerifyWorkers, limits.MaxDecodeWorkers) < 0 {
+		return nil, errors.New("broadcast: negative limit")
+	}
+	limits.MaxObjectSize = cmp.Or(limits.MaxObjectSize, defaultMaxObjectSize)
+	limits.MaxOutboundPerPeer = cmp.Or(limits.MaxOutboundPerPeer, defaultOutboundSlotsPerPeer)
+	limits.MaxActivePerTopic = cmp.Or(limits.MaxActivePerTopic, defaultMaxActivePerTopic)
+	limits.MaxVerifyWorkers = cmp.Or(limits.MaxVerifyWorkers, max(1, runtime.GOMAXPROCS(0)))
+	limits.MaxDecodeWorkers = cmp.Or(limits.MaxDecodeWorkers, max(2, runtime.GOMAXPROCS(0)/2))
+
+	reg, err := stack.Register(Protocol)
+	if err != nil {
+		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Engine{
-		config:    config,
-		channels:  make(map[ChannelID]*channelHandle),
-		peers:     make(map[identity.PeerID]*PeerConn),
-		livePeers: make(map[*PeerConn]struct{}),
-		ctx:       ctx,
-		cancel:    cancel,
+	e := &Engine{
+		reg: reg, limits: limits, obs: limits.Observer,
+		verifySem: make(chan struct{}, limits.MaxVerifyWorkers),
+		ctx:       ctx, cancel: cancel,
+		topics: make(map[TopicID]*Topic), peers: make(map[PeerKey]*peer),
 	}
+	e.wg.Go(e.acceptPeers)
+	return e, nil
 }
 
-// Serve accepts peers from reg and runs broadcast bindings for them until ctx
-// is cancelled, reg is closed, or the engine closes.
-func (e *Engine) Serve(ctx context.Context, reg *ethp2p.Registration) error {
-	bound, cleanup := joinContext(ctx, e.ctx, nil)
-	defer cleanup()
-
-	for {
-		peer, err := reg.AcceptPeer(bound)
-		if err != nil {
-			if e.ctx.Err() != nil {
-				return ErrEngineClosed
-			}
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			return err
-		}
-		if p := e.bindPeer(peer); p == nil {
-			if e.ctx.Err() != nil {
-				return ErrEngineClosed
-			}
-		}
+// Join joins topic id with cfg, announces subscription to connected peers, and
+// starts the topic's single-goroutine actor.
+func (e *Engine) Join(id TopicID, cfg TopicConfig) (*Topic, error) {
+	if len(id) == 0 || len(id) > maxTopicIDLen || cfg.Scheme == nil ||
+		(cfg.Relay != AfterValidation && cfg.Relay != VerifiedCutThrough) ||
+		cfg.MaxPending < 0 || cfg.MaxBytes < 0 {
+		return nil, fmt.Errorf("broadcast: invalid topic config for %q", id)
 	}
-}
-
-// Close stops the engine, closes all active broadcast bindings, and waits for
-// all peer and channel goroutines to exit. Idempotent.
-func (e *Engine) Close() error {
-	e.cancel()
+	cfg.MaxPending = cmp.Or(cfg.MaxPending, defaultMaxPending)
+	cfg.MaxBytes = cmp.Or(cfg.MaxBytes, defaultMaxBytes)
 
 	e.mu.Lock()
-	peers := slices.Collect(maps.Keys(e.livePeers))
-	chs := slices.Collect(maps.Values(e.channels))
+	if e.closed {
+		e.mu.Unlock()
+		return nil, ErrClosed
+	}
+	if _, exists := e.topics[id]; exists {
+		e.mu.Unlock()
+		return nil, ErrDuplicate
+	}
+	t := newTopic(e, id, cfg)
+	e.topics[id] = t
+	e.recomputeUrgenciesLocked()
+	peers := slices.Collect(maps.Values(e.peers))
+	e.wg.Go(t.run)
 	e.mu.Unlock()
 
 	for _, p := range peers {
-		if p.handle != nil {
-			p.handle.Close(wire.Closing)
+		p.sendControl(true, id)
+		if p.isRemoteSubscribed(id) {
+			t.post(func() { t.onPeerJoin(p) })
 		}
-		p.cancel(nil)
 	}
-	e.wg.Wait()
-	for _, h := range chs {
-		<-h.done
-	}
-	return nil
+	return t, nil
 }
 
-// DropChannel unregisters a channel from the engine.
-func (e *Engine) DropChannel(id ChannelID) {
+// Close shuts down the engine, closes all joined topics, stops all peer routes,
+// and joins every spawned goroutine. It is idempotent and safe in both
+// Engine-before-Stack and Stack-before-Engine close orders.
+func (e *Engine) Close() error {
 	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.removeChannelLocked(id)
-}
-
-// channelHandle is the producer side of one Channel actor, shared by the
-// engine and every PeerConn bound to it. It is immutable after creation.
-type channelHandle struct {
-	inbox chan<- channelEvent
-	// ctx is the channel's lifetime: producers stop once it ends, and
-	// Channel.drainInbox runs only after it ends.
-	ctx  context.Context
-	done <-chan struct{} // actor exited
-}
-
-func (e *Engine) addChannel(id ChannelID, h *channelHandle, start func()) error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.ctx.Err() != nil {
-		return ErrEngineClosed
-	}
-	if _, ok := e.channels[id]; ok {
-		e.config.Observer.OnChannelAttached(id, ErrChannelExists)
-		return ErrChannelExists
-	}
-	e.channels[id] = h
-	if start != nil {
-		start()
-	}
-	e.config.Observer.OnChannelAttached(id, nil)
-
-	// Bind existing peers that already declared this channel during handshake,
-	// and notify all handshook peers of our new subscription.
-	for _, p := range e.peers {
-		if _, ok := p.subs[id]; ok {
-			p.setChannelLocked(id, h)
-			e.sendChannelChange(h, channelPeerChange{peerID: p.id, peerRef: p})
-		}
-		p.out.announce(id, true)
-	}
-	return nil
-}
-
-func (e *Engine) removeChannelLocked(id ChannelID) {
-	if _, ok := e.channels[id]; !ok {
-		return
-	}
-	for _, p := range e.peers {
-		p.setChannelLocked(id, nil)
-		p.out.announce(id, false)
-	}
-	delete(e.channels, id)
-	e.config.Observer.OnChannelDropped(id)
-}
-
-func (e *Engine) bindPeer(peer *ethp2p.Peer) *PeerConn {
-	e.mu.Lock()
-	if e.ctx.Err() != nil || peer.Context().Err() != nil {
+	if e.closed {
 		e.mu.Unlock()
-		peer.Close(wire.Closing)
+		e.wg.Wait()
 		return nil
 	}
-	p := newPeerConn(e, peer.Context(), peer.ID(), peer)
-	p.announced = slices.Collect(maps.Keys(e.channels))
-	e.livePeers[p] = struct{}{}
-	p.startOn(&e.wg)
+	e.closed = true
+	e.cancel()
+	topics := slices.Collect(maps.Values(e.topics))
+	peers := slices.Collect(maps.Values(e.peers))
+	clear(e.topics)
 	e.mu.Unlock()
-	return p
+
+	e.decodeMu.Lock()
+	e.decodeClosed, e.decodeQ = true, nil
+	e.decodeMu.Unlock()
+
+	for _, t := range topics {
+		t.shutdown(false)
+	}
+	for _, p := range peers {
+		p.close()
+	}
+	e.wg.Wait()
+	return nil
 }
 
-func (e *Engine) onPeerReady(p *PeerConn, channels []ChannelID) bool {
-	e.mu.Lock()
-	if e.ctx.Err() != nil || p.ctx.Err() != nil {
-		e.mu.Unlock()
-		return false
-	}
-	if e.livePeers != nil {
-		if _, live := e.livePeers[p]; !live {
+func (e *Engine) acceptPeers() {
+	for {
+		ep, err := e.reg.AcceptPeer(e.ctx)
+		if err != nil {
+			return
+		}
+		e.mu.Lock()
+		if e.closed {
 			e.mu.Unlock()
-			return false
+			ep.Stop()
+			return
 		}
+		p := newPeer(e, ep, slices.Collect(maps.Keys(e.topics)))
+		e.peers[p.key] = p
+		e.wg.Go(p.run)
+		e.mu.Unlock()
 	}
+}
 
-	if old := e.peers[p.id]; old != nil && old != p {
-		for channelID := range old.subs {
-			if h := e.channels[channelID]; h != nil {
-				e.sendChannelChange(h, channelPeerChange{peerID: old.id})
-			}
-		}
+func (e *Engine) topic(id TopicID) *Topic {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.topics[id]
+}
+
+func (e *Engine) removeTopic(t *Topic) []*peer {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.topics[t.id] == t {
+		delete(e.topics, t.id)
+		e.recomputeUrgenciesLocked()
 	}
-	e.peers[p.id] = p
-	subs := make(map[ChannelID]struct{}, len(channels))
-	bound := make(map[ChannelID]*channelHandle)
-	for _, channelID := range channels {
-		if _, exists := subs[channelID]; exists {
+	return slices.Collect(maps.Values(e.peers))
+}
+
+func (e *Engine) removePeer(key PeerKey) []*Topic {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	delete(e.peers, key)
+	return slices.Collect(maps.Values(e.topics))
+}
+
+// recomputeUrgenciesLocked maps distinct Topic.Priority values monotonically
+// onto RFC 9218 urgencies 1..7 (reserving 0 for peer control streams).
+func (e *Engine) recomputeUrgenciesLocked() {
+	if len(e.topics) == 0 {
+		return
+	}
+	prios := make([]int, 0, len(e.topics))
+	for _, t := range e.topics {
+		prios = append(prios, t.cfg.Priority)
+	}
+	slices.Sort(prios)
+	slices.Reverse(prios)
+	prios = slices.Compact(prios)
+	for _, t := range e.topics {
+		if len(prios) == 1 {
+			t.urgency.Store(3)
 			continue
 		}
-		subs[channelID] = struct{}{}
-		if h, ok := e.channels[channelID]; ok {
-			bound[channelID] = h
+		u := int32(1 + slices.Index(prios, t.cfg.Priority)*6/(len(prios)-1))
+		t.urgency.Store(min(max(u, 1), 7))
+	}
+}
+
+func (e *Engine) enqueueDecode(job decodeJob) {
+	e.decodeMu.Lock()
+	if !e.decodeClosed {
+		e.decodeQ = append(e.decodeQ, job)
+		if e.decodeActive < e.limits.MaxDecodeWorkers {
+			e.decodeActive++
+			e.wg.Go(e.runDecodeWorker)
 		}
 	}
-	p.subs = subs
-	p.channels.Store(&bound)
-
-	// Initialize Hello sync BEFORE any subsequent addChannel/DropChannel can
-	// call p.out.announce after releasing e.mu.
-	p.out.syncLocal(p.announced, slices.Collect(maps.Keys(e.channels)))
-
-	for _, h := range bound {
-		e.sendChannelChange(h, channelPeerChange{peerID: p.id, peerRef: p})
-	}
-	e.mu.Unlock()
-
-	e.config.Observer.OnPeerHandshook(p.id, channels)
-	for _, channelID := range channels {
-		e.config.Observer.OnPeerSubscribed(p.id, channelID)
-	}
-	return true
+	e.decodeMu.Unlock()
 }
 
-func (e *Engine) onPeerSub(p *PeerConn, id ChannelID) {
-	e.mu.Lock()
-	if e.peers[p.id] != p {
-		e.mu.Unlock()
-		return
-	}
-	if _, subscribed := p.subs[id]; subscribed {
-		e.mu.Unlock()
-		return
-	}
-	p.subs[id] = struct{}{}
-	if h, ok := e.channels[id]; ok {
-		p.setChannelLocked(id, h)
-		e.sendChannelChange(h, channelPeerChange{peerID: p.id, peerRef: p})
-	}
-	e.mu.Unlock()
-	e.config.Observer.OnPeerSubscribed(p.id, id)
-}
-
-func (e *Engine) onPeerUnsub(p *PeerConn, id ChannelID) {
-	e.mu.Lock()
-	if e.peers[p.id] != p {
-		e.mu.Unlock()
-		return
-	}
-	if _, subscribed := p.subs[id]; !subscribed {
-		e.mu.Unlock()
-		return
-	}
-	delete(p.subs, id)
-	p.setChannelLocked(id, nil)
-	if h := e.channels[id]; h != nil {
-		e.sendChannelChange(h, channelPeerChange{peerID: p.id})
-	}
-	e.mu.Unlock()
-	e.config.Observer.OnPeerUnsubscribed(p.id, id)
-}
-
-func (e *Engine) onPeerGone(p *PeerConn, cause error) {
-	e.mu.Lock()
-	delete(e.livePeers, p)
-	if e.peers[p.id] == p {
-		delete(e.peers, p.id)
-		for channelID := range p.subs {
-			if h := e.channels[channelID]; h != nil {
-				e.sendChannelChange(h, channelPeerChange{peerID: p.id})
-			}
+func (e *Engine) runDecodeWorker() {
+	for {
+		e.decodeMu.Lock()
+		if e.decodeClosed || len(e.decodeQ) == 0 {
+			e.decodeActive--
+			e.decodeMu.Unlock()
+			return
 		}
-	}
-	e.mu.Unlock()
-	e.config.Observer.OnPeerGone(p.id, cause)
-}
-
-func (e *Engine) sendChannelChange(h *channelHandle, ev channelPeerChange) {
-	select {
-	case h.inbox <- ev:
-	case <-h.done:
-	case <-e.ctx.Done():
-	}
-}
-
-func joinContext(parent, bound context.Context, boundCause error) (context.Context, func()) {
-	joined, cancel := context.WithCancelCause(parent)
-	cancelBound := func() {
-		if boundCause != nil {
-			cancel(boundCause)
-		} else {
-			cancel(context.Cause(bound))
+		job := popHead(&e.decodeQ)
+		e.decodeMu.Unlock()
+		if job.topic.ctx.Err() != nil {
+			continue
 		}
+		data, err := job.sess.Decode(job.topic.ctx)
+		job.topic.post(func() { job.topic.onDecodeDone(job.sessID, job.objID, data, err) })
 	}
-	stop := context.AfterFunc(bound, cancelBound)
-	if bound.Err() != nil {
-		cancelBound()
+}
+
+func joinContext(a, b context.Context) (context.Context, func()) {
+	joined, cancel := context.WithCancel(a)
+	stop := context.AfterFunc(b, cancel)
+	if b.Err() != nil {
+		cancel()
 	}
-	return joined, func() { stop(); cancel(nil) }
+	return joined, func() { stop(); cancel() }
 }
