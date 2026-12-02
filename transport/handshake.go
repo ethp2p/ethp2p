@@ -1,10 +1,13 @@
 package transport
 
 import (
+	"bytes"
+	"crypto/ed25519"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
+	"errors"
 	"fmt"
 	"slices"
 
@@ -32,6 +35,7 @@ type handshaker struct {
 
 type remoteIdentitySlot struct {
 	pubKey *identity.PubKey
+	peerID identity.PeerID
 	err    error
 }
 
@@ -54,28 +58,40 @@ func newHandshaker(key *identity.PrivKey) (*handshaker, error) {
 	}, nil
 }
 
+func selectALPN(serverProtos, clientProtos []string) string {
+	for _, s := range serverProtos {
+		if slices.Contains(clientProtos, s) {
+			return s
+		}
+	}
+	return ""
+}
+
 func (h *handshaker) serverConfig(alpnFunc func() []string) *tls.Config {
 	return &tls.Config{
 		NextProtos: alpnFunc(),
 		GetConfigForClient: func(info *tls.ClientHelloInfo) (*tls.Config, error) {
 			slot := info.Context().Value(remoteIdentityContextKey{}).(*remoteIdentitySlot)
-			return h.connConfig(slot, "", alpnFunc()), nil
+			protos := alpnFunc()
+			allowAny := selectALPN(protos, info.SupportedProtos) == AlpnLibp2p
+			return h.connConfig(slot, "", protos, allowAny), nil
 		},
 	}
 }
 
-func (h *handshaker) connConfig(slot *remoteIdentitySlot, expect identity.PeerID, protos []string) *tls.Config {
+func (h *handshaker) connConfig(slot *remoteIdentitySlot, expect identity.PeerID, protos []string, allowAnyLibp2p bool) *tls.Config {
 	cfg := h.config.Clone()
 	cfg.NextProtos = slices.Clone(protos)
 	cfg.VerifyPeerCertificate = func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
-		key, err := authenticateRaw(rawCerts)
+		key, peerID, err := authenticateCert(rawCerts, allowAnyLibp2p)
 		if err != nil {
 			return err
 		}
-		if actual := key.PeerID(); expect != "" && expect != actual {
-			return fmt.Errorf("peer ID mismatch: expected %x, actual %x", []byte(expect), []byte(actual))
+		if expect != "" && peerID != expect {
+			return fmt.Errorf("peer ID mismatch: expected %x, actual %x", []byte(expect), []byte(peerID))
 		}
 		slot.pubKey = key
+		slot.peerID = peerID
 		return nil
 	}
 	return cfg
@@ -87,6 +103,7 @@ func (h *handshaker) connConfig(slot *remoteIdentitySlot, expect identity.PeerID
 // using non-secp256k1 keys remain dialable over AlpnLibp2p.
 func libp2pDialConfig(tlsConf *tls.Config, slot *remoteIdentitySlot, protos []string) *tls.Config {
 	cfg := tlsConf.Clone()
+	cfg.SessionTicketsDisabled = true
 	cfg.NextProtos = slices.Clone(protos)
 	origVerify := cfg.VerifyPeerCertificate
 	cfg.VerifyPeerCertificate = func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error {
@@ -95,25 +112,27 @@ func libp2pDialConfig(tlsConf *tls.Config, slot *remoteIdentitySlot, protos []st
 				return err
 			}
 		}
-		slot.pubKey, slot.err = authenticateRaw(rawCerts)
+		slot.pubKey, slot.peerID, slot.err = authenticateCert(rawCerts, false)
 		return nil
 	}
 	return cfg
 }
 
-func authenticateRaw(rawCerts [][]byte) (*identity.PubKey, error) {
+var ed25519ProtoPrefix = []byte{0x08, 0x01, 0x12, 0x20}
+
+func authenticateCert(rawCerts [][]byte, allowAnyLibp2p bool) (*identity.PubKey, identity.PeerID, error) {
 	if len(rawCerts) != 1 {
-		return nil, errCertChain
+		return nil, "", errCertChain
 	}
 	cert, err := x509.ParseCertificate(rawCerts[0])
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	idx := slices.IndexFunc(cert.Extensions, func(ext pkix.Extension) bool {
 		return ext.Id.Equal(certLibp2pPubkeyExt)
 	})
 	if idx < 0 {
-		return nil, errNoKeyExtension
+		return nil, "", errNoKeyExtension
 	}
 	keyExt := cert.Extensions[idx]
 
@@ -125,22 +144,38 @@ func authenticateRaw(rawCerts [][]byte) (*identity.PubKey, error) {
 	pool := x509.NewCertPool()
 	pool.AddCert(cert)
 	if _, err := verifying.Verify(x509.VerifyOptions{Roots: pool}); err != nil {
-		return nil, fmt.Errorf("certificate verification failed: %w", err)
+		return nil, "", fmt.Errorf("certificate verification failed: %w", err)
 	}
 	var binding signedKey
 	if _, err := asn1.Unmarshal(keyExt.Value, &binding); err != nil {
-		return nil, fmt.Errorf("unmarshal signed key: %w", err)
-	}
-	key, err := identity.UnmarshalPubKey(binding.PubKey)
-	if err != nil {
-		return nil, fmt.Errorf("unmarshal identity key: %w", err)
+		return nil, "", fmt.Errorf("unmarshal signed key: %w", err)
 	}
 	certKey, err := x509.MarshalPKIXPublicKey(cert.PublicKey)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	if !key.Verify(append([]byte(certLibp2pPubkeyDst), certKey...), binding.Signature) {
-		return nil, errInvalidSig
+	msg := append([]byte(certLibp2pPubkeyDst), certKey...)
+	key, err := identity.UnmarshalPubKey(binding.PubKey)
+	if err == nil {
+		if !key.Verify(msg, binding.Signature) {
+			return nil, "", errInvalidSig
+		}
+		return key, key.PeerID(), nil
 	}
-	return key, nil
+	if !allowAnyLibp2p || !errors.Is(err, identity.ErrUnsupportedKey) {
+		return nil, "", fmt.Errorf("unmarshal identity key: %w", err)
+	}
+	// Stock go-libp2p plain AlpnLibp2p peer with a non-secp256k1 identity.
+	if len(binding.PubKey) == len(ed25519ProtoPrefix)+ed25519.PublicKeySize && bytes.HasPrefix(binding.PubKey, ed25519ProtoPrefix) {
+		edPub := ed25519.PublicKey(binding.PubKey[len(ed25519ProtoPrefix):])
+		if !ed25519.Verify(edPub, msg, binding.Signature) {
+			return nil, "", errInvalidSig
+		}
+		pid := make([]byte, 0, 2+len(binding.PubKey))
+		pid = append(pid, 0x00, byte(len(binding.PubKey)))
+		pid = append(pid, binding.PubKey...)
+		return nil, identity.PeerID(pid), nil
+	}
+	// RSA/ECDSA legacy libp2p keys are verified downstream by go-libp2p's listener.
+	return nil, "", nil
 }

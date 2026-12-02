@@ -175,7 +175,7 @@ func (r *Record) Get[E any, P entryPtr[E]]() (E, error) {
 	if !ok {
 		return e, fmt.Errorf("%w: %q", ErrMissing, key)
 	}
-	if err := P(&e).UnmarshalValue(raw); err != nil {
+	if err := P(&e).UnmarshalValue(bytes.Clone(raw)); err != nil {
 		var zero E
 		return zero, fmt.Errorf("ENR key %q: %w", key, err)
 	}

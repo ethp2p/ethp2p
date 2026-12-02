@@ -160,29 +160,66 @@ func (c *Conn) startPrefix() {
 	}
 }
 
+func (e *Endpoint) registerConn(c *Conn) bool {
+	e.connsMu.Lock()
+	defer e.connsMu.Unlock()
+	if e.stopped.Load() {
+		return false
+	}
+	e.conns[c] = struct{}{}
+	return true
+}
+
+func (e *Endpoint) unregisterConn(c *Conn) {
+	e.connsMu.Lock()
+	delete(e.conns, c)
+	e.connsMu.Unlock()
+}
+
+func (e *Endpoint) cancelLiveConns() {
+	e.connsMu.Lock()
+	live := make([]*Conn, 0, len(e.conns))
+	for c := range e.conns {
+		live = append(live, c)
+	}
+	clear(e.conns)
+	e.connsMu.Unlock()
+	cause := &ConnClosedError{Code: wire.Closing}
+	for _, c := range live {
+		c.cancel(cause)
+	}
+}
+
 func newConn(raw *quic.Conn, ep *Endpoint, remote identity.PeerID, profile Profile, outbound, libEnabled, waitReady bool) *Conn {
 	var dual *dualView
 	if libEnabled {
 		dual = newDualView(raw, profile, waitReady)
 	}
 	ethCtx, cancelRaw := context.WithCancelCause(context.Background())
+	c := &Conn{outbound: outbound, profile: profile, conn: raw, ep: ep, ctx: ethCtx, dual: dual, remote: remote}
+	var stopRaw atomic.Pointer[func() bool]
 	cancelEth := func(cause error) {
 		cancelRaw(cause)
+		if fn := stopRaw.Swap(nil); fn != nil {
+			(*fn)()
+		}
+		ep.unregisterConn(c)
 		if dual != nil {
 			dual.abort()
 		}
 	}
-	stopEp := context.AfterFunc(ep.ctx, func() { cancelEth(&ConnClosedError{Code: wire.Closing}) })
-	stopRaw := context.AfterFunc(raw.Context(), func() {
+	c.cancel = cancelEth
+	stop := context.AfterFunc(raw.Context(), func() {
 		if ep.ctx.Err() != nil {
 			cancelEth(&ConnClosedError{Code: wire.Closing})
 			return
 		}
 		cancelEth(ConnError(context.Cause(raw.Context())))
 	})
-	context.AfterFunc(ethCtx, func() { stopEp(); stopRaw() })
-
-	c := &Conn{outbound: outbound, profile: profile, conn: raw, ep: ep, ctx: ethCtx, cancel: cancelEth, dual: dual, remote: remote}
+	stopRaw.Store(&stop)
+	if !ep.registerConn(c) {
+		cancelEth(&ConnClosedError{Code: wire.Closing})
+	}
 	c.maxDatagram.Store(defaultMaxDatagramSize)
 	return c
 }

@@ -786,6 +786,40 @@ func signRawEntries(key *identity.PrivKey, seq uint64, extra []entry) []byte {
 	}, extra...))
 }
 
+// retainingEntry is a test Entry whose UnmarshalValue retains its input slice
+// directly to verify Record.Get passes a defensive clone.
+type retainingEntry []byte
+
+func (retainingEntry) Key() string                     { return "custom" }
+func (e retainingEntry) MarshalValue() ([]byte, error) { return encodeBytes(e), nil }
+func (e *retainingEntry) UnmarshalValue(raw []byte) error {
+	*e = raw
+	return nil
+}
+
+func TestRecordGetClonesEntryBytes(t *testing.T) {
+	key := examplePrivateKey(t)
+	rec, err := Sign(key, 1, retainingEntry("hello"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := rec.Encode()
+	got, err := rec.Get[retainingEntry]()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range got {
+		got[i] ^= 0xff
+	}
+	after := rec.Encode()
+	if !bytes.Equal(before, after) {
+		t.Fatal("mutating slice returned via Record.Get corrupted Record.Encode")
+	}
+	if _, err := Decode(after); err != nil {
+		t.Fatalf("Record signature broken after Get slice mutation: %v", err)
+	}
+}
+
 // signEndpoints signs a record like Sign but without validating the endpoints,
 // so reader tests can build records that Sign refuses to produce.
 func signEndpoints(key *identity.PrivKey, seq uint64, endpoints ...netip.AddrPort) (*Record, error) {

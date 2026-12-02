@@ -70,6 +70,7 @@ func (t *Libp2pTransport) Dial(ctx context.Context, addr net.Addr, tlsConf *tls.
 	)
 	if atCap {
 		dialTLS = tlsConf.Clone()
+		dialTLS.SessionTicketsDisabled = true
 		dialTLS.NextProtos = []string{AlpnLibp2p}
 	} else {
 		dialTLS = libp2pDialConfig(tlsConf, &slot, append(slices.Clone(e.ethALPNs), AlpnLibp2p))
@@ -109,7 +110,7 @@ func (t *Libp2pTransport) Dial(ctx context.Context, addr net.Addr, tlsConf *tls.
 		return nil, ErrClosed
 	case <-ctx.Done():
 		conn.dual.abort()
-		conn.dual.closeLibp2p()
+		conn.dual.closeLibp2p(conn)
 		return nil, ctx.Err()
 	}
 }
@@ -208,6 +209,7 @@ type dualView struct {
 	cancelLibp2p context.CancelCauseFunc
 	prefix       *prefixRouter // nil in ProfileDirection mode
 	pubOnce      sync.Once
+	drainOnce    sync.Once
 	libReady     chan bool // non-nil only for outbound Libp2pTransport.Dial
 }
 
@@ -244,10 +246,35 @@ func (d *dualView) abort() {
 	})
 }
 
-func (d *dualView) closeLibp2p() {
+func (d *dualView) closeLibp2p(c *Conn) {
 	d.cancelLibp2p(ErrConnClosed)
 	if d.prefix != nil {
 		d.prefix.closeLibp2p()
+		return
+	}
+	d.drainOnce.Do(func() {
+		c.ep.wgMu.RLock()
+		if c.ep.stopped.Load() {
+			c.ep.wgMu.RUnlock()
+			return
+		}
+		c.ep.wg.Add(1)
+		c.ep.wgMu.RUnlock()
+		go func() {
+			defer c.ep.wg.Done()
+			drainClosedBidi(c.conn)
+		}()
+	})
+}
+
+func drainClosedBidi(raw *quic.Conn) {
+	ctx := raw.Context()
+	for {
+		s, err := raw.AcceptStream(ctx)
+		if err != nil {
+			return
+		}
+		resetBi(s, wire.Closing)
 	}
 }
 
@@ -266,7 +293,7 @@ func (c *libp2pConn) OpenStreamSync(ctx context.Context) (*quic.Stream, error) {
 }
 
 func (c *libp2pConn) CloseWithError(quic.ApplicationErrorCode, string) error {
-	c.dual.closeLibp2p()
+	c.dual.closeLibp2p((*Conn)(c))
 	return nil
 }
 

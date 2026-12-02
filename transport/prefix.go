@@ -63,7 +63,7 @@ func (r *prefixRouter) drainBidi(c *Conn) {
 			if err != nil {
 				if ctx.Err() == nil {
 					if reset, ok := errors.AsType[*quic.StreamError](err); ok && reset.Remote {
-						accepted.CancelWrite(quicCode(wire.Unspecified))
+						resetBi(accepted, wire.Unspecified)
 					} else {
 						resetBi(accepted, wire.TimeoutOr(err, wire.BadHeader))
 					}

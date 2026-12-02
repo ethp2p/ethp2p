@@ -45,6 +45,8 @@ type Endpoint struct {
 	nativeAtCapacity atomic.Bool
 
 	stopped   atomic.Bool
+	connsMu   sync.Mutex
+	conns     map[*Conn]struct{}
 	wgMu      sync.RWMutex
 	wg        sync.WaitGroup
 	closeOnce sync.Once
@@ -87,6 +89,7 @@ func NewEndpoint(key *identity.PrivKey, pc net.PacketConn, cfg Config) (*Endpoin
 		ctx:             ctx,
 		cancel:          cancel,
 		ethQ:            make(chan *Conn, maxPendingAccepts),
+		conns:           make(map[*Conn]struct{}),
 	}
 	return ep, nil
 }
@@ -141,6 +144,7 @@ func (e *Endpoint) Close() error {
 	e.closeOnce.Do(func() {
 		e.stopped.Store(true)
 		e.cancel()
+		e.cancelLiveConns()
 		e.closeErr = e.raw.Close()
 		e.wgMu.Lock()
 		e.wgMu.Unlock()
@@ -197,7 +201,7 @@ func (e *Endpoint) Dial(ctx context.Context, addr net.Addr, expected identity.Pe
 		protos = append(slices.Clone(protos), AlpnLibp2p)
 	}
 	var slot remoteIdentitySlot
-	raw, release, err := e.dialRaw(ctx, addr, e.handshaker.connConfig(&slot, expected, protos))
+	raw, release, err := e.dialRaw(ctx, addr, e.handshaker.connConfig(&slot, expected, protos, libEnabled))
 	if err != nil {
 		return nil, ConnError(err)
 	}
@@ -213,7 +217,7 @@ func (e *Endpoint) Dial(ctx context.Context, addr net.Addr, expected identity.Pe
 		return nil, ErrDialLegacyPeer
 	}
 	profile, ok := profileFromALPN(alpn)
-	if !ok {
+	if !ok || slot.pubKey == nil {
 		_ = raw.CloseWithError(appFailure, "unsupported negotiated protocol")
 		return nil, fmt.Errorf("unsupported negotiated protocol %q", alpn)
 	}
@@ -291,8 +295,12 @@ func (e *Endpoint) acceptLoop(ln *quic.Listener) {
 			e.lib.offer(raw)
 		case AlpnEthp2pPrefix, AlpnEthp2pDir:
 			profile, _ := profileFromALPN(alpn)
-			peer := raw.Context().Value(remoteIdentityContextKey{}).(*remoteIdentitySlot).pubKey.PeerID()
-			e.enqueueConn(raw, peer, profile, false, false)
+			slot := raw.Context().Value(remoteIdentityContextKey{}).(*remoteIdentitySlot)
+			if slot.pubKey == nil {
+				_ = raw.CloseWithError(appFailure, "secp256k1 identity required")
+				continue
+			}
+			e.enqueueConn(raw, slot.pubKey.PeerID(), profile, false, false)
 		default:
 			_ = raw.CloseWithError(appFailure, "unsupported negotiated protocol")
 		}

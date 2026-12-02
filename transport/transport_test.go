@@ -3,10 +3,17 @@ package transport
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/asn1"
 	"errors"
 	"io"
+	"math/big"
 	"net"
 	"runtime"
 	"sync"
@@ -70,7 +77,7 @@ func newTestNode(t *testing.T, cfg Config, dual bool) *testNode {
 func (n *testNode) clientTLS(expect identity.PeerID) (*tls.Config, *atomic.Bool) {
 	var called atomic.Bool
 	var slot remoteIdentitySlot
-	cfg := n.ep.handshaker.connConfig(&slot, expect, []string{AlpnLibp2p})
+	cfg := n.ep.handshaker.connConfig(&slot, expect, []string{AlpnLibp2p}, true)
 	orig := cfg.VerifyPeerCertificate
 	cfg.VerifyPeerCertificate = func(rawCerts [][]byte, verified [][]*x509.Certificate) error {
 		called.Store(true)
@@ -848,7 +855,7 @@ func TestShutdownJoinsAllGoroutines(t *testing.T) {
 	bg.Go(func() { _, _ = cliLN.Accept(ctx) })
 	bg.Go(func() {
 		var slot remoteIdentitySlot
-		tlsCfg := cliEP.handshaker.connConfig(&slot, srvEP.PeerID(), []string{AlpnLibp2p})
+		tlsCfg := cliEP.handshaker.connConfig(&slot, srvEP.PeerID(), []string{AlpnLibp2p}, true)
 		_, _ = cliLib.Dial(ctx, srvEP.Addr(), tlsCfg)
 	})
 
@@ -868,6 +875,17 @@ func TestShutdownJoinsAllGoroutines(t *testing.T) {
 	}
 	if err := srvEP.Close(); err != nil {
 		t.Fatalf("srvEP.Close: %v", err)
+	}
+	// Live Conn contexts MUST already be closed synchronously on Endpoint.Close return.
+	select {
+	case <-cliConn.Context().Done():
+	default:
+		t.Fatal("cliConn.Context().Done() not closed when cliEP.Close returned")
+	}
+	select {
+	case <-srvConn.Context().Done():
+	default:
+		t.Fatal("srvConn.Context().Done() not closed when srvEP.Close returned")
 	}
 	_ = cliPC.Close()
 	_ = srvPC.Close()
@@ -894,4 +912,129 @@ func TestShutdownJoinsAllGoroutines(t *testing.T) {
 	if got := runtime.NumGoroutine(); got > baseline {
 		t.Fatalf("goroutine leak: got %d, baseline %d", got, baseline)
 	}
+}
+
+func TestDirectionTrimDrainsRemoteBidiStreams(t *testing.T) {
+	ctx := testCtx(t)
+	srv := newTestNode(t, Interop().WithProfiles(ProfileDirection), true)
+	cli := newTestNode(t, Interop().WithProfiles(ProfileDirection), true)
+
+	srvAccCh := acceptAsync(ctx, srv.ep.Accept)
+	cliEth, err := cli.ep.Dial(ctx, srv.ep.Addr(), srv.ep.PeerID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvEth := (<-srvAccCh).v
+	cliEth.ReleaseLibp2p()
+	srvEth.ReleaseLibp2p()
+	srvLib, err := srv.ln.Accept(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cliLib, err := cli.ln.Accept(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Trim the server's libp2p view while the client still holds its libp2p view.
+	if err := srvLib.CloseWithError(0, "trimmed"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Client opens several bidi streams and writes data; server's drainer must reset them
+	// so native uni streams continue unimpeded.
+	for range 8 {
+		st, err := cliLib.OpenStreamSync(ctx)
+		if err != nil {
+			t.Fatalf("client open bidi after server trim: %v", err)
+		}
+		_, _ = st.Write([]byte("flood"))
+		_ = st.Close()
+		var b [1]byte
+		_, err = st.Read(b[:])
+		if se, ok := errors.AsType[*quic.StreamError](err); !ok || !se.Remote {
+			t.Fatalf("expected remote reset on drained bidi stream, got %v", err)
+		}
+	}
+
+	// Native uni stream still delivers cleanly.
+	send, err := cliEth.OpenUniStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recvCh := acceptAsync(ctx, srvEth.AcceptUniStream)
+	if _, err := send.Write([]byte("native-ok")); err != nil {
+		t.Fatal(err)
+	}
+	if err := send.Close(); err != nil {
+		t.Fatal(err)
+	}
+	recv := (<-recvCh).v
+	got, err := io.ReadAll(recv)
+	if err != nil || string(got) != "native-ok" {
+		t.Fatalf("native uni after trim = %q, %v", got, err)
+	}
+}
+
+func TestPlainLibp2pEd25519PeerAccepted(t *testing.T) {
+	ctx := testCtx(t)
+	srv := newTestNode(t, Interop().WithProfiles(ProfilePrefix), true)
+
+	// Build a stock Ed25519 libp2p-style TLS certificate offering plain AlpnLibp2p.
+	edPub, edPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPubDER, err := x509.MarshalPKIXPublicKey(certKey.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	protoPub := append(bytes.Clone(ed25519ProtoPrefix), edPub...)
+	sig := ed25519.Sign(edPriv, append([]byte(certLibp2pPubkeyDst), certPubDER...))
+	extVal, err := asn1.Marshal(signedKey{PubKey: protoPub, Signature: sig})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:    big.NewInt(1),
+		NotBefore:       time.Now().Add(-time.Hour),
+		NotAfter:        time.Now().Add(time.Hour),
+		ExtraExtensions: []pkix.Extension{{Id: certLibp2pPubkeyExt, Value: extVal}},
+	}
+	certDER, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, certKey.Public(), certKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cliPC, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cliPC.Close()
+	cliTr := &quic.Transport{Conn: cliPC}
+	defer cliTr.Close()
+
+	tlsCfg := &tls.Config{
+		MinVersion:             tls.VersionTLS13,
+		InsecureSkipVerify:     true,
+		SessionTicketsDisabled: true,
+		Certificates:           []tls.Certificate{{Certificate: [][]byte{certDER}, PrivateKey: certKey}},
+		NextProtos:             []string{AlpnLibp2p},
+	}
+	raw, err := cliTr.Dial(ctx, srv.ep.Addr(), tlsCfg, Interop().quicConfig())
+	if err != nil {
+		t.Fatalf("Ed25519 plain libp2p dial failed: %v", err)
+	}
+	defer raw.CloseWithError(0, "done")
+	if alpn := raw.ConnectionState().TLS.NegotiatedProtocol; alpn != AlpnLibp2p {
+		t.Fatalf("alpn = %q, want %q", alpn, AlpnLibp2p)
+	}
+	srvLib, err := srv.ln.Accept(ctx)
+	if err != nil {
+		t.Fatalf("srv.ln.Accept Ed25519 peer: %v", err)
+	}
+	defer srvLib.CloseWithError(0, "done")
 }
