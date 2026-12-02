@@ -90,7 +90,7 @@ func Decode(raw []byte) (*Record, error) {
 	if signature.kind != rlpString || len(signature.payload) != 64 {
 		return nil, errors.New("ENR signature must contain 64 bytes")
 	}
-	seq, err := decodeUint[uint64](root.children[1])
+	seq, err := root.children[1].decodeUint[uint64]()
 	if err != nil {
 		return nil, fmt.Errorf("invalid ENR sequence: %w", err)
 	}

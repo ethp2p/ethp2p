@@ -54,7 +54,7 @@ func ReadLimit(r io.Reader, maxLen func(Type) int) (Type, []byte, error) {
 	}
 	length, err := readMinimalUvarint(r)
 	if err != nil {
-		if err == io.EOF {
+		if errors.Is(err, io.EOF) {
 			err = io.ErrUnexpectedEOF
 		}
 		return 0, nil, err
@@ -64,7 +64,7 @@ func ReadLimit(r io.Reader, maxLen func(Type) int) (Type, []byte, error) {
 	}
 	payload := make([]byte, length)
 	if _, err := io.ReadFull(r, payload); err != nil {
-		if err == io.EOF {
+		if errors.Is(err, io.EOF) {
 			err = io.ErrUnexpectedEOF
 		}
 		return 0, nil, err

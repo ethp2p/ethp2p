@@ -166,8 +166,8 @@ func authenticateCert(rawCerts [][]byte, allowAnyLibp2p bool) (*identity.PubKey,
 		return nil, "", fmt.Errorf("unmarshal identity key: %w", err)
 	}
 	// Stock go-libp2p plain AlpnLibp2p peer with a non-secp256k1 identity.
-	if len(binding.PubKey) == len(ed25519ProtoPrefix)+ed25519.PublicKeySize && bytes.HasPrefix(binding.PubKey, ed25519ProtoPrefix) {
-		edPub := ed25519.PublicKey(binding.PubKey[len(ed25519ProtoPrefix):])
+	if rawKey, ok := bytes.CutPrefix(binding.PubKey, ed25519ProtoPrefix); ok && len(rawKey) == ed25519.PublicKeySize {
+		edPub := ed25519.PublicKey(rawKey)
 		if !ed25519.Verify(edPub, msg, binding.Signature) {
 			return nil, "", errInvalidSig
 		}

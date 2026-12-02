@@ -1,6 +1,7 @@
 package ethp2p
 
 import (
+	"cmp"
 	"context"
 	"sync"
 	"time"
@@ -69,7 +70,7 @@ func (p *Peer) Context() context.Context { return p.ctx }
 
 // OpenUniStream opens a unidirectional stream to p and writes the protocol header.
 func (p *Peer) OpenUniStream(ctx context.Context) (*quic.SendStream, error) {
-	return openWithHeader(ctx, p, p.pc.conn.OpenUniStream, func(s *quic.SendStream, code wire.Code) {
+	return p.openWithHeader(ctx, p.pc.conn.OpenUniStream, func(s *quic.SendStream, code wire.Code) {
 		s.CancelWrite(quicCode(code))
 	})
 }
@@ -87,7 +88,7 @@ func (p *Peer) OpenStream(ctx context.Context) (*quic.Stream, error) {
 	if p.pc.conn.Profile() == transport.ProfileDirection {
 		return nil, transport.ErrBidiDisabled
 	}
-	return openWithHeader(ctx, p, p.pc.conn.OpenStream, resetBi)
+	return p.openWithHeader(ctx, p.pc.conn.OpenStream, resetBi)
 }
 
 // AcceptStream accepts the next incoming bidirectional stream for this protocol.
@@ -115,7 +116,7 @@ func (p *Peer) closeRoute(cause error) ([]*quic.ReceiveStream, []*quic.Stream) {
 	return uni, bidi
 }
 
-func (p *Peer) closedErr() error { return cmpOrErr(context.Cause(p.ctx), ErrPeerClosed) }
+func (p *Peer) closedErr() error { return cmp.Or(context.Cause(p.ctx), ErrPeerClosed) }
 
 func (p *Peer) streamErr(ctx context.Context, err error) error {
 	if p.ctx.Err() != nil {
@@ -138,9 +139,8 @@ type deadlineWriter interface {
 	SetWriteDeadline(time.Time) error
 }
 
-func openWithHeader[S deadlineWriter](
+func (p *Peer) openWithHeader[S deadlineWriter](
 	ctx context.Context,
-	p *Peer,
 	openFn func(context.Context) (S, error),
 	abortFn func(S, wire.Code),
 ) (S, error) {

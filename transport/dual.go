@@ -258,12 +258,8 @@ func (d *dualView) closeLibp2p(c *Conn) {
 			c.ep.wgMu.RUnlock()
 			return
 		}
-		c.ep.wg.Add(1)
+		c.ep.wg.Go(func() { drainClosedBidi(c.conn) })
 		c.ep.wgMu.RUnlock()
-		go func() {
-			defer c.ep.wg.Done()
-			drainClosedBidi(c.conn)
-		}()
 	})
 }
 

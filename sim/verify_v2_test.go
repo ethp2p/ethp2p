@@ -1,6 +1,7 @@
 package sim
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/sha256"
@@ -771,7 +772,7 @@ func (n *prioRelayNode) handleInbound(ctx context.Context, pp *prioPeer, s *quic
 	}
 	m := broadcast.Manifest{
 		ObjectID: objID, Commitment: comm, SchemeID: rs.SchemeID,
-		ObjectLength: objLen, Params: append([]byte(nil), params...),
+		ObjectLength: objLen, Params: bytes.Clone(params),
 	}
 
 	n.mu.Lock()

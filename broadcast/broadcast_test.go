@@ -479,7 +479,7 @@ func newTestNode(t *testing.T, limits broadcast.Limits) *testNode {
 		_ = pc.Close()
 		t.Fatal(err)
 	}
-	serveCtx, serveCancel := context.WithCancel(context.Background())
+	serveCtx, serveCancel := context.WithCancel(t.Context())
 	serveDone := make(chan struct{})
 	go func() {
 		defer close(serveDone)

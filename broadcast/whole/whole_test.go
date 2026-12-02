@@ -204,7 +204,6 @@ type liveNode struct {
 	stack     *ethp2p.Stack
 	eng       *broadcast.Engine
 	addr      netip.AddrPort
-	serveStop context.CancelFunc
 	serveDone chan struct{}
 	closeOnce sync.Once
 }
@@ -242,11 +241,10 @@ func newLiveNode(t *testing.T) *liveNode {
 		_ = pc.Close()
 		t.Fatal(err)
 	}
-	serveCtx, serveCancel := context.WithCancel(context.Background())
 	serveDone := make(chan struct{})
 	go func() {
 		defer close(serveDone)
-		_ = ethp2p.Serve(serveCtx, st, ethp2p.ServeOptions{})
+		_ = ethp2p.Serve(t.Context(), st, ethp2p.ServeOptions{})
 	}()
 	n := &liveNode{
 		pc:        pc,
@@ -254,12 +252,10 @@ func newLiveNode(t *testing.T) *liveNode {
 		stack:     st,
 		eng:       eng,
 		addr:      pc.LocalAddr().(*net.UDPAddr).AddrPort(),
-		serveStop: serveCancel,
 		serveDone: serveDone,
 	}
 	t.Cleanup(func() {
 		n.closeOnce.Do(func() {
-			n.serveStop()
 			_ = n.eng.Close()
 			_ = n.stack.Close()
 			<-n.serveDone

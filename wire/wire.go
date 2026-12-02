@@ -172,7 +172,7 @@ func ReadHeader(r io.Reader) (Protocol, error) {
 	var head [MaxHeaderLen]byte
 	for i := range head {
 		if _, err := io.ReadFull(r, head[i:i+1]); err != nil {
-			if err == io.EOF && i > 0 {
+			if errors.Is(err, io.EOF) && i > 0 {
 				err = io.ErrUnexpectedEOF
 			}
 			return 0, err

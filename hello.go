@@ -1,6 +1,7 @@
 package ethp2p
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"io"
@@ -86,7 +87,7 @@ func exchangeHello(
 	if timeoutCtx.Err() != nil {
 		return nil, nil, wire.Timeout, &transport.ConnClosedError{Code: wire.Timeout}
 	}
-	code := wire.TimeoutOr(cmpOrErr(recvErr, sendErr), wire.ControlViolation)
+	code := wire.TimeoutOr(cmp.Or(recvErr, sendErr), wire.ControlViolation)
 	return nil, nil, code, &transport.ConnClosedError{Code: code}
 }
 
@@ -140,7 +141,7 @@ func recvHello(ctx context.Context, conn *transport.Conn) (protos []wire.Protoco
 			if n > 0 {
 				return errControlViolation
 			}
-			if rerr == io.EOF {
+			if errors.Is(rerr, io.EOF) {
 				return nil
 			}
 			if rerr != nil {

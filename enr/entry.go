@@ -95,7 +95,7 @@ func (e *EntryEthp2p) UnmarshalValue(raw []byte) error {
 	if err != nil {
 		return err
 	}
-	flags, err := decodeUint[uint8](item)
+	flags, err := item.decodeUint[uint8]()
 	if err != nil {
 		return err
 	}
@@ -184,7 +184,7 @@ func unmarshalPort(raw []byte, dst *uint16) error {
 	if err != nil {
 		return err
 	}
-	port, err := decodeUint[uint16](item)
+	port, err := item.decodeUint[uint16]()
 	if err != nil {
 		return err
 	}

@@ -1,6 +1,7 @@
 package ethp2p
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -211,7 +212,7 @@ func (s *Stack) commitConn(
 }
 
 func (s *Stack) onConnClosed(pc *peerConn) {
-	cause := cmpOrErr(context.Cause(pc.conn.Context()), &transport.ConnClosedError{Code: wire.Closing})
+	cause := cmp.Or(context.Cause(pc.conn.Context()), error(&transport.ConnClosedError{Code: wire.Closing}))
 	s.mu.Lock()
 	uni, bidi := s.retireLocked(pc, wrapPeerCause(cause), true)
 	s.mu.Unlock()
@@ -325,7 +326,7 @@ func withDeadlineCancel(ctx context.Context, setDeadline func(time.Time) error, 
 	stop := context.AfterFunc(ctx, func() { _ = setDeadline(time.Now()) })
 	err := fn()
 	if !stop() {
-		return cmpOrErr(err, ctx.Err())
+		return cmp.Or(err, ctx.Err())
 	}
 	return err
 }
@@ -348,11 +349,4 @@ func resetQueuedStreams(uni []*quic.ReceiveStream, bidi []*quic.Stream, code wir
 	for _, s := range bidi {
 		resetBi(s, code)
 	}
-}
-
-func cmpOrErr(a, b error) error {
-	if a != nil {
-		return a
-	}
-	return b
 }

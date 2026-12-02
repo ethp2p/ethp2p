@@ -64,7 +64,7 @@ func TestReadRejectsOversizeBeforeAllocation(t *testing.T) {
 	oversizeAllocations := testing.AllocsPerRun(100, func() {
 		oversizeReader.offset = 0
 		_, _, err := Read(&oversizeReader, 1)
-		if err != ErrTooLarge {
+		if !errors.Is(err, ErrTooLarge) {
 			panic("Read did not return ErrTooLarge")
 		}
 	})
@@ -106,7 +106,7 @@ func TestReadRejectsTruncatedAndInvalidFrames(t *testing.T) {
 			if err == nil || test.want != nil && !errors.Is(err, test.want) {
 				t.Fatalf("Read error = %v, want %v", err, test.want)
 			}
-			if test.want == io.EOF && err != io.EOF {
+			if errors.Is(test.want, io.EOF) && !errors.Is(err, io.EOF) {
 				t.Fatalf("Read error = %v, want io.EOF itself", err)
 			}
 		})

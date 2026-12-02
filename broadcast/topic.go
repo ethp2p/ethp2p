@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -248,12 +249,9 @@ func (t *Topic) Peers() []identity.PeerID {
 	t.call(context.Background(), func() {
 		seen := make(map[identity.PeerID]struct{}, len(t.members))
 		for _, m := range t.members {
-			if _, ok := seen[m.id]; !ok {
-				seen[m.id] = struct{}{}
-				out = append(out, m.id)
-			}
+			seen[m.id] = struct{}{}
 		}
-		slices.Sort(out)
+		out = slices.Sorted(maps.Keys(seen))
 	})
 	return out
 }
@@ -828,11 +826,9 @@ func (t *Topic) evictExpired(now time.Time) {
 			t.stats.ExpiredUnresolved++
 		}
 	}
-	for objID, exp := range t.retired {
-		if !now.Before(exp) {
-			delete(t.retired, objID)
-		}
-	}
+	maps.DeleteFunc(t.retired, func(_ ObjectID, exp time.Time) bool {
+		return !now.Before(exp)
+	})
 }
 
 func (t *Topic) earliestExpiry() (time.Time, bool) {

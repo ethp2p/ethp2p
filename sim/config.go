@@ -50,9 +50,9 @@ type TopologyGenerate struct {
 type Strategy struct {
 	Name              string `yaml:"name" json:"name"`
 	RelayMode         string `yaml:"relay_mode,omitempty" json:"relay_mode,omitempty"`
-	DataShards        int    `yaml:"data_shards,omitempty" json:"data_shards,omitempty"`
-	ParityShards      int    `yaml:"parity_shards,omitempty" json:"parity_shards,omitempty"`
-	ForwardMultiplier int    `yaml:"forward_multiplier,omitempty" json:"forward_multiplier,omitempty"`
+	DataShards        int    `yaml:"data_shards,omitempty" json:"data_shards,omitzero"`
+	ParityShards      int    `yaml:"parity_shards,omitempty" json:"parity_shards,omitzero"`
+	ForwardMultiplier int    `yaml:"forward_multiplier,omitempty" json:"forward_multiplier,omitzero"`
 }
 
 // RSConfig resolves RS coding parameters, applying defaults for omitted fields.
@@ -229,9 +229,7 @@ func (rc *RunConfig) BuildTraceHeaderOptions(topo Topology) (TraceHeaderOptions,
 // NewScenario builds a Scenario from this config, selecting the
 // environment based on the driver ("shadow" or "simnet").
 func (rc *RunConfig) NewScenario(driver string, logger *slog.Logger) (*Scenario, error) {
-	if driver == "" {
-		driver = rc.Simulation.Driver
-	}
+	driver = cmp.Or(driver, rc.Simulation.Driver)
 	if driver == "" {
 		return nil, fmt.Errorf("no driver specified: set simulation.driver in config or pass driver argument")
 	}

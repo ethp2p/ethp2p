@@ -101,7 +101,7 @@ func newFullDualNode(t *testing.T, cfg transport.Config, customProto wire.Protoc
 		t.Fatalf("ep.Start: %v", err)
 	}
 
-	serveCtx, serveCancel := context.WithCancel(context.Background())
+	serveCtx, serveCancel := context.WithCancel(t.Context())
 	serveDone := make(chan error, 1)
 	go func() {
 		serveDone <- ethp2p.Serve(serveCtx, stack, ethp2p.ServeOptions{})
