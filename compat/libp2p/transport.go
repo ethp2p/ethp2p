@@ -193,7 +193,11 @@ func toQuicMultiaddr(na net.Addr, version quic.Version) (ma.Multiaddr, error) {
 	if err != nil {
 		return nil, err
 	}
-	return udpMA.Encapsulate(quicV1MA), nil
+	quicMA := udpMA.Encapsulate(quicV1MA)
+	if !dialMatcher.Matches(quicMA) {
+		return nil, fmt.Errorf("address %s is not a UDP address", na)
+	}
+	return quicMA, nil
 }
 
 func fromQuicMultiaddr(addr ma.Multiaddr) (*net.UDPAddr, error) {

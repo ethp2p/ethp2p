@@ -13,13 +13,9 @@ import (
 	"testing"
 	"time"
 
-	ethp2p "github.com/ethp2p/ethp2p"
-	"github.com/ethp2p/ethp2p/broadcast"
-	"github.com/ethp2p/ethp2p/broadcast/rs"
 	compatlibp2p "github.com/ethp2p/ethp2p/compat/libp2p"
 	"github.com/ethp2p/ethp2p/identity"
 	"github.com/ethp2p/ethp2p/transport"
-	"github.com/ethp2p/ethp2p/transport/transporttest"
 	"github.com/ethp2p/ethp2p/wire"
 	"github.com/libp2p/go-libp2p"
 	"github.com/libp2p/go-libp2p/core/connmgr"
@@ -31,22 +27,15 @@ import (
 	"github.com/libp2p/go-libp2p/core/protocol"
 	tpt "github.com/libp2p/go-libp2p/core/transport"
 	"github.com/libp2p/go-libp2p/p2p/net/swarm"
-	libp2pquic "github.com/libp2p/go-libp2p/p2p/transport/quic"
 	ma "github.com/multiformats/go-multiaddr"
+	manet "github.com/multiformats/go-multiaddr/net"
 	"github.com/quic-go/quic-go"
 )
 
-type endpointFixture struct {
-	ep     *transport.Endpoint
-	lib    *transport.Libp2pTransport
-	eth    *transport.Ethp2pTransport
-	packet net.PacketConn
-	ethKey *identity.PrivKey
-	libKey ic.PrivKey
-}
-
 type dualNode struct {
-	*endpointFixture
+	key  *identity.PrivKey
+	pc   net.PacketConn
+	ep   *transport.Endpoint
 	host host.Host
 }
 
@@ -57,55 +46,59 @@ func testContext(t *testing.T) context.Context {
 	return ctx
 }
 
-func toLibp2pPrivKey(t *testing.T, key *identity.PrivKey) ic.PrivKey {
+func newDualNode(t *testing.T, cfg transport.Config, opts ...libp2p.Option) *dualNode {
 	t.Helper()
-	priv, err := ic.UnmarshalSecp256k1PrivateKey(key.Bytes())
+	key, err := identity.GenPrivKey()
 	if err != nil {
 		t.Fatal(err)
 	}
-	return priv
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ep, hostOpt, err := compatlibp2p.NewEndpoint(key, pc, cfg)
+	if err != nil {
+		_ = pc.Close()
+		t.Fatal(err)
+	}
+	allOpts := append([]libp2p.Option{hostOpt}, opts...)
+	h, err := libp2p.New(allOpts...)
+	if err != nil {
+		_ = ep.Close()
+		_ = pc.Close()
+		t.Fatal(err)
+	}
+	if err := ep.Start(); err != nil {
+		_ = h.Close()
+		_ = ep.Close()
+		_ = pc.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = h.Close()
+		_ = ep.Close()
+		_ = pc.Close()
+	})
+	return &dualNode{key: key, pc: pc, ep: ep, host: h}
 }
 
-func newEndpointFixture(t *testing.T, ethEnabled, start bool, cfg transport.Config) *endpointFixture {
+func (n *dualNode) addrInfo() peer.AddrInfo {
+	return peer.AddrInfo{ID: n.host.ID(), Addrs: n.host.Addrs()}
+}
+
+func newStockLibp2pHost(t *testing.T, secp256k1Key bool) host.Host {
 	t.Helper()
-	ethKey, err := identity.GenPrivKey()
-	if err != nil {
-		t.Fatal(err)
+	opts := []libp2p.Option{
+		libp2p.ListenAddrStrings("/ip4/127.0.0.1/udp/0/quic-v1"),
 	}
-	libKey := toLibp2pPrivKey(t, ethKey)
-	packet, err := net.ListenPacket("udp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = packet.Close() })
-
-	ep, err := transport.NewEndpoint(ethKey, packet, cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = ep.Close() })
-
-	lib := ep.Libp2p()
-	var eth *transport.Ethp2pTransport
-	if ethEnabled {
-		eth = ep.Ethp2p()
-	}
-	if start {
-		if err := ep.Start(); err != nil {
+	if secp256k1Key {
+		key, _, err := ic.GenerateSecp256k1Key(rand.Reader)
+		if err != nil {
 			t.Fatal(err)
 		}
+		opts = append(opts, libp2p.Identity(key))
 	}
-	return &endpointFixture{ep: ep, lib: lib, eth: eth, packet: packet, ethKey: ethKey, libKey: libKey}
-}
-
-func newHost(t *testing.T, lib *transport.Libp2pTransport, libKey ic.PrivKey, opts ...libp2p.Option) host.Host {
-	t.Helper()
-	hostOpts := append([]libp2p.Option{
-		libp2p.Identity(libKey),
-		libp2p.Transport(compatlibp2p.NewTransport(lib)),
-		libp2p.ListenAddrStrings("/ip4/127.0.0.1/udp/0/quic-v1"),
-	}, opts...)
-	h, err := libp2p.New(hostOpts...)
+	h, err := libp2p.New(opts...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -113,26 +106,76 @@ func newHost(t *testing.T, lib *transport.Libp2pTransport, libKey ic.PrivKey, op
 	return h
 }
 
-func newHostNode(t *testing.T, ethEnabled bool, cfg transport.Config, opts ...libp2p.Option) *dualNode {
+func newDirectTransport(
+	t *testing.T,
+	cfg transport.Config,
+	gater connmgr.ConnectionGater,
+	rcmgr network.ResourceManager,
+) (*transport.Endpoint, tpt.Transport, tpt.Listener, peer.ID) {
 	t.Helper()
-	f := newEndpointFixture(t, ethEnabled, true, cfg)
-	return &dualNode{endpointFixture: f, host: newHost(t, f.lib, f.libKey, opts...)}
-}
-
-func newDirectTransport(t *testing.T, ethEnabled bool, cfg transport.Config, gater connmgr.ConnectionGater, rcmgr network.ResourceManager) (*endpointFixture, tpt.Transport, tpt.Listener, peer.ID) {
-	t.Helper()
-	f := newEndpointFixture(t, ethEnabled, true, cfg)
-	tr, err := compatlibp2p.NewTransport(f.lib)(f.libKey, nil, gater, rcmgr)
+	key, err := identity.GenPrivKey()
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = tr.(io.Closer).Close() })
+	lpKey, err := ic.UnmarshalSecp256k1PrivateKey(key.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ep, err := transport.NewEndpoint(key, pc, cfg)
+	if err != nil {
+		_ = pc.Close()
+		t.Fatal(err)
+	}
+	lib := ep.EnableLibp2p()
+	ep.SetNativeAtCapacity(true)
+	if err := ep.Start(); err != nil {
+		_ = ep.Close()
+		_ = pc.Close()
+		t.Fatal(err)
+	}
+	tr, err := compatlibp2p.NewTransport(lib)(lpKey, nil, gater, rcmgr)
+	if err != nil {
+		_ = ep.Close()
+		_ = pc.Close()
+		t.Fatal(err)
+	}
 	ln, err := tr.Listen(ma.StringCast("/ip4/127.0.0.1/udp/0/quic-v1"))
 	if err != nil {
+		_ = tr.(io.Closer).Close()
+		_ = ep.Close()
+		_ = pc.Close()
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = ln.Close() })
-	return f, tr, ln, peer.ID(f.ep.PeerID())
+	t.Cleanup(func() {
+		_ = ln.Close()
+		_ = tr.(io.Closer).Close()
+		_ = ep.Close()
+		_ = pc.Close()
+	})
+	return ep, tr, ln, peer.ID(ep.PeerID())
+}
+
+func quicUDPAddr(t *testing.T, h host.Host) *net.UDPAddr {
+	t.Helper()
+	quicV1 := ma.StringCast("/quic-v1")
+	for _, addr := range h.Addrs() {
+		if _, err := addr.ValueForProtocol(ma.P_QUIC_V1); err != nil {
+			continue
+		}
+		na, err := manet.ToNetAddr(addr.Decapsulate(quicV1))
+		if err != nil {
+			continue
+		}
+		if ua, ok := na.(*net.UDPAddr); ok {
+			return ua
+		}
+	}
+	t.Fatalf("no /quic-v1 UDP address found in %v", h.Addrs())
+	return nil
 }
 
 func installEchoHandler(h host.Host, proto protocol.ID) {
@@ -142,29 +185,116 @@ func installEchoHandler(h host.Host, proto protocol.ID) {
 	})
 }
 
-func writeAndClose(t *testing.T, w io.Writer, closeWrite func() error, data []byte) {
+func waitConnEvent(t *testing.T, ctx context.Context, h host.Host, p peer.ID, want network.Connectedness) {
 	t.Helper()
-	if _, err := w.Write(data); err != nil {
-		t.Fatal(err)
+	ch := make(chan struct{}, 1)
+	signal := func() {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
 	}
-	if err := closeWrite(); err != nil {
-		t.Fatal(err)
+	nb := &network.NotifyBundle{
+		ConnectedF: func(_ network.Network, c network.Conn) {
+			if c.RemotePeer() == p {
+				signal()
+			}
+		},
+		DisconnectedF: func(_ network.Network, c network.Conn) {
+			if c.RemotePeer() == p {
+				signal()
+			}
+		},
+	}
+	h.Network().Notify(nb)
+	defer h.Network().StopNotify(nb)
+
+	for h.Network().Connectedness(p) != want {
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for peer %s connectedness=%v (got %v): %v",
+				p, want, h.Network().Connectedness(p), ctx.Err())
+		}
 	}
 }
 
-func readExpect(t *testing.T, r io.Reader, want []byte, label string) {
+type asyncResult[T any] struct {
+	v   T
+	err error
+}
+
+func startAsync[T any](fn func() (T, error)) <-chan asyncResult[T] {
+	ch := make(chan asyncResult[T], 1)
+	go func() {
+		v, err := fn()
+		ch <- asyncResult[T]{v: v, err: err}
+	}()
+	return ch
+}
+
+// connectDualViaHost dials nodeA.host -> nodeB.host and releases both native views.
+func connectDualViaHost(t *testing.T, ctx context.Context, nodeA, nodeB *dualNode) (ethConnA, ethConnB *transport.Conn) {
 	t.Helper()
-	got, err := io.ReadAll(r)
-	if err != nil || !bytes.Equal(got, want) {
-		t.Fatalf("%s = (%x, %v), want %x", label, got, err, want)
+	acceptA := startAsync(func() (*transport.Conn, error) {
+		c, err := nodeA.ep.Accept(ctx)
+		if err == nil {
+			c.ReleaseLibp2p()
+		}
+		return c, err
+	})
+	acceptB := startAsync(func() (*transport.Conn, error) {
+		c, err := nodeB.ep.Accept(ctx)
+		if err == nil {
+			c.ReleaseLibp2p()
+		}
+		return c, err
+	})
+	if err := nodeA.host.Connect(ctx, nodeB.addrInfo()); err != nil {
+		t.Fatalf("host.Connect: %v", err)
 	}
+	resA := <-acceptA
+	if resA.err != nil {
+		t.Fatalf("nodeA.ep.Accept: %v", resA.err)
+	}
+	resB := <-acceptB
+	if resB.err != nil {
+		t.Fatalf("nodeB.ep.Accept: %v", resB.err)
+	}
+	waitConnEvent(t, ctx, nodeA.host, nodeB.host.ID(), network.Connected)
+	waitConnEvent(t, ctx, nodeB.host, nodeA.host.ID(), network.Connected)
+	return resA.v, resB.v
+}
+
+// connectDualViaNative dials nodeA.ep -> nodeB.ep and releases both libp2p views.
+func connectDualViaNative(t *testing.T, ctx context.Context, nodeA, nodeB *dualNode) (ethConnA, ethConnB *transport.Conn) {
+	t.Helper()
+	acceptB := startAsync(func() (*transport.Conn, error) {
+		return nodeB.ep.Accept(ctx)
+	})
+	ethConnA, err := nodeA.ep.Dial(ctx, nodeB.ep.Addr(), nodeB.ep.PeerID())
+	if err != nil {
+		t.Fatalf("ep.Dial: %v", err)
+	}
+	resB := <-acceptB
+	if resB.err != nil {
+		t.Fatalf("nodeB.ep.Accept: %v", resB.err)
+	}
+	ethConnB = resB.v
+
+	ethConnA.ReleaseLibp2p()
+	ethConnB.ReleaseLibp2p()
+
+	waitConnEvent(t, ctx, nodeA.host, nodeB.host.ID(), network.Connected)
+	waitConnEvent(t, ctx, nodeB.host, nodeA.host.ID(), network.Connected)
+	return ethConnA, ethConnB
 }
 
 func checkLibp2pEcho(t *testing.T, ctx context.Context, from, to host.Host, proto protocol.ID, payload []byte) {
 	t.Helper()
 	s, err := from.NewStream(network.WithNoDial(ctx, "reuse existing connection"), to.ID(), proto)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("NewStream: %v", err)
 	}
 	defer s.Close()
 
@@ -189,321 +319,885 @@ func checkLibp2pEcho(t *testing.T, ctx context.Context, from, to host.Host, prot
 	}
 }
 
-func checkEthp2pUniRoundTrip(t *testing.T, ctx context.Context, from, to *transport.Conn, proto wire.Protocol, payload []byte) {
+func checkEthp2pUniRoundTrip(t *testing.T, ctx context.Context, from, to *transport.Conn, payload []byte) {
 	t.Helper()
-	out, err := transporttest.OpenUniStream(ctx, from, proto)
+	acceptCh := startAsync(func() (*quic.ReceiveStream, error) {
+		return to.AcceptUniStream(ctx)
+	})
+	out, err := from.OpenUniStream(ctx)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("OpenUniStream: %v", err)
 	}
-	writeAndClose(t, out, out.Close, payload)
-	in, gotProto, err := transporttest.NextUniStream(ctx, to)
+	if _, err := out.Write(payload); err != nil {
+		t.Fatalf("uni write: %v", err)
+	}
+	if err := out.Close(); err != nil {
+		t.Fatalf("uni close: %v", err)
+	}
+	res := <-acceptCh
+	if res.err != nil {
+		t.Fatalf("AcceptUniStream: %v", res.err)
+	}
+	got, err := io.ReadAll(res.v)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("uni read: %v", err)
 	}
-	if gotProto != proto {
-		t.Fatalf("ethp2p uni proto = %d, want %d", gotProto, proto)
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("uni payload mismatch: got %q, want %q", got, payload)
 	}
-	readExpect(t, in, payload, "ethp2p uni read")
 }
 
 func checkEthp2pBidiRoundTrip(t *testing.T, ctx context.Context, from, to *transport.Conn, proto wire.Protocol, payload []byte) {
 	t.Helper()
-	out, err := transporttest.OpenStream(ctx, from, proto)
-	if err != nil {
-		t.Fatal(err)
-	}
-	writeAndClose(t, out, out.Close, payload)
-	in, gotProto, err := transporttest.NextStream(ctx, to)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if gotProto != proto {
-		t.Fatalf("ethp2p bidi proto = %d, want %d", gotProto, proto)
-	}
-	readExpect(t, in, payload, "ethp2p bidi read")
-	writeAndClose(t, in, in.Close, payload)
-	readExpect(t, out, payload, "ethp2p bidi reply")
-}
-
-func waitUntil(t *testing.T, ctx context.Context, desc string, cond func() bool) {
-	t.Helper()
-	ticker := time.NewTicker(2 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		if cond() {
-			return
-		}
-		select {
-		case <-ctx.Done():
-			t.Fatalf("timed out waiting for %s: %v", desc, ctx.Err())
-		case <-ticker.C:
-		}
-	}
-}
-
-func waitConnectedness(t *testing.T, ctx context.Context, h host.Host, p peer.ID, want network.Connectedness) {
-	t.Helper()
-	waitUntil(t, ctx, "connectedness", func() bool {
-		return h.Network().Connectedness(p) == want
+	wireReq := append(wire.AppendHeader(nil, proto), payload...)
+	acceptCh := startAsync(func() (*quic.Stream, error) {
+		return to.AcceptStream(ctx)
 	})
+	out, err := from.OpenStream(ctx)
+	if err != nil {
+		t.Fatalf("OpenStream: %v", err)
+	}
+	if _, err := out.Write(wireReq); err != nil {
+		t.Fatalf("bidi write req: %v", err)
+	}
+	if err := out.Close(); err != nil {
+		t.Fatalf("bidi close req: %v", err)
+	}
+	res := <-acceptCh
+	if res.err != nil {
+		t.Fatalf("AcceptStream: %v", res.err)
+	}
+	gotReq, err := io.ReadAll(res.v)
+	if err != nil {
+		t.Fatalf("bidi read req: %v", err)
+	}
+	if !bytes.Equal(gotReq, wireReq) {
+		t.Fatalf("bidi req mismatch: got %x, want %x", gotReq, wireReq)
+	}
+	if _, err := res.v.Write(payload); err != nil {
+		t.Fatalf("bidi write resp: %v", err)
+	}
+	if err := res.v.Close(); err != nil {
+		t.Fatalf("bidi close resp: %v", err)
+	}
+	gotResp, err := io.ReadAll(out)
+	if err != nil {
+		t.Fatalf("bidi read resp: %v", err)
+	}
+	if !bytes.Equal(gotResp, payload) {
+		t.Fatalf("bidi resp mismatch: got %x, want %x", gotResp, payload)
+	}
 }
 
-func assertNoPendingEthp2p(t *testing.T, ctx context.Context, eth *transport.Ethp2pTransport) {
+func checkEthp2pDatagramRoundTrip(t *testing.T, ctx context.Context, from, to *transport.Conn, payload []byte) {
 	t.Helper()
-	shortCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
-	defer cancel()
-	if c, err := eth.Accept(shortCtx); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("unexpected ethp2p connection queued (%v, %v), want empty queue", c, err)
+	if maxDG := from.MaxDatagramSize(); maxDG < len(payload) {
+		t.Fatalf("MaxDatagramSize() = %d, want >= %d", maxDG, len(payload))
+	}
+	recvCh := startAsync(func() ([]byte, error) {
+		return to.ReceiveDatagram(ctx)
+	})
+	if err := from.SendDatagram(payload); err != nil {
+		t.Fatalf("SendDatagram: %v", err)
+	}
+	res := <-recvCh
+	if res.err != nil {
+		t.Fatalf("ReceiveDatagram: %v", res.err)
+	}
+	if !bytes.Equal(res.v, payload) {
+		t.Fatalf("datagram mismatch: got %q, want %q", res.v, payload)
 	}
 }
 
-func connectDualHosts(t *testing.T, ctx context.Context, cfg transport.Config, echoProto protocol.ID) (nodeA, nodeB *dualNode, ethConnA, ethConnB *transport.Conn) {
+func unwrapLibp2pConn(t *testing.T, nc network.Conn) transport.Libp2pConn {
 	t.Helper()
-	nodeA = newHostNode(t, true, cfg)
-	nodeB = newHostNode(t, true, cfg)
-	if echoProto != "" {
-		installEchoHandler(nodeB.host, echoProto)
+	var lc transport.Libp2pConn
+	if !nc.As(&lc) || lc == nil {
+		t.Fatalf("network.Conn.As(*transport.Libp2pConn) failed for %T", nc)
 	}
-	if err := nodeA.host.Connect(ctx, peer.AddrInfo{ID: nodeB.host.ID(), Addrs: nodeB.host.Addrs()}); err != nil {
-		t.Fatal(err)
-	}
-	waitConnectedness(t, ctx, nodeA.host, nodeB.host.ID(), network.Connected)
-	waitConnectedness(t, ctx, nodeB.host, nodeA.host.ID(), network.Connected)
-
-	var err error
-	if ethConnA, err = nodeA.eth.Accept(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if ethConnB, err = nodeB.eth.Accept(ctx); err != nil {
-		t.Fatal(err)
-	}
-	return nodeA, nodeB, ethConnA, ethConnB
+	return lc
 }
 
-func TestInteropRealLibp2pExchange(t *testing.T) {
-	longProto := protocol.ID("/ethp2p/interop/long-selector/" + strings.Repeat("x", 150))
-	payload := make([]byte, 4<<20)
-	if _, err := rand.Read(payload); err != nil {
-		t.Fatal(err)
+// assertNativeAcceptQueueEmpty uses a fresh native dial from probe as a FIFO
+// barrier to prove deterministically (without sleeping) that target.ep.Accept
+// had no prior connection queued.
+func assertNativeAcceptQueueEmpty(t *testing.T, ctx context.Context, target, probe *dualNode) {
+	t.Helper()
+	acceptCh := startAsync(func() (*transport.Conn, error) {
+		return target.ep.Accept(ctx)
+	})
+	probeConn, err := probe.ep.Dial(ctx, target.ep.Addr(), target.ep.PeerID())
+	if err != nil {
+		t.Fatalf("probe.ep.Dial: %v", err)
 	}
-
-	for _, dualDials := range []bool{true, false} {
-		name := map[bool]string{true: "dual_dials_stock", false: "stock_dials_dual"}[dualDials]
-		t.Run(name, func(t *testing.T) {
-			ctx := testContext(t)
-			dual := newHostNode(t, true, transport.Interop())
-			stockKey, _, err := ic.GenerateSecp256k1Key(rand.Reader)
-			if err != nil {
-				t.Fatal(err)
-			}
-			stock, err := libp2p.New(
-				libp2p.Identity(stockKey),
-				libp2p.Transport(libp2pquic.NewTransport),
-				libp2p.ListenAddrStrings("/ip4/127.0.0.1/udp/0/quic-v1"),
-			)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = stock.Close() })
-
-			installEchoHandler(dual.host, longProto)
-			installEchoHandler(stock, longProto)
-
-			initiator, responder := dual.host, stock
-			if !dualDials {
-				initiator, responder = stock, dual.host
-			}
-			if err := initiator.Connect(ctx, peer.AddrInfo{ID: responder.ID(), Addrs: responder.Addrs()}); err != nil {
-				t.Fatal(err)
-			}
-			waitConnectedness(t, ctx, dual.host, stock.ID(), network.Connected)
-			waitConnectedness(t, ctx, stock, dual.host.ID(), network.Connected)
-
-			checkLibp2pEcho(t, ctx, initiator, responder, longProto, payload)
-			assertNoPendingEthp2p(t, ctx, dual.eth)
-		})
+	defer func() { _ = probeConn.CloseWithCode(wire.Closing) }()
+	res := <-acceptCh
+	if res.err != nil {
+		t.Fatalf("target.ep.Accept(probe): %v", res.err)
+	}
+	defer func() { _ = res.v.CloseWithCode(wire.Closing) }()
+	if res.v.RemotePeer() != probe.ep.PeerID() {
+		t.Fatalf("unexpected earlier native conn queued from peer %x, want probe %x",
+			[]byte(res.v.RemotePeer()), []byte(probe.ep.PeerID()))
 	}
 }
 
-func TestInteropSymmetricDialOnDualHosts(t *testing.T) {
-	echoProto := protocol.ID("/ethp2p/interop/echo/1.0.0")
+// TestStockLibp2pDualSharedSingleConn verifies G1: both native ep.Dial and
+// stock libp2p host.Connect establish both views over ONE physical QUIC
+// connection (identical local/remote UDP addrs, 1 QUIC conn byte accounting)
+// while running libp2p bidi, ethp2p uni, and ethp2p datagrams concurrently.
+func TestStockLibp2pDualSharedSingleConn(t *testing.T) {
+	const echoProto = protocol.ID("/ethp2p/compat/echo/1.0.0")
 
-	for _, tc := range []struct {
-		name     string
-		strategy transport.StreamClassification
+	profiles := []struct {
+		name    string
+		profile transport.Profile
+		alpn    string
 	}{
-		{"ClassifyByPrefix", transport.ClassifyByPrefix},
-		{"ClassifyByDirection", transport.ClassifyByDirection},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			cfg := transport.Interop().WithStreamClassification(tc.strategy)
+		{"ProfilePrefix", transport.ProfilePrefix, transport.AlpnEthp2pPrefix},
+		{"ProfileDirection", transport.ProfileDirection, transport.AlpnEthp2pDir},
+	}
 
-			t.Run("ethp2p_dial", func(t *testing.T) {
-				ctx := testContext(t)
-				nodeA := newHostNode(t, true, cfg)
-				nodeB := newHostNode(t, true, cfg)
-				installEchoHandler(nodeB.host, echoProto)
+	for _, pf := range profiles {
+		t.Run(pf.name, func(t *testing.T) {
+			cfg := transport.Interop().WithProfiles(pf.profile)
 
-				ethConnA, err := nodeA.eth.Dial(ctx, nodeB.ep.Addr(), nodeB.ep.PeerID())
-				if err != nil {
-					t.Fatal(err)
+			for _, viaHost := range []bool{false, true} {
+				dialName := "native_dial"
+				if viaHost {
+					dialName = "host_connect"
 				}
-				ethConnB, err := nodeB.eth.Accept(ctx)
-				if err != nil {
-					t.Fatal(err)
-				}
-				waitConnectedness(t, ctx, nodeA.host, nodeB.host.ID(), network.Connected)
-				waitConnectedness(t, ctx, nodeB.host, nodeA.host.ID(), network.Connected)
-				runConcurrentDualTraffic(t, ctx, nodeA, nodeB, ethConnA, ethConnB, echoProto, tc.strategy)
-			})
-
-			t.Run("libp2p_symmetric_dial", func(t *testing.T) {
-				ctx := testContext(t)
-				nodeA, nodeB, ethConnA, ethConnB := connectDualHosts(t, ctx, cfg, echoProto)
-				connsA := nodeA.host.Network().ConnsToPeer(nodeB.host.ID())
-				if len(connsA) != 1 || connsA[0].Stat().Direction != network.DirOutbound {
-					t.Fatalf("nodeA conns = %v, want 1 outbound", connsA)
-				}
-				if !ethConnA.Outbound() || ethConnB.Outbound() {
-					t.Fatalf("outbound flags = (%t, %t), want (true, false)", ethConnA.Outbound(), ethConnB.Outbound())
-				}
-				if ethConnA.RemotePeerID() != nodeB.ep.PeerID() || ethConnB.RemotePeerID() != nodeA.ep.PeerID() {
-					t.Fatalf("unexpected remote peer IDs: A->%x, B->%x", ethConnA.RemotePeerID(), ethConnB.RemotePeerID())
-				}
-				runConcurrentDualTraffic(t, ctx, nodeA, nodeB, ethConnA, ethConnB, echoProto, tc.strategy)
-			})
-
-			if tc.strategy == transport.ClassifyByDirection {
-				t.Run("direction_raw_non_0x13_bidi", func(t *testing.T) {
+				t.Run(dialName, func(t *testing.T) {
 					ctx := testContext(t)
-					fA, trA, _, _ := newDirectTransport(t, true, cfg, nil, nil)
-					fB, _, lnB, peerB := newDirectTransport(t, true, cfg, nil, nil)
+					nodeA := newDualNode(t, cfg)
+					nodeB := newDualNode(t, cfg)
+					installEchoHandler(nodeB.host, echoProto)
 
-					tptConnA, err := trA.Dial(ctx, lnB.Multiaddr(), peerB)
-					if err != nil {
-						t.Fatal(err)
+					if nodeA.host.ID() != peer.ID(nodeA.ep.PeerID()) || nodeB.host.ID() != peer.ID(nodeB.ep.PeerID()) {
+						t.Fatal("NewEndpoint host ID mismatch with transport.Endpoint PeerID")
 					}
-					tptConnB, err := lnB.Accept()
-					if err != nil {
-						t.Fatal(err)
-					}
-					ethConnA, err := fA.eth.Accept(ctx)
-					if err != nil {
-						t.Fatal(err)
-					}
-					ethConnB, err := fB.eth.Accept(ctx)
-					if err != nil {
-						t.Fatal(err)
-					}
-					assertBidiDisabled(t, ctx, ethConnA, ethConnB)
 
-					rawPayload := []byte{0x07, 'c', 'u', 's', 't', 'o', 'm', '-', 'b', 'i', 'd', 'i'}
-					sOut, err := tptConnA.OpenStream(ctx)
-					if err != nil {
+					var ethConnA, ethConnB *transport.Conn
+					if viaHost {
+						ethConnA, ethConnB = connectDualViaHost(t, ctx, nodeA, nodeB)
+					} else {
+						ethConnA, ethConnB = connectDualViaNative(t, ctx, nodeA, nodeB)
+					}
+
+					if ethConnA.Profile() != pf.profile || ethConnB.Profile() != pf.profile {
+						t.Fatalf("profiles = (%v, %v), want %v", ethConnA.Profile(), ethConnB.Profile(), pf.profile)
+					}
+					if !ethConnA.Outbound() || ethConnB.Outbound() {
+						t.Fatalf("outbound = (%t, %t), want (true, false)", ethConnA.Outbound(), ethConnB.Outbound())
+					}
+					if ethConnA.RemotePeer() != nodeB.ep.PeerID() || ethConnB.RemotePeer() != nodeA.ep.PeerID() {
+						t.Fatal("ethp2p RemotePeer mismatch")
+					}
+
+					connsA := nodeA.host.Network().ConnsToPeer(nodeB.host.ID())
+					connsB := nodeB.host.Network().ConnsToPeer(nodeA.host.ID())
+					if len(connsA) != 1 || len(connsB) != 1 {
+						t.Fatalf("libp2p conn counts = (%d, %d), want (1, 1)", len(connsA), len(connsB))
+					}
+					if viaHost && connsA[0].Stat().Direction != network.DirOutbound {
+						t.Fatalf("host.Connect direction = %v, want DirOutbound", connsA[0].Stat().Direction)
+					}
+
+					// Prove single physical QUIC connection: dual view hides raw *quic.Conn,
+					// reports exact negotiated ethp2p ALPN, and shares identical UDP addrs.
+					var rawQC *quic.Conn
+					if connsA[0].As(&rawQC) || connsB[0].As(&rawQC) {
+						t.Fatal("dual connection exposed raw *quic.Conn via As")
+					}
+					lcA := unwrapLibp2pConn(t, connsA[0])
+					lcB := unwrapLibp2pConn(t, connsB[0])
+					if gotA, gotB := lcA.ConnectionState().TLS.NegotiatedProtocol, lcB.ConnectionState().TLS.NegotiatedProtocol; gotA != pf.alpn || gotB != pf.alpn {
+						t.Fatalf("negotiated ALPN = (%q, %q), want %q", gotA, gotB, pf.alpn)
+					}
+					if lcA.LocalAddr().String() != ethConnA.LocalAddr().String() || lcA.RemoteAddr().String() != ethConnA.RemoteAddr().String() {
+						t.Fatalf("nodeA addr mismatch: libp2p=(%s->%s) ethp2p=(%s->%s)",
+							lcA.LocalAddr(), lcA.RemoteAddr(), ethConnA.LocalAddr(), ethConnA.RemoteAddr())
+					}
+					if lcB.LocalAddr().String() != ethConnB.LocalAddr().String() || lcB.RemoteAddr().String() != ethConnB.RemoteAddr().String() {
+						t.Fatalf("nodeB addr mismatch: libp2p=(%s->%s) ethp2p=(%s->%s)",
+							lcB.LocalAddr(), lcB.RemoteAddr(), ethConnB.LocalAddr(), ethConnB.RemoteAddr())
+					}
+					if ethConnA.LocalAddr().String() != ethConnB.RemoteAddr().String() || ethConnA.RemoteAddr().String() != ethConnB.LocalAddr().String() {
+						t.Fatalf("cross-peer UDP addr mismatch: A=(%s->%s) B=(%s->%s)",
+							ethConnA.LocalAddr(), ethConnA.RemoteAddr(), ethConnB.LocalAddr(), ethConnB.RemoteAddr())
+					}
+
+					// Prove both views literally share one *quic.Conn by verifying ethConnA.Traffic()
+					// accounts for a 32 KiB stock libp2p echo while ethp2p is idle.
+					const probeSize = 32 << 10
+					probePayload := make([]byte, probeSize)
+					if _, err := rand.Read(probePayload); err != nil {
 						t.Fatal(err)
 					}
-					writeAndClose(t, sOut, sOut.CloseWrite, rawPayload)
-					sIn, err := tptConnB.AcceptStream()
-					if err != nil {
-						t.Fatal(err)
+					sentBefore, recvBefore := ethConnA.Traffic()
+					checkLibp2pEcho(t, ctx, nodeA.host, nodeB.host, echoProto, probePayload)
+					sentAfter, recvAfter := ethConnA.Traffic()
+					if sentAfter-sentBefore < probeSize || recvAfter-recvBefore < probeSize {
+						t.Fatalf("ethConnA.Traffic delta = (sent=%d, recv=%d), want >= %d each (separate physical conn?)",
+							sentAfter-sentBefore, recvAfter-recvBefore, probeSize)
 					}
-					readExpect(t, sIn, rawPayload, "raw bidi read")
-					writeAndClose(t, sIn, sIn.CloseWrite, rawPayload)
-					readExpect(t, sOut, rawPayload, "raw bidi reply")
-					checkEthp2pUniRoundTrip(t, ctx, ethConnA, ethConnB, 42, []byte("uni-alongside-raw-bidi"))
+
+					if pf.profile == transport.ProfileDirection {
+						for _, c := range []*transport.Conn{ethConnA, ethConnB} {
+							if _, err := c.OpenStream(ctx); !errors.Is(err, transport.ErrBidiDisabled) {
+								t.Fatalf("OpenStream = %v, want ErrBidiDisabled", err)
+							}
+							if _, err := c.AcceptStream(ctx); !errors.Is(err, transport.ErrBidiDisabled) {
+								t.Fatalf("AcceptStream = %v, want ErrBidiDisabled", err)
+							}
+						}
+					}
+
+					// Run stock libp2p bidi stream + ethp2p uni stream + ethp2p datagram simultaneously.
+					var wg sync.WaitGroup
+					wg.Go(func() {
+						checkLibp2pEcho(t, ctx, nodeA.host, nodeB.host, echoProto, []byte("concurrent-libp2p-bidi-payload"))
+					})
+					wg.Go(func() {
+						checkEthp2pUniRoundTrip(t, ctx, ethConnA, ethConnB, append(wire.AppendHeader(nil, 1), []byte("concurrent-ethp2p-uni")...))
+					})
+					wg.Go(func() {
+						checkEthp2pDatagramRoundTrip(t, ctx, ethConnA, ethConnB, append(wire.AppendHeader(nil, 1), []byte("concurrent-ethp2p-dgram")...))
+					})
+					if pf.profile == transport.ProfilePrefix {
+						wg.Go(func() {
+							checkEthp2pBidiRoundTrip(t, ctx, ethConnA, ethConnB, 7, []byte("concurrent-ethp2p-bidi"))
+						})
+					}
+					wg.Wait()
+
+					if len(nodeA.host.Network().ConnsToPeer(nodeB.host.ID())) != 1 || len(nodeB.host.Network().ConnsToPeer(nodeA.host.ID())) != 1 {
+						t.Fatal("expected still 1 libp2p connection per side after concurrent dual traffic")
+					}
 				})
 			}
 		})
 	}
 }
 
-func runConcurrentDualTraffic(t *testing.T, ctx context.Context, nodeA, nodeB *dualNode, ethConnA, ethConnB *transport.Conn, echoProto protocol.ID, strategy transport.StreamClassification) {
-	t.Helper()
-	if strategy == transport.ClassifyByDirection {
-		assertBidiDisabled(t, ctx, ethConnA, ethConnB)
-	} else if !ethConnA.BidiEnabled() || !ethConnA.PreclassifiedBidi() {
-		t.Fatal("expected BidiEnabled && PreclassifiedBidi on Prefix strategy")
-	}
+// TestStockLibp2pConnTrimKeepsEthp2pAlive verifies G2: closing a stock
+// go-libp2p network.Conn leaves an active ethp2p stream (and subsequent streams
+// and datagrams) alive, while closing ethp2p closes the libp2p view on both ends.
+func TestStockLibp2pConnTrimKeepsEthp2pAlive(t *testing.T) {
+	const echoProto = protocol.ID("/ethp2p/compat/trim/1.0.0")
 
-	var wg sync.WaitGroup
-	wg.Go(func() {
-		checkLibp2pEcho(t, ctx, nodeA.host, nodeB.host, echoProto, []byte("libp2p-dual-echo-payload"))
-	})
-	wg.Go(func() {
-		checkEthp2pUniRoundTrip(t, ctx, ethConnA, ethConnB, 42, []byte("ethp2p-uni-payload"))
-	})
-	if strategy == transport.ClassifyByPrefix {
-		wg.Go(func() {
-			checkEthp2pBidiRoundTrip(t, ctx, ethConnA, ethConnB, 7, []byte("ethp2p-bidi-payload"))
+	for _, pf := range []struct {
+		name    string
+		profile transport.Profile
+	}{
+		{"ProfilePrefix", transport.ProfilePrefix},
+		{"ProfileDirection", transport.ProfileDirection},
+	} {
+		t.Run(pf.name, func(t *testing.T) {
+			cfg := transport.Interop().WithProfiles(pf.profile)
+
+			t.Run("trim_keeps_active_ethp2p_stream_alive", func(t *testing.T) {
+				ctx := testContext(t)
+				nodeA := newDualNode(t, cfg)
+				nodeB := newDualNode(t, cfg)
+				installEchoHandler(nodeB.host, echoProto)
+
+				ethConnA, ethConnB := connectDualViaHost(t, ctx, nodeA, nodeB)
+				checkLibp2pEcho(t, ctx, nodeA.host, nodeB.host, echoProto, []byte("before-trim"))
+
+				// Open an active ethp2p uni stream and exchange the first half BEFORE trimming libp2p.
+				acceptUni := startAsync(func() (*quic.ReceiveStream, error) {
+					return ethConnB.AcceptUniStream(ctx)
+				})
+				uniOut, err := ethConnA.OpenUniStream(ctx)
+				if err != nil {
+					t.Fatalf("OpenUniStream: %v", err)
+				}
+				part1 := []byte("active-stream-part-1|")
+				if _, err := uniOut.Write(part1); err != nil {
+					t.Fatalf("uni write part1: %v", err)
+				}
+				uniRes := <-acceptUni
+				if uniRes.err != nil {
+					t.Fatalf("AcceptUniStream: %v", uniRes.err)
+				}
+				uniIn := uniRes.v
+				buf1 := make([]byte, len(part1))
+				if _, err := io.ReadFull(uniIn, buf1); err != nil {
+					t.Fatalf("uni read part1: %v", err)
+				}
+				if !bytes.Equal(buf1, part1) {
+					t.Fatalf("part1 = %q, want %q", buf1, part1)
+				}
+
+				// Trim the stock go-libp2p network.Conn directly on nodeA.
+				connsA := nodeA.host.Network().ConnsToPeer(nodeB.host.ID())
+				if len(connsA) != 1 {
+					t.Fatalf("nodeA conns = %d, want 1", len(connsA))
+				}
+				if err := connsA[0].Close(); err != nil {
+					t.Fatalf("libp2p network.Conn.Close: %v", err)
+				}
+				waitConnEvent(t, ctx, nodeA.host, nodeB.host.ID(), network.NotConnected)
+				if !connsA[0].IsClosed() {
+					t.Fatal("trimmed network.Conn.IsClosed() = false")
+				}
+				if ethConnA.Context().Err() != nil || ethConnB.Context().Err() != nil {
+					t.Fatal("ethp2p connection closed when libp2p view was trimmed")
+				}
+
+				// Active ethp2p stream MUST continue exchanging data cleanly after trim.
+				part2 := []byte("active-stream-part-2-after-trim")
+				if _, err := uniOut.Write(part2); err != nil {
+					t.Fatalf("uni write part2 after trim: %v", err)
+				}
+				if err := uniOut.Close(); err != nil {
+					t.Fatalf("uni close after trim: %v", err)
+				}
+				gotPart2, err := io.ReadAll(uniIn)
+				if err != nil {
+					t.Fatalf("uni read part2 after trim: %v", err)
+				}
+				if !bytes.Equal(gotPart2, part2) {
+					t.Fatalf("part2 = %q, want %q", gotPart2, part2)
+				}
+
+				// New ethp2p streams and datagrams also remain live in both directions.
+				checkEthp2pUniRoundTrip(t, ctx, ethConnB, ethConnA, []byte("new-uni-b-to-a-after-trim"))
+				checkEthp2pDatagramRoundTrip(t, ctx, ethConnA, ethConnB, []byte("dgram-after-trim"))
+				if pf.profile == transport.ProfilePrefix {
+					checkEthp2pBidiRoundTrip(t, ctx, ethConnA, ethConnB, 9, []byte("bidi-after-trim"))
+				} else {
+					// In ProfileDirection, post-trim peer bidi streams must be drained and
+					// reset without hanging or disturbing the live ethp2p connection.
+					if s, err := nodeB.host.NewStream(network.WithNoDial(ctx, "reuse"), nodeA.host.ID(), echoProto); err == nil {
+						_, readErr := io.ReadAll(s)
+						_ = s.Reset()
+						if readErr == nil {
+							t.Fatal("expected post-trim bidi stream from peer to fail/reset")
+						}
+					}
+					checkEthp2pUniRoundTrip(t, ctx, ethConnA, ethConnB, []byte("uni-alive-after-peer-bidi-reset"))
+				}
+
+				// Closing ethp2p terminates the physical QUIC conn and nodeB's remaining libp2p view.
+				if err := ethConnA.CloseWithCode(wire.Closing); err != nil {
+					t.Fatalf("CloseWithCode: %v", err)
+				}
+				select {
+				case <-ethConnB.Context().Done():
+				case <-ctx.Done():
+					t.Fatal("ethConnB did not close after ethConnA.CloseWithCode")
+				}
+				if ce, ok := errors.AsType[*transport.ConnClosedError](context.Cause(ethConnB.Context())); !ok || ce.Code != wire.Closing || !ce.Remote {
+					t.Fatalf("ethConnB cause = %v, want remote Closing", context.Cause(ethConnB.Context()))
+				}
+				waitConnEvent(t, ctx, nodeB.host, nodeA.host.ID(), network.NotConnected)
+			})
+
+			t.Run("close_ethp2p_closes_both_libp2p_views", func(t *testing.T) {
+				ctx := testContext(t)
+				nodeA := newDualNode(t, cfg)
+				nodeB := newDualNode(t, cfg)
+				installEchoHandler(nodeB.host, echoProto)
+
+				ethConnA, ethConnB := connectDualViaHost(t, ctx, nodeA, nodeB)
+				checkLibp2pEcho(t, ctx, nodeA.host, nodeB.host, echoProto, []byte("live-before-eth-close"))
+
+				if err := ethConnA.CloseWithCode(wire.Duplicate); err != nil {
+					t.Fatalf("CloseWithCode: %v", err)
+				}
+				select {
+				case <-ethConnB.Context().Done():
+				case <-ctx.Done():
+					t.Fatal("ethConnB did not close after CloseWithCode(wire.Duplicate)")
+				}
+				cause := context.Cause(ethConnB.Context())
+				if ce, ok := errors.AsType[*transport.ConnClosedError](cause); !ok || ce.Code != wire.Duplicate || !ce.Remote || !errors.Is(cause, transport.ErrConnClosed) {
+					t.Fatalf("ethConnB cause = %v, want remote Duplicate", cause)
+				}
+				waitConnEvent(t, ctx, nodeA.host, nodeB.host.ID(), network.NotConnected)
+				waitConnEvent(t, ctx, nodeB.host, nodeA.host.ID(), network.NotConnected)
+			})
 		})
 	}
-	wg.Wait()
-
-	if len(nodeA.host.Network().ConnsToPeer(nodeB.host.ID())) != 1 || len(nodeB.host.Network().ConnsToPeer(nodeA.host.ID())) != 1 {
-		t.Fatal("expected 1 libp2p connection per side after dual traffic")
-	}
 }
 
-func assertBidiDisabled(t *testing.T, ctx context.Context, connA, connB *transport.Conn) {
-	t.Helper()
-	for _, c := range []*transport.Conn{connA, connB} {
-		if c.BidiEnabled() || c.PreclassifiedBidi() {
-			t.Fatal("expected BidiEnabled=false and PreclassifiedBidi=false in ClassifyByDirection")
-		}
-		if _, err := c.OpenStream(ctx); !errors.Is(err, transport.ErrBidiDisabled) {
-			t.Fatalf("OpenStream error = %v, want ErrBidiDisabled", err)
-		}
-		if _, err := c.AcceptStream(ctx); !errors.Is(err, transport.ErrBidiDisabled) {
-			t.Fatalf("AcceptStream error = %v, want ErrBidiDisabled", err)
-		}
-	}
-}
-
-func TestInteropAsymmetricFateSharing(t *testing.T) {
-	echoProto := protocol.ID("/ethp2p/interop/fate/1.0.0")
-
-	t.Run("close_libp2p_keeps_ethp2p_live", func(t *testing.T) {
+// TestNativeDenialHidesConnFromLibp2pHost verifies G3: closing transport.Conn
+// before ReleaseLibp2p() prevents stock go-libp2p hosts from ever seeing or
+// holding the connection, on both inbound accept and outbound host.Connect.
+func TestNativeDenialHidesConnFromLibp2pHost(t *testing.T) {
+	t.Run("inbound_accept_denial", func(t *testing.T) {
 		ctx := testContext(t)
-		nodeA, nodeB, ethConnA, ethConnB := connectDualHosts(t, ctx, transport.Interop(), echoProto)
-		checkLibp2pEcho(t, ctx, nodeA.host, nodeB.host, echoProto, []byte("before-close-peer"))
+		deniedPeer := newDualNode(t, transport.Interop())
+		allowedPeer := newDualNode(t, transport.Interop())
+		server := newDualNode(t, transport.Interop())
 
-		if err := nodeA.host.Network().ClosePeer(nodeB.host.ID()); err != nil {
-			t.Fatal(err)
+		var sawDenied atomic.Bool
+		serverConnected := make(chan peer.ID, 4)
+		nb := &network.NotifyBundle{
+			ConnectedF: func(_ network.Network, c network.Conn) {
+				if c.RemotePeer() == deniedPeer.host.ID() {
+					sawDenied.Store(true)
+				}
+				serverConnected <- c.RemotePeer()
+			},
 		}
-		waitConnectedness(t, ctx, nodeA.host, nodeB.host.ID(), network.NotConnected)
-		if ethConnA.Context().Err() != nil || ethConnB.Context().Err() != nil {
-			t.Fatal("ethp2p connection closed when libp2p closed")
+		server.host.Network().Notify(nb)
+		defer server.host.Network().StopNotify(nb)
+
+		// Inbound native dial from deniedPeer: server denies before ReleaseLibp2p().
+		acceptDenied := startAsync(func() (*transport.Conn, error) {
+			return server.ep.Accept(ctx)
+		})
+		cliDenied, err := deniedPeer.ep.Dial(ctx, server.ep.Addr(), server.ep.PeerID())
+		if err != nil {
+			t.Fatalf("deniedPeer.ep.Dial: %v", err)
 		}
-		checkEthp2pUniRoundTrip(t, ctx, ethConnA, ethConnB, 42, []byte("still-alive-a-to-b"))
-		checkEthp2pUniRoundTrip(t, ctx, ethConnB, ethConnA, 42, []byte("still-alive-b-to-a"))
-	})
-
-	t.Run("close_ethp2p_drops_both_libp2p_hosts", func(t *testing.T) {
-		ctx := testContext(t)
-		nodeA, nodeB, ethConnA, ethConnB := connectDualHosts(t, ctx, transport.Interop(), "")
-
-		ethConnA.CloseWithCode(wire.Duplicate)
+		srvRes := <-acceptDenied
+		if srvRes.err != nil {
+			t.Fatalf("server.ep.Accept(denied): %v", srvRes.err)
+		}
+		if err := srvRes.v.CloseWithCode(wire.Refused); err != nil {
+			t.Fatalf("CloseWithCode(Refused): %v", err)
+		}
 		select {
-		case <-ethConnB.Context().Done():
+		case <-cliDenied.Context().Done():
 		case <-ctx.Done():
-			t.Fatal("ethConnB did not close after CloseWithCode(wire.Duplicate)")
+			t.Fatal("deniedPeer did not observe remote Refused")
 		}
-		closed, ok := errors.AsType[*transport.ConnClosedError](context.Cause(ethConnB.Context()))
-		if !ok || closed.Code != wire.Duplicate || !closed.Remote {
-			t.Fatalf("ethConnB close cause = %v, want remote Duplicate", context.Cause(ethConnB.Context()))
+		if ce, ok := errors.AsType[*transport.ConnClosedError](context.Cause(cliDenied.Context())); !ok || ce.Code != wire.Refused || !ce.Remote {
+			t.Fatalf("deniedPeer cause = %v, want remote Refused", context.Cause(cliDenied.Context()))
 		}
-		waitConnectedness(t, ctx, nodeA.host, nodeB.host.ID(), network.NotConnected)
-		waitConnectedness(t, ctx, nodeB.host, nodeA.host.ID(), network.NotConnected)
+
+		// FIFO barrier: admit allowedPeer next; server's libp2p host must observe
+		// ONLY allowedPeer and never deniedPeer.
+		_, _ = connectDualViaNative(t, ctx, allowedPeer, server)
+		select {
+		case firstPeer := <-serverConnected:
+			if firstPeer != allowedPeer.host.ID() {
+				t.Fatalf("first libp2p peer on server = %s, want allowedPeer %s", firstPeer, allowedPeer.host.ID())
+			}
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for allowedPeer on server.host")
+		}
+		if sawDenied.Load() || len(server.host.Network().ConnsToPeer(deniedPeer.host.ID())) != 0 {
+			t.Fatal("server libp2p host observed denied peer connection")
+		}
+	})
+
+	t.Run("outbound_host_connect_local_denial", func(t *testing.T) {
+		ctx := testContext(t)
+		client := newDualNode(t, transport.Interop())
+		deniedServer := newDualNode(t, transport.Interop())
+		allowedServer := newDualNode(t, transport.Interop())
+
+		var clientSawDenied, serverSawClient atomic.Bool
+		clientConnected := make(chan peer.ID, 4)
+		serverConnected := make(chan peer.ID, 4)
+
+		cNB := &network.NotifyBundle{
+			ConnectedF: func(_ network.Network, c network.Conn) {
+				if c.RemotePeer() == deniedServer.host.ID() {
+					clientSawDenied.Store(true)
+				}
+				clientConnected <- c.RemotePeer()
+			},
+		}
+		sNB := &network.NotifyBundle{
+			ConnectedF: func(_ network.Network, c network.Conn) {
+				if c.RemotePeer() == client.host.ID() {
+					serverSawClient.Store(true)
+				}
+				serverConnected <- c.RemotePeer()
+			},
+		}
+		client.host.Network().Notify(cNB)
+		defer client.host.Network().StopNotify(cNB)
+		deniedServer.host.Network().Notify(sNB)
+		defer deniedServer.host.Network().StopNotify(sNB)
+
+		acceptCli := startAsync(func() (*transport.Conn, error) {
+			return client.ep.Accept(ctx)
+		})
+		acceptSrv := startAsync(func() (*transport.Conn, error) {
+			return deniedServer.ep.Accept(ctx)
+		})
+		connectErrCh := make(chan error, 1)
+		go func() {
+			connectErrCh <- client.host.Connect(ctx, deniedServer.addrInfo())
+		}()
+
+		cliRes := <-acceptCli
+		if cliRes.err != nil {
+			t.Fatalf("client.ep.Accept: %v", cliRes.err)
+		}
+		if !cliRes.v.Outbound() {
+			t.Fatal("expected Outbound() == true for host.Connect dual conn")
+		}
+		srvRes := <-acceptSrv
+		if srvRes.err != nil {
+			t.Fatalf("deniedServer.ep.Accept: %v", srvRes.err)
+		}
+		// Local native admission denies before ReleaseLibp2p().
+		if err := cliRes.v.CloseWithCode(wire.Refused); err != nil {
+			t.Fatalf("client CloseWithCode(Refused): %v", err)
+		}
+		select {
+		case <-srvRes.v.Context().Done():
+		case <-ctx.Done():
+			t.Fatal("deniedServer did not observe remote Refused")
+		}
+		if ce, ok := errors.AsType[*transport.ConnClosedError](context.Cause(srvRes.v.Context())); !ok || ce.Code != wire.Refused || !ce.Remote {
+			t.Fatalf("deniedServer cause = %v, want remote Refused", context.Cause(srvRes.v.Context()))
+		}
+
+		select {
+		case err := <-connectErrCh:
+			if err == nil {
+				t.Fatal("client.host.Connect succeeded despite native denial before ReleaseLibp2p")
+			}
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for client.host.Connect error")
+		}
+
+		// FIFO barriers on both client.host and deniedServer.host.
+		_, _ = connectDualViaHost(t, ctx, client, allowedServer)
+		if first := <-clientConnected; first != allowedServer.host.ID() {
+			t.Fatalf("first libp2p peer on client = %s, want allowedServer %s", first, allowedServer.host.ID())
+		}
+		if clientSawDenied.Load() || len(client.host.Network().ConnsToPeer(deniedServer.host.ID())) != 0 {
+			t.Fatal("client libp2p host observed denied connection")
+		}
+
+		_, _ = connectDualViaNative(t, ctx, allowedServer, deniedServer)
+		if first := <-serverConnected; first != allowedServer.host.ID() {
+			t.Fatalf("first libp2p peer on deniedServer = %s, want allowedServer %s", first, allowedServer.host.ID())
+		}
+		if serverSawClient.Load() || len(deniedServer.host.Network().ConnsToPeer(client.host.ID())) != 0 {
+			t.Fatal("deniedServer libp2p host observed denied connection")
+		}
+	})
+
+	t.Run("outbound_host_connect_remote_denial", func(t *testing.T) {
+		ctx := testContext(t)
+		client := newDualNode(t, transport.Interop())
+		deniedServer := newDualNode(t, transport.Interop())
+		allowedServer := newDualNode(t, transport.Interop())
+
+		var clientSawDenied, serverSawClient atomic.Bool
+		clientConnected := make(chan peer.ID, 4)
+		serverConnected := make(chan peer.ID, 4)
+
+		cNB := &network.NotifyBundle{
+			ConnectedF: func(_ network.Network, c network.Conn) {
+				if c.RemotePeer() == deniedServer.host.ID() {
+					clientSawDenied.Store(true)
+				}
+				clientConnected <- c.RemotePeer()
+			},
+		}
+		sNB := &network.NotifyBundle{
+			ConnectedF: func(_ network.Network, c network.Conn) {
+				if c.RemotePeer() == client.host.ID() {
+					serverSawClient.Store(true)
+				}
+				serverConnected <- c.RemotePeer()
+			},
+		}
+		client.host.Network().Notify(cNB)
+		defer client.host.Network().StopNotify(cNB)
+		deniedServer.host.Network().Notify(sNB)
+		defer deniedServer.host.Network().StopNotify(sNB)
+
+		acceptCli := startAsync(func() (*transport.Conn, error) {
+			return client.ep.Accept(ctx)
+		})
+		acceptSrv := startAsync(func() (*transport.Conn, error) {
+			return deniedServer.ep.Accept(ctx)
+		})
+		connectErrCh := make(chan error, 1)
+		go func() {
+			connectErrCh <- client.host.Connect(ctx, deniedServer.addrInfo())
+		}()
+
+		cliRes := <-acceptCli
+		if cliRes.err != nil {
+			t.Fatalf("client.ep.Accept: %v", cliRes.err)
+		}
+		srvRes := <-acceptSrv
+		if srvRes.err != nil {
+			t.Fatalf("deniedServer.ep.Accept: %v", srvRes.err)
+		}
+		// Remote acceptor denies before ReleaseLibp2p().
+		if err := srvRes.v.CloseWithCode(wire.Refused); err != nil {
+			t.Fatalf("deniedServer CloseWithCode(Refused): %v", err)
+		}
+		select {
+		case <-cliRes.v.Context().Done():
+		case <-ctx.Done():
+			t.Fatal("client native conn did not observe remote Refused")
+		}
+		if ce, ok := errors.AsType[*transport.ConnClosedError](context.Cause(cliRes.v.Context())); !ok || ce.Code != wire.Refused || !ce.Remote {
+			t.Fatalf("client native cause = %v, want remote Refused", context.Cause(cliRes.v.Context()))
+		}
+
+		select {
+		case err := <-connectErrCh:
+			if err == nil {
+				t.Fatal("client.host.Connect succeeded despite remote native denial")
+			}
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for client.host.Connect error")
+		}
+
+		// FIFO barriers confirm neither libp2p host saw the denied peer.
+		_, _ = connectDualViaHost(t, ctx, client, allowedServer)
+		if first := <-clientConnected; first != allowedServer.host.ID() {
+			t.Fatalf("first libp2p peer on client = %s, want allowedServer %s", first, allowedServer.host.ID())
+		}
+		if clientSawDenied.Load() || len(client.host.Network().ConnsToPeer(deniedServer.host.ID())) != 0 {
+			t.Fatal("client libp2p host observed remotely denied connection")
+		}
+
+		_, _ = connectDualViaNative(t, ctx, allowedServer, deniedServer)
+		if first := <-serverConnected; first != allowedServer.host.ID() {
+			t.Fatalf("first libp2p peer on deniedServer = %s, want allowedServer %s", first, allowedServer.host.ID())
+		}
+		if serverSawClient.Load() || len(deniedServer.host.Network().ConnsToPeer(client.host.ID())) != 0 {
+			t.Fatal("deniedServer libp2p host observed denied connection")
+		}
 	})
 }
 
-func TestInteropRejectsKeyMismatchAndPSK(t *testing.T) {
-	f := newEndpointFixture(t, false, true, transport.Interop())
-	otherEthKey, err := identity.GenPrivKey()
+// TestNativeCapacityFallsBackToPlainLibp2p verifies G3: SetNativeAtCapacity(true)
+// causes both inbound and outbound libp2p connections to negotiate AlpnLibp2p
+// and succeed cleanly while native accept queues remain untouched.
+func TestNativeCapacityFallsBackToPlainLibp2p(t *testing.T) {
+	const echoProto = protocol.ID("/ethp2p/compat/capacity/1.0.0")
+
+	t.Run("inbound_at_capacity", func(t *testing.T) {
+		ctx := testContext(t)
+		nodeA := newDualNode(t, transport.Interop())
+		nodeB := newDualNode(t, transport.Interop())
+		probe := newDualNode(t, transport.Interop())
+		installEchoHandler(nodeB.host, echoProto)
+
+		nodeB.ep.SetNativeAtCapacity(true)
+
+		if err := nodeA.host.Connect(ctx, nodeB.addrInfo()); err != nil {
+			t.Fatalf("host.Connect to at-capacity dual node: %v", err)
+		}
+		waitConnEvent(t, ctx, nodeA.host, nodeB.host.ID(), network.Connected)
+		waitConnEvent(t, ctx, nodeB.host, nodeA.host.ID(), network.Connected)
+
+		for _, nc := range []network.Conn{
+			nodeA.host.Network().ConnsToPeer(nodeB.host.ID())[0],
+			nodeB.host.Network().ConnsToPeer(nodeA.host.ID())[0],
+		} {
+			lc := unwrapLibp2pConn(t, nc)
+			if got := lc.ConnectionState().TLS.NegotiatedProtocol; got != transport.AlpnLibp2p {
+				t.Fatalf("negotiated ALPN = %q, want %q", got, transport.AlpnLibp2p)
+			}
+			var rawQC *quic.Conn
+			if !nc.As(&rawQC) || rawQC == nil {
+				t.Fatal("expected plain AlpnLibp2p connection to wrap raw *quic.Conn")
+			}
+		}
+
+		checkLibp2pEcho(t, ctx, nodeA.host, nodeB.host, echoProto, []byte("plain-libp2p-at-inbound-capacity"))
+
+		// Prove neither nodeB nor nodeA enqueued anything into their native accept queues.
+		nodeB.ep.SetNativeAtCapacity(false)
+		assertNativeAcceptQueueEmpty(t, ctx, nodeB, probe)
+		assertNativeAcceptQueueEmpty(t, ctx, nodeA, probe)
+	})
+
+	t.Run("outbound_at_capacity", func(t *testing.T) {
+		ctx := testContext(t)
+		nodeA := newDualNode(t, transport.Interop())
+		nodeB := newDualNode(t, transport.Interop())
+		probe := newDualNode(t, transport.Interop())
+		installEchoHandler(nodeB.host, echoProto)
+
+		nodeA.ep.SetNativeAtCapacity(true)
+
+		// Outbound host.Connect from at-capacity dual node negotiates AlpnLibp2p directly.
+		if err := nodeA.host.Connect(ctx, nodeB.addrInfo()); err != nil {
+			t.Fatalf("host.Connect from at-capacity dual node: %v", err)
+		}
+		waitConnEvent(t, ctx, nodeA.host, nodeB.host.ID(), network.Connected)
+		waitConnEvent(t, ctx, nodeB.host, nodeA.host.ID(), network.Connected)
+
+		for _, nc := range []network.Conn{
+			nodeA.host.Network().ConnsToPeer(nodeB.host.ID())[0],
+			nodeB.host.Network().ConnsToPeer(nodeA.host.ID())[0],
+		} {
+			lc := unwrapLibp2pConn(t, nc)
+			if got := lc.ConnectionState().TLS.NegotiatedProtocol; got != transport.AlpnLibp2p {
+				t.Fatalf("negotiated ALPN = %q, want %q", got, transport.AlpnLibp2p)
+			}
+		}
+
+		checkLibp2pEcho(t, ctx, nodeA.host, nodeB.host, echoProto, []byte("plain-libp2p-at-outbound-capacity"))
+
+		// While nodeA is still at capacity, explicit native ep.Dial still negotiates ethp2p (§3.1 rule 4).
+		acceptProbe := startAsync(func() (*transport.Conn, error) {
+			return probe.ep.Accept(ctx)
+		})
+		nativeConn, err := nodeA.ep.Dial(ctx, probe.ep.Addr(), probe.ep.PeerID())
+		if err != nil {
+			t.Fatalf("explicit native ep.Dial while at capacity: %v", err)
+		}
+		probeRes := <-acceptProbe
+		if probeRes.err != nil {
+			t.Fatalf("probe.ep.Accept: %v", probeRes.err)
+		}
+		checkEthp2pUniRoundTrip(t, ctx, nativeConn, probeRes.v, []byte("explicit-native-dial-at-capacity"))
+		_ = nativeConn.CloseWithCode(wire.Closing)
+
+		// Prove nodeB's native accept queue stayed empty during the at-capacity libp2p connect.
+		assertNativeAcceptQueueEmpty(t, ctx, nodeB, probe)
+	})
+}
+
+// TestStockLegacyLibp2pPeerInterop verifies interop with a plain stock
+// libp2p.New() peer using default QUIC transport (both default Ed25519 and
+// secp256k1 keys): libp2p connects cleanly in both directions, and native
+// ep.Dial returns transport.ErrDialLegacyPeer while the libp2p view works.
+func TestStockLegacyLibp2pPeerInterop(t *testing.T) {
+	longProto := protocol.ID("/ethp2p/compat/legacy/" + strings.Repeat("x", 150))
+	payload := make([]byte, 256<<10)
+	if _, err := rand.Read(payload); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name      string
+		secp256k1 bool
+	}{
+		{"default_ed25519", false},
+		{"secp256k1", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Run("stock_dials_dual", func(t *testing.T) {
+				ctx := testContext(t)
+				dual := newDualNode(t, transport.Interop())
+				probe := newDualNode(t, transport.Interop())
+				stock := newStockLibp2pHost(t, tc.secp256k1)
+				installEchoHandler(dual.host, longProto)
+
+				if err := stock.Connect(ctx, dual.addrInfo()); err != nil {
+					t.Fatalf("stock.Connect(dual): %v", err)
+				}
+				waitConnEvent(t, ctx, dual.host, stock.ID(), network.Connected)
+				waitConnEvent(t, ctx, stock, dual.host.ID(), network.Connected)
+
+				lc := unwrapLibp2pConn(t, dual.host.Network().ConnsToPeer(stock.ID())[0])
+				if got := lc.ConnectionState().TLS.NegotiatedProtocol; got != transport.AlpnLibp2p {
+					t.Fatalf("negotiated ALPN = %q, want %q", got, transport.AlpnLibp2p)
+				}
+				checkLibp2pEcho(t, ctx, stock, dual.host, longProto, payload)
+				assertNativeAcceptQueueEmpty(t, ctx, dual, probe)
+			})
+
+			t.Run("dual_host_dials_stock", func(t *testing.T) {
+				ctx := testContext(t)
+				dual := newDualNode(t, transport.Interop())
+				probe := newDualNode(t, transport.Interop())
+				stock := newStockLibp2pHost(t, tc.secp256k1)
+				installEchoHandler(stock, longProto)
+
+				stockInfo := peer.AddrInfo{ID: stock.ID(), Addrs: stock.Addrs()}
+				if err := dual.host.Connect(ctx, stockInfo); err != nil {
+					t.Fatalf("dual.host.Connect(stock): %v", err)
+				}
+				waitConnEvent(t, ctx, dual.host, stock.ID(), network.Connected)
+				waitConnEvent(t, ctx, stock, dual.host.ID(), network.Connected)
+
+				lc := unwrapLibp2pConn(t, dual.host.Network().ConnsToPeer(stock.ID())[0])
+				if got := lc.ConnectionState().TLS.NegotiatedProtocol; got != transport.AlpnLibp2p {
+					t.Fatalf("negotiated ALPN = %q, want %q", got, transport.AlpnLibp2p)
+				}
+				checkLibp2pEcho(t, ctx, dual.host, stock, longProto, payload)
+				assertNativeAcceptQueueEmpty(t, ctx, dual, probe)
+			})
+
+			t.Run("native_dial_returns_ErrDialLegacyPeer", func(t *testing.T) {
+				ctx := testContext(t)
+				dual := newDualNode(t, transport.Interop())
+				stock := newStockLibp2pHost(t, tc.secp256k1)
+				installEchoHandler(stock, longProto)
+				installEchoHandler(dual.host, longProto)
+
+				conn, err := dual.ep.Dial(ctx, quicUDPAddr(t, stock), identity.PeerID(stock.ID()))
+				if conn != nil || !errors.Is(err, transport.ErrDialLegacyPeer) {
+					t.Fatalf("dual.ep.Dial(stock) = (%v, %v), want (nil, ErrDialLegacyPeer)", conn, err)
+				}
+
+				waitConnEvent(t, ctx, dual.host, stock.ID(), network.Connected)
+				waitConnEvent(t, ctx, stock, dual.host.ID(), network.Connected)
+
+				conns := dual.host.Network().ConnsToPeer(stock.ID())
+				if len(conns) != 1 {
+					t.Fatalf("dual.host conns to stock = %d, want 1", len(conns))
+				}
+				lc := unwrapLibp2pConn(t, conns[0])
+				if got := lc.ConnectionState().TLS.NegotiatedProtocol; got != transport.AlpnLibp2p {
+					t.Fatalf("negotiated ALPN = %q, want %q", got, transport.AlpnLibp2p)
+				}
+				checkLibp2pEcho(t, ctx, dual.host, stock, longProto, payload)
+			})
+		})
+	}
+}
+
+type badAddrPacketConn struct{ net.PacketConn }
+
+func (badAddrPacketConn) LocalAddr() net.Addr {
+	return &net.UnixAddr{Name: "/tmp/not-udp", Net: "unixgram"}
+}
+
+func TestNewEndpointAndTransportValidation(t *testing.T) {
+	key, err := identity.GenPrivKey()
 	if err != nil {
 		t.Fatal(err)
 	}
-	otherLibKey := toLibp2pPrivKey(t, otherEthKey)
+	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+
+	if _, _, err := compatlibp2p.NewEndpoint(nil, pc, transport.Interop()); err == nil {
+		t.Fatal("NewEndpoint accepted nil key")
+	}
+	if _, _, err := compatlibp2p.NewEndpoint(key, nil, transport.Interop()); err == nil {
+		t.Fatal("NewEndpoint accepted nil PacketConn")
+	}
+	if _, _, err := compatlibp2p.NewEndpoint(key, badAddrPacketConn{pc}, transport.Interop()); err == nil {
+		t.Fatal("NewEndpoint accepted non-UDP PacketConn")
+	}
+
+	ep, err := transport.NewEndpoint(key, pc, transport.Interop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ep.Close() })
+	lib := ep.EnableLibp2p()
+
+	lpKey, err := ic.UnmarshalSecp256k1PrivateKey(key.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherKey, err := identity.GenPrivKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherLPKey, err := ic.UnmarshalSecp256k1PrivateKey(otherKey.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
 	edKey, _, err := ic.GenerateEd25519Key(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -519,194 +1213,23 @@ func TestInteropRejectsKeyMismatchAndPSK(t *testing.T) {
 		key  ic.PrivKey
 		psk  []byte
 	}{
-		{"nil_transport", nil, f.libKey, nil},
-		{"nil_key", f.lib, nil, nil},
-		{"mismatched_secp256k1", f.lib, otherLibKey, nil},
-		{"mismatched_ed25519", f.lib, edKey, nil},
-		{"non_empty_psk", f.lib, f.libKey, psk},
+		{"nil_transport", nil, lpKey, nil},
+		{"nil_key", lib, nil, nil},
+		{"mismatched_secp256k1", lib, otherLPKey, nil},
+		{"mismatched_ed25519", lib, edKey, nil},
+		{"non_empty_psk", lib, lpKey, psk},
 	} {
 		if _, err := compatlibp2p.NewTransport(tc.lib)(tc.key, tc.psk, nil, nil); err == nil {
 			t.Fatalf("%s: expected error from NewTransport", tc.name)
 		}
 	}
 
-	if _, err := libp2p.New(libp2p.Identity(otherLibKey), libp2p.Transport(compatlibp2p.NewTransport(f.lib))); err == nil {
+	if _, err := libp2p.New(libp2p.Identity(otherLPKey), libp2p.Transport(compatlibp2p.NewTransport(lib))); err == nil {
 		t.Fatal("libp2p.New succeeded with mismatched identity key")
 	}
-	if _, err := libp2p.New(libp2p.Identity(f.libKey), libp2p.PrivateNetwork(psk), libp2p.Transport(compatlibp2p.NewTransport(f.lib))); err == nil {
+	if _, err := libp2p.New(libp2p.Identity(lpKey), libp2p.PrivateNetwork(psk), libp2p.Transport(compatlibp2p.NewTransport(lib))); err == nil {
 		t.Fatal("libp2p.New succeeded with non-empty PSK")
 	}
-}
-
-type testGater struct {
-	allowAccept  atomic.Bool
-	allowSecured atomic.Bool
-}
-
-func newAllowingGater() *testGater {
-	g := &testGater{}
-	g.allowAccept.Store(true)
-	g.allowSecured.Store(true)
-	return g
-}
-
-func (g *testGater) InterceptPeerDial(peer.ID) bool               { return true }
-func (g *testGater) InterceptAddrDial(peer.ID, ma.Multiaddr) bool { return true }
-func (g *testGater) InterceptAccept(network.ConnMultiaddrs) bool  { return g.allowAccept.Load() }
-func (g *testGater) InterceptSecured(network.Direction, peer.ID, network.ConnMultiaddrs) bool {
-	return g.allowSecured.Load()
-}
-func (g *testGater) InterceptUpgraded(network.Conn) (bool, control.DisconnectReason) {
-	return true, 0
-}
-
-func assertClosedGated(t *testing.T, err error) {
-	t.Helper()
-	if ce, ok := errors.AsType[*network.ConnError](err); ok && ce.ErrorCode == network.ConnGated && ce.Remote {
-		return
-	}
-	if ae, ok := errors.AsType[*quic.ApplicationError](err); ok && ae.ErrorCode == quic.ApplicationErrorCode(network.ConnGated) && ae.Remote {
-		return
-	}
-	t.Fatalf("error = %v (%T), want remote ConnGated", err, err)
-}
-
-func TestInteropConnectionGater(t *testing.T) {
-	t.Run("outbound_gater_denial", func(t *testing.T) {
-		ctx := testContext(t)
-		clientGater := newAllowingGater()
-		clientGater.allowSecured.Store(false)
-
-		_, clientTr, _, _ := newDirectTransport(t, false, transport.Interop(), clientGater, nil)
-		_, _, serverLn, serverPeer := newDirectTransport(t, false, transport.Interop(), nil, nil)
-
-		acceptedCh := make(chan tpt.CapableConn, 1)
-		go func() {
-			for {
-				c, err := serverLn.Accept()
-				if err != nil {
-					return
-				}
-				acceptedCh <- c
-			}
-		}()
-
-		if _, err := clientTr.Dial(ctx, serverLn.Multiaddr(), serverPeer); err == nil || !strings.Contains(err.Error(), "connection gated") {
-			t.Fatalf("gated Dial err = %v, want connection gated", err)
-		}
-		select {
-		case serverConn := <-acceptedCh:
-			s, err := serverConn.AcceptStream()
-			if err == nil {
-				_, err = s.Read(make([]byte, 1))
-			}
-			assertClosedGated(t, err)
-			_ = serverConn.Close()
-		case <-time.After(150 * time.Millisecond):
-		}
-
-		clientGater.allowSecured.Store(true)
-		conn, err := clientTr.Dial(ctx, serverLn.Multiaddr(), serverPeer)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer conn.Close()
-		serverConn := <-acceptedCh
-		defer serverConn.Close()
-	})
-
-	t.Run("inbound_gater_denial", func(t *testing.T) {
-		for _, tc := range []struct {
-			name         string
-			allowAccept  bool
-			allowSecured bool
-		}{
-			{"intercept_accept", false, true},
-			{"intercept_secured", true, false},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				ctx := testContext(t)
-				serverGater := newAllowingGater()
-				serverGater.allowAccept.Store(tc.allowAccept)
-				serverGater.allowSecured.Store(tc.allowSecured)
-
-				_, _, serverLn, serverPeer := newDirectTransport(t, false, transport.Interop(), serverGater, nil)
-				_, clientTr, _, clientPeer := newDirectTransport(t, false, transport.Interop(), nil, nil)
-
-				type acceptRes struct {
-					conn tpt.CapableConn
-					err  error
-				}
-				acceptCh := make(chan acceptRes, 1)
-				go func() {
-					c, err := serverLn.Accept()
-					acceptCh <- acceptRes{c, err}
-				}()
-
-				c, err := clientTr.Dial(ctx, serverLn.Multiaddr(), serverPeer)
-				if err == nil {
-					defer c.Close()
-					_, err = c.AcceptStream()
-				}
-				assertClosedGated(t, err)
-
-				select {
-				case res := <-acceptCh:
-					t.Fatalf("server Accept returned gated connection (%v, %v)", res.conn, res.err)
-				case <-time.After(50 * time.Millisecond):
-				}
-
-				serverGater.allowAccept.Store(true)
-				serverGater.allowSecured.Store(true)
-
-				good, err := clientTr.Dial(ctx, serverLn.Multiaddr(), serverPeer)
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer good.Close()
-
-				res := <-acceptCh
-				if res.err != nil {
-					t.Fatal(res.err)
-				}
-				defer res.conn.Close()
-				if res.conn.RemotePeer() != clientPeer {
-					t.Fatalf("accepted peer = %s, want %s", res.conn.RemotePeer(), clientPeer)
-				}
-			})
-		}
-	})
-
-	t.Run("host_level_gater_denial", func(t *testing.T) {
-		ctx := testContext(t)
-		outboundGater := newAllowingGater()
-		outboundGater.allowSecured.Store(false)
-		inboundGater := newAllowingGater()
-
-		nodeA := newHostNode(t, false, transport.Interop(), libp2p.ConnectionGater(outboundGater))
-		nodeB := newHostNode(t, false, transport.Interop(), libp2p.ConnectionGater(inboundGater))
-
-		if err := nodeA.host.Connect(ctx, peer.AddrInfo{ID: nodeB.host.ID(), Addrs: nodeB.host.Addrs()}); err == nil {
-			t.Fatal("Connect succeeded despite outbound InterceptSecured denial")
-		}
-		if len(nodeA.host.Network().ConnsToPeer(nodeB.host.ID())) != 0 {
-			t.Fatal("hostA kept a connection despite outbound gater denial")
-		}
-
-		nodeA.host.Network().(*swarm.Swarm).Backoff().Clear(nodeB.host.ID())
-		outboundGater.allowSecured.Store(true)
-		inboundGater.allowAccept.Store(false)
-
-		_ = nodeA.host.Connect(ctx, peer.AddrInfo{ID: nodeB.host.ID(), Addrs: nodeB.host.Addrs()})
-		waitConnectedness(t, ctx, nodeB.host, nodeA.host.ID(), network.NotConnected)
-		waitConnectedness(t, ctx, nodeA.host, nodeB.host.ID(), network.NotConnected)
-
-		nodeA.host.Network().(*swarm.Swarm).Backoff().Clear(nodeB.host.ID())
-		inboundGater.allowAccept.Store(true)
-		if err := nodeA.host.Connect(ctx, peer.AddrInfo{ID: nodeB.host.ID(), Addrs: nodeB.host.Addrs()}); err != nil {
-			t.Fatal(err)
-		}
-	})
 }
 
 type trackingScope struct {
@@ -727,11 +1250,11 @@ func (r *trackingRcmgr) OpenConnection(network.Direction, bool, ma.Multiaddr) (n
 	return s, nil
 }
 
-func TestInteropTransportMethodsAndResourceScope(t *testing.T) {
+func TestTransportContractAndResourceScope(t *testing.T) {
 	ctx := testContext(t)
 	rcmgrA, rcmgrB := &trackingRcmgr{}, &trackingRcmgr{}
-	_, trA, lnA, peerA := newDirectTransport(t, false, transport.Interop(), nil, rcmgrA)
-	_, _, lnB, peerB := newDirectTransport(t, false, transport.Interop(), nil, rcmgrB)
+	_, trA, lnA, peerA := newDirectTransport(t, transport.Interop(), nil, rcmgrA)
+	_, _, lnB, peerB := newDirectTransport(t, transport.Interop(), nil, rcmgrB)
 
 	if trA.Proxy() {
 		t.Fatal("Proxy() = true, want false")
@@ -815,124 +1338,246 @@ func TestInteropTransportMethodsAndResourceScope(t *testing.T) {
 	}
 }
 
-type fullStackNode struct {
-	*endpointFixture
-	stack   *ethp2p.Stack
-	engine  *broadcast.Engine
-	channel *broadcast.Channel[*rs.ChunkIdent, *rs.Bitmap]
-	recvCh  chan broadcast.FullMessage
-	host    host.Host
+type testGater struct {
+	allowAccept  atomic.Bool
+	allowSecured atomic.Bool
 }
 
-func newFullStackNode(t *testing.T, cfg transport.Config) *fullStackNode {
+func newAllowingGater() *testGater {
+	g := &testGater{}
+	g.allowAccept.Store(true)
+	g.allowSecured.Store(true)
+	return g
+}
+
+func (g *testGater) InterceptPeerDial(peer.ID) bool               { return true }
+func (g *testGater) InterceptAddrDial(peer.ID, ma.Multiaddr) bool { return true }
+func (g *testGater) InterceptAccept(network.ConnMultiaddrs) bool  { return g.allowAccept.Load() }
+func (g *testGater) InterceptSecured(network.Direction, peer.ID, network.ConnMultiaddrs) bool {
+	return g.allowSecured.Load()
+}
+func (g *testGater) InterceptUpgraded(network.Conn) (bool, control.DisconnectReason) {
+	return true, 0
+}
+
+func assertClosedGated(t *testing.T, err error) {
 	t.Helper()
-	f := newEndpointFixture(t, true, false, cfg)
-
-	stack, err := ethp2p.NewStack(f.eth, ethp2p.Config{PrivKey: f.ethKey})
-	if err != nil {
-		t.Fatal(err)
+	if ce, ok := errors.AsType[*network.ConnError](err); ok && ce.ErrorCode == network.ConnGated && ce.Remote {
+		return
 	}
-	t.Cleanup(func() { _ = stack.Close() })
-	reg, err := stack.Register(broadcast.Protocol)
-	if err != nil {
-		t.Fatal(err)
+	if ae, ok := errors.AsType[*quic.ApplicationError](err); ok && ae.ErrorCode == quic.ApplicationErrorCode(network.ConnGated) && ae.Remote {
+		return
 	}
-	if err := f.ep.Start(); err != nil {
-		t.Fatal(err)
-	}
-	if err := stack.Start(); err != nil {
-		t.Fatal(err)
-	}
-
-	engine := broadcast.NewEngine(broadcast.EngineConfig{})
-	t.Cleanup(func() { _ = engine.Close() })
-	channel, err := broadcast.AttachChannel(engine, "full-stack", rs.NewScheme(rs.DefaultConfig()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(channel.Stop)
-	recvCh := make(chan broadcast.FullMessage, 16)
-	if err := channel.Subscribe(recvCh); err != nil {
-		t.Fatal(err)
-	}
-
-	serveCtx, cancelServe := context.WithCancel(t.Context())
-	var wg sync.WaitGroup
-	wg.Go(func() { _ = ethp2p.Serve(serveCtx, stack, nil) })
-	wg.Go(func() { _ = engine.Serve(serveCtx, reg) })
-	t.Cleanup(func() { cancelServe(); wg.Wait() })
-
-	return &fullStackNode{
-		endpointFixture: f,
-		stack:           stack,
-		engine:          engine,
-		channel:         channel,
-		recvCh:          recvCh,
-		host:            newHost(t, f.lib, f.libKey),
-	}
+	t.Fatalf("error = %v (%T), want remote ConnGated", err, err)
 }
 
-func TestInteropFullStackBroadcastSymmetricDial(t *testing.T) {
-	echoProto := protocol.ID("/ethp2p/interop/full-stack-echo/1.0.0")
+func TestConnectionGater(t *testing.T) {
+	t.Run("outbound_gater_denial", func(t *testing.T) {
+		ctx := testContext(t)
+		clientGater := newAllowingGater()
+		clientGater.allowSecured.Store(false)
+
+		_, clientTr, _, _ := newDirectTransport(t, transport.Interop(), clientGater, nil)
+		_, _, serverLn, serverPeer := newDirectTransport(t, transport.Interop(), nil, nil)
+
+		if _, err := clientTr.Dial(ctx, serverLn.Multiaddr(), serverPeer); err == nil || !strings.Contains(err.Error(), "connection gated") {
+			t.Fatalf("gated Dial err = %v, want connection gated", err)
+		}
+
+		clientGater.allowSecured.Store(true)
+		liveClient, err := clientTr.Dial(ctx, serverLn.Multiaddr(), serverPeer)
+		if err != nil {
+			t.Fatalf("subsequent allowed Dial: %v", err)
+		}
+		defer liveClient.Close()
+
+		// Open a stream on the allowed connection so we can distinguish it cleanly
+		// if the server accepted the earlier gated connection before its close arrived.
+		out, err := liveClient.OpenStream(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := out.Write([]byte("ok")); err != nil {
+			t.Fatal(err)
+		}
+		if err := out.CloseWrite(); err != nil {
+			t.Fatal(err)
+		}
+
+		for {
+			srvConn, err := serverLn.Accept()
+			if err != nil {
+				t.Fatal(err)
+			}
+			s, err := srvConn.AcceptStream()
+			if err != nil {
+				assertClosedGated(t, err)
+				_ = srvConn.Close()
+				continue
+			}
+			got, err := io.ReadAll(s)
+			if err != nil {
+				assertClosedGated(t, err)
+				_ = srvConn.Close()
+				continue
+			}
+			if string(got) != "ok" {
+				t.Fatalf("stream payload = %q, want ok", got)
+			}
+			_ = srvConn.Close()
+			return
+		}
+	})
+
+	t.Run("inbound_gater_denial", func(t *testing.T) {
+		for _, tc := range []struct {
+			name         string
+			allowAccept  bool
+			allowSecured bool
+		}{
+			{"intercept_accept", false, true},
+			{"intercept_secured", true, false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx := testContext(t)
+				serverGater := newAllowingGater()
+				serverGater.allowAccept.Store(tc.allowAccept)
+				serverGater.allowSecured.Store(tc.allowSecured)
+
+				_, _, serverLn, serverPeer := newDirectTransport(t, transport.Interop(), serverGater, nil)
+				_, deniedTr, _, _ := newDirectTransport(t, transport.Interop(), nil, nil)
+				_, allowedTr, _, allowedPeer := newDirectTransport(t, transport.Interop(), nil, nil)
+
+				acceptCh := startAsync(func() (tpt.CapableConn, error) {
+					return serverLn.Accept()
+				})
+
+				c, err := deniedTr.Dial(ctx, serverLn.Multiaddr(), serverPeer)
+				if err == nil {
+					defer c.Close()
+					_, err = c.AcceptStream()
+				}
+				assertClosedGated(t, err)
+
+				// FIFO barrier: allow a distinct peer and assert Accept returns allowedPeer first.
+				serverGater.allowAccept.Store(true)
+				serverGater.allowSecured.Store(true)
+
+				good, err := allowedTr.Dial(ctx, serverLn.Multiaddr(), serverPeer)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer good.Close()
+
+				res := <-acceptCh
+				if res.err != nil {
+					t.Fatal(res.err)
+				}
+				defer res.v.Close()
+				if res.v.RemotePeer() != allowedPeer {
+					t.Fatalf("first accepted peer = %s, want allowedPeer %s", res.v.RemotePeer(), allowedPeer)
+				}
+			})
+		}
+	})
+
+	t.Run("host_level_gater_denial", func(t *testing.T) {
+		ctx := testContext(t)
+		outboundGater := newAllowingGater()
+		outboundGater.allowSecured.Store(false)
+		inboundGater := newAllowingGater()
+
+		nodeA := newDualNode(t, transport.Interop(), libp2p.ConnectionGater(outboundGater))
+		nodeB := newDualNode(t, transport.Interop(), libp2p.ConnectionGater(inboundGater))
+		nodeA.ep.SetNativeAtCapacity(true)
+		nodeB.ep.SetNativeAtCapacity(true)
+
+		if err := nodeA.host.Connect(ctx, nodeB.addrInfo()); err == nil {
+			t.Fatal("Connect succeeded despite outbound InterceptSecured denial")
+		}
+		if len(nodeA.host.Network().ConnsToPeer(nodeB.host.ID())) != 0 {
+			t.Fatal("hostA kept a connection despite outbound gater denial")
+		}
+
+		nodeA.host.Network().(*swarm.Swarm).Backoff().Clear(nodeB.host.ID())
+		outboundGater.allowSecured.Store(true)
+		inboundGater.allowAccept.Store(false)
+
+		_ = nodeA.host.Connect(ctx, nodeB.addrInfo())
+		waitConnEvent(t, ctx, nodeB.host, nodeA.host.ID(), network.NotConnected)
+		waitConnEvent(t, ctx, nodeA.host, nodeB.host.ID(), network.NotConnected)
+
+		nodeA.host.Network().(*swarm.Swarm).Backoff().Clear(nodeB.host.ID())
+		inboundGater.allowAccept.Store(true)
+		if err := nodeA.host.Connect(ctx, nodeB.addrInfo()); err != nil {
+			t.Fatalf("Connect after allowing gater: %v", err)
+		}
+	})
+}
+
+// TestDualShutdownBothOrders verifies G10: closing host and transport.Endpoint
+// in either order with live dual connections returns cleanly without deadlock.
+func TestDualShutdownBothOrders(t *testing.T) {
+	const echoProto = protocol.ID("/ethp2p/compat/shutdown/1.0.0")
 
 	for _, tc := range []struct {
-		name     string
-		strategy transport.StreamClassification
+		name           string
+		closeConnFirst bool
+		hostFirst      bool
 	}{
-		{"ClassifyByPrefix", transport.ClassifyByPrefix},
-		{"ClassifyByDirection", transport.ClassifyByDirection},
+		{"host_then_endpoint", false, true},
+		{"endpoint_then_host", false, false},
+		{"conn_then_host_then_endpoint", true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := testContext(t)
-			cfg := transport.Interop().WithStreamClassification(tc.strategy)
-			nodeA := newFullStackNode(t, cfg)
-			nodeB := newFullStackNode(t, cfg)
+			nodeA := newDualNode(t, transport.Interop())
+			nodeB := newDualNode(t, transport.Interop())
 			installEchoHandler(nodeB.host, echoProto)
 
-			if err := nodeA.host.Connect(ctx, peer.AddrInfo{ID: nodeB.host.ID(), Addrs: nodeB.host.Addrs()}); err != nil {
-				t.Fatal(err)
-			}
-			waitUntil(t, ctx, "nodeA outbound stack conn", func() bool {
-				conns := nodeA.stack.Stats().Connections
-				return len(conns) == 1 && conns[0].Peer == nodeB.ep.PeerID() && conns[0].Outbound
-			})
-			waitUntil(t, ctx, "nodeB inbound stack conn", func() bool {
-				conns := nodeB.stack.Stats().Connections
-				return len(conns) == 1 && conns[0].Peer == nodeA.ep.PeerID() && !conns[0].Outbound
-			})
+			ethConnA, ethConnB := connectDualViaHost(t, ctx, nodeA, nodeB)
+			checkLibp2pEcho(t, ctx, nodeA.host, nodeB.host, echoProto, []byte("before-shutdown"))
+			checkEthp2pUniRoundTrip(t, ctx, ethConnA, ethConnB, []byte("uni-before-shutdown"))
 
-			bcastPayload := make([]byte, 4096)
-			for i := range bcastPayload {
-				bcastPayload[i] = byte(i*17 + 3)
-			}
-			const msgID = broadcast.MessageID("full-stack-msg-1")
-
-			var wg sync.WaitGroup
-			var bcastErr error
-			wg.Go(func() {
-				checkLibp2pEcho(t, ctx, nodeA.host, nodeB.host, echoProto, []byte("full-stack-libp2p-echo-payload"))
-			})
-			wg.Go(func() {
-				if err := nodeA.channel.Publish(msgID, bcastPayload); err != nil {
-					bcastErr = err
-					return
+			if tc.closeConnFirst {
+				if err := ethConnA.CloseWithCode(wire.Closing); err != nil {
+					t.Fatalf("ethConnA.CloseWithCode: %v", err)
 				}
+			}
+			if tc.hostFirst {
+				if err := nodeA.host.Close(); err != nil {
+					t.Fatalf("host.Close: %v", err)
+				}
+				if err := nodeA.ep.Close(); err != nil {
+					t.Fatalf("ep.Close: %v", err)
+				}
+			} else {
+				if err := nodeA.ep.Close(); err != nil {
+					t.Fatalf("ep.Close: %v", err)
+				}
+				if err := nodeA.host.Close(); err != nil {
+					t.Fatalf("host.Close: %v", err)
+				}
+			}
+
+			// Local connection and endpoint must be closed immediately.
+			select {
+			case <-ethConnA.Context().Done():
+			case <-ctx.Done():
+				t.Fatal("ethConnA did not close after nodeA shutdown")
+			}
+			if _, err := nodeA.ep.Accept(ctx); !errors.Is(err, transport.ErrClosed) {
+				t.Fatalf("nodeA.ep.Accept after Close = %v, want ErrClosed", err)
+			}
+
+			// When connection was closed cleanly before Transport.Close, peer observes closure immediately.
+			if tc.closeConnFirst {
 				select {
-				case msg := <-nodeB.recvCh:
-					if msg.ChannelID != "full-stack" || msg.MessageID != msgID || !bytes.Equal(msg.Data, bcastPayload) {
-						bcastErr = errors.New("broadcast message mismatch")
-					}
+				case <-ethConnB.Context().Done():
 				case <-ctx.Done():
-					bcastErr = ctx.Err()
+					t.Fatal("ethConnB did not close after graceful nodeA shutdown")
 				}
-			})
-			wg.Wait()
-			if bcastErr != nil {
-				t.Fatal(bcastErr)
-			}
-
-			if len(nodeA.host.Network().ConnsToPeer(nodeB.host.ID())) != 1 || len(nodeB.host.Network().ConnsToPeer(nodeA.host.ID())) != 1 {
-				t.Fatal("expected 1 libp2p connection per side after dual traffic")
+				waitConnEvent(t, ctx, nodeB.host, nodeA.host.ID(), network.NotConnected)
 			}
 		})
 	}

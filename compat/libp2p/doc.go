@@ -2,7 +2,8 @@
 // upstream go-libp2p's [core/transport.Transport] interface without quicreuse or
 // a forked go-libp2p dependency.
 //
-// Pass [NewTransport] with an endpoint's [transport.Libp2pTransport] into
-// libp2p.Transport(...) to run go-libp2p alongside ethp2p over a shared UDP
-// socket and shared ethp2p_0 QUIC connections.
+// Call [NewEndpoint] to construct a shared QUIC endpoint and matching go-libp2p
+// [libp2p.Option], or pass [NewTransport] with an endpoint's
+// [transport.Libp2pTransport] into libp2p.Transport(...) to run stock go-libp2p
+// alongside ethp2p over a shared UDP socket and shared QUIC connections.
 package libp2p
