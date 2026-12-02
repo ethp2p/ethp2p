@@ -224,7 +224,7 @@ func (p *peer) controlLoop() {
 	}
 	s.SetPriority(0, false)
 	stop := context.AfterFunc(p.ctx, func() { s.CancelWrite(quicCode(wire.Closing)) })
-	defer stop()
+	defer func() { stop(); s.CancelWrite(quicCode(wire.Closing)) }()
 
 	if _, err := s.Write(wire.AppendHeader(nil, wireKindControl)); err != nil {
 		p.cancel()
@@ -322,7 +322,7 @@ func (p *peer) readStreams() {
 				continue
 			}
 			_ = s.SetReadDeadline(time.Time{})
-			p.wg.Go(func() { defer stop(); p.readControl(s) })
+			p.wg.Go(func() { defer func() { stop(); s.CancelRead(quicCode(wire.Closing)) }(); p.readControl(s) })
 		case wireKindObject, wireKindShard:
 			select {
 			case p.inboundSem <- struct{}{}:
@@ -763,6 +763,7 @@ func (p *peer) writePieceStream(sendCtx context.Context, task sendTask) (SendRes
 		return SendResult{Outcome: SendWritten, PayloadBytes: written}, false
 	}
 	if ae, ok := errors.AsType[abortCause](context.Cause(sendCtx)); ok {
+		s.CancelWrite(quicCode(ae.code))
 		return SendResult{Outcome: ae.outcome, PayloadBytes: written}, ae.suppressed
 	}
 	if se, ok := errors.AsType[*quic.StreamError](err); ok && se.Remote {
