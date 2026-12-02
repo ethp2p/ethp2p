@@ -259,6 +259,7 @@ func TestSignRejectsInvalidEntries(t *testing.T) {
 		"multicast ip6":    {EntryIP6(netip.MustParseAddr("ff02::1"))},
 		"zero quic port":   {EntryQUIC(0)},
 		"zero quic6 port":  {EntryQUIC6(0)},
+		"zero ethp2p":      {EntryEthp2p(0)},
 	}
 	for name, entries := range cases {
 		if _, err := Sign(key, 1, entries...); err == nil {
@@ -294,6 +295,180 @@ func TestGet(t *testing.T) {
 	}
 	if _, err := short.Get[EntryIP](); err == nil || errors.Is(err, ErrMissing) {
 		t.Fatalf("Get[EntryIP] on a 3-byte ip: err = %v, want a decoding error", err)
+	}
+}
+
+func TestDefensiveByteOwnership(t *testing.T) {
+	key := examplePrivateKey(t)
+	ep := netip.MustParseAddrPort("192.0.2.7:30303")
+	caps := Ethp2pCapPrefix | Ethp2pCapDirection
+
+	signed, err := Sign(key, 42, EntryIP(ep.Addr()), EntryQUIC(ep.Port()), caps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := bytes.Clone(signed.Encode())
+
+	// Mutating the slice returned by Sign(...).Encode() must not corrupt signed.
+	signedOut := signed.Encode()
+	for i := range signedOut {
+		signedOut[i] ^= 0xff
+	}
+	if !bytes.Equal(signed.Encode(), original) {
+		t.Fatal("mutating Sign().Encode() output corrupted the Record")
+	}
+
+	// Mutating the input slice passed to Decode must not corrupt the Record.
+	input := bytes.Clone(original)
+	decoded, err := Decode(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range input {
+		input[i] ^= 0xff
+	}
+	if !bytes.Equal(decoded.Encode(), original) {
+		t.Fatal("mutating Decode input corrupted Record.Encode()")
+	}
+	if decoded.PeerID() != key.Public().PeerID() {
+		t.Fatal("mutating Decode input corrupted Record.PeerID()")
+	}
+	if got := decoded.QUIC(); !slices.Equal(got, []netip.AddrPort{ep}) {
+		t.Fatalf("mutating Decode input corrupted Record.QUIC() = %v, want [%v]", got, ep)
+	}
+	if got, err := decoded.Get[EntryEthp2p](); err != nil || got != caps {
+		t.Fatalf("mutating Decode input corrupted Get[EntryEthp2p] = (%#x, %v), want %#x", got, err, caps)
+	}
+	if _, err := Decode(decoded.Encode()); err != nil {
+		t.Fatalf("re-decoding after input mutation failed: %v", err)
+	}
+
+	// Mutating the slice returned by Decode(...).Encode() must not corrupt decoded.
+	out := decoded.Encode()
+	for i := range out {
+		out[i] ^= 0xff
+	}
+	if !bytes.Equal(decoded.Encode(), original) {
+		t.Fatal("mutating Encode() output corrupted Record.Encode()")
+	}
+	if got := decoded.QUIC(); !slices.Equal(got, []netip.AddrPort{ep}) {
+		t.Fatalf("mutating Encode() output corrupted Record.QUIC() = %v, want [%v]", got, ep)
+	}
+	if got, err := decoded.Get[EntryEthp2p](); err != nil || got != caps {
+		t.Fatalf("mutating Encode() output corrupted Get[EntryEthp2p] = (%#x, %v), want %#x", got, err, caps)
+	}
+	if _, err := Decode(decoded.Encode()); err != nil {
+		t.Fatalf("re-decoding after Encode() mutation failed: %v", err)
+	}
+}
+
+func TestEntryEthp2p(t *testing.T) {
+	if got := EntryEthp2p(0).Key(); got != "ethp2p" {
+		t.Fatalf("EntryEthp2p.Key() = %q, want %q", got, "ethp2p")
+	}
+
+	key := examplePrivateKey(t)
+
+	for _, test := range []struct {
+		name    string
+		flags   EntryEthp2p
+		wantRLP []byte
+	}{
+		{name: "prefix only", flags: Ethp2pCapPrefix, wantRLP: []byte{0x01}},
+		{name: "direction only", flags: Ethp2pCapDirection, wantRLP: []byte{0x02}},
+		{name: "prefix and direction", flags: Ethp2pCapPrefix | Ethp2pCapDirection, wantRLP: []byte{0x03}},
+		{name: "high bit canonical rlp", flags: EntryEthp2p(0x80), wantRLP: []byte{0x81, 0x80}},
+		{name: "all bits", flags: EntryEthp2p(0xff), wantRLP: []byte{0x81, 0xff}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			encoded, err := test.flags.MarshalValue()
+			if err != nil {
+				t.Fatalf("MarshalValue(%#x): %v", test.flags, err)
+			}
+			if !bytes.Equal(encoded, test.wantRLP) {
+				t.Fatalf("MarshalValue(%#x) = %x, want %x", test.flags, encoded, test.wantRLP)
+			}
+
+			signed, err := Sign(key, 1, test.flags)
+			if err != nil {
+				t.Fatalf("Sign(%#x): %v", test.flags, err)
+			}
+			decoded, err := Decode(signed.Encode())
+			if err != nil {
+				t.Fatalf("Decode: %v", err)
+			}
+			got, err := decoded.Get[EntryEthp2p]()
+			if err != nil {
+				t.Fatalf("Get[EntryEthp2p]: %v", err)
+			}
+			if got != test.flags {
+				t.Fatalf("Get[EntryEthp2p] = %#x, want %#x", got, test.flags)
+			}
+		})
+	}
+
+	// Record without ethp2p entry reports ErrMissing.
+	without, err := Sign(key, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := without.Get[EntryEthp2p](); !errors.Is(err, ErrMissing) {
+		t.Fatalf("Get[EntryEthp2p] on record without ethp2p: err = %v, want ErrMissing", err)
+	}
+
+	// Zero is rejected on MarshalValue and Sign.
+	if _, err := EntryEthp2p(0).MarshalValue(); err == nil {
+		t.Fatal("EntryEthp2p(0).MarshalValue() succeeded, want error")
+	}
+	if _, err := Sign(key, 1, EntryEthp2p(0)); err == nil {
+		t.Fatal("Sign with EntryEthp2p(0) succeeded, want error")
+	}
+
+	// Invalid RLP values inside a signed ENR are rejected by Record.Get[EntryEthp2p].
+	for _, test := range []struct {
+		name  string
+		value []byte
+	}{
+		{name: "zero canonical", value: encodeUint[uint8](0)},
+		{name: "zero leading byte", value: encodeBytes([]byte{0x00})},
+		{name: "oversize uint16", value: encodeUint[uint16](256)},
+		{name: "two byte string", value: encodeBytes([]byte{0x01, 0x02})},
+		{name: "rlp list", value: encodeRLPList(nil)},
+	} {
+		t.Run("record/"+test.name, func(t *testing.T) {
+			rec, err := Decode(signRawEntries(key, 1, []entry{{key: "ethp2p", value: test.value}}))
+			if err != nil {
+				t.Fatalf("Decode signed raw record: %v", err)
+			}
+			if got, err := rec.Get[EntryEthp2p](); err == nil || errors.Is(err, ErrMissing) {
+				t.Fatalf("Get[EntryEthp2p] = (%#x, %v), want decoding error", got, err)
+			}
+		})
+	}
+
+	// Malformed RLP inputs are rejected directly by UnmarshalValue.
+	for _, test := range []struct {
+		name string
+		raw  []byte
+	}{
+		{name: "empty", raw: nil},
+		{name: "canonical zero", raw: []byte{0x80}},
+		{name: "non-canonical zero", raw: []byte{0x00}},
+		{name: "truncated string", raw: []byte{0x81}},
+		{name: "non-canonical single byte", raw: []byte{0x81, 0x01}},
+		{name: "trailing bytes", raw: []byte{0x01, 0x02}},
+		{name: "oversize uint16", raw: encodeUint[uint16](0x0100)},
+		{name: "rlp list", raw: []byte{0xc0}},
+	} {
+		t.Run("unmarshal/"+test.name, func(t *testing.T) {
+			got := Ethp2pCapPrefix
+			if err := got.UnmarshalValue(test.raw); err == nil {
+				t.Fatalf("UnmarshalValue(%x) succeeded with %#x, want error", test.raw, got)
+			}
+			if got != Ethp2pCapPrefix {
+				t.Fatalf("UnmarshalValue(%x) mutated receiver to %#x on error", test.raw, got)
+			}
+		})
 	}
 }
 

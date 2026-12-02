@@ -68,6 +68,44 @@ func (EntryQUIC6) Key() string                        { return "quic6" }
 func (e EntryQUIC6) MarshalValue() ([]byte, error)    { return marshalPort(uint16(e)) }
 func (e *EntryQUIC6) UnmarshalValue(raw []byte) error { return unmarshalPort(raw, (*uint16)(e)) }
 
+// EntryEthp2p advertises ethp2p transport capability flags under ENR key
+// "ethp2p", RLP-encoded as a canonical unsigned integer.
+// Bit 0 (0x01) advertises ethp2p_0p (prefix); bit 1 (0x02) advertises
+// ethp2p_0d (direction). Zero is rejected on marshal and unmarshal.
+type EntryEthp2p uint8
+
+const (
+	// Ethp2pCapPrefix advertises support for ethp2p_0p (prefix).
+	Ethp2pCapPrefix EntryEthp2p = 1 << 0
+	// Ethp2pCapDirection advertises support for ethp2p_0d (direction).
+	Ethp2pCapDirection EntryEthp2p = 1 << 1
+)
+
+func (EntryEthp2p) Key() string { return "ethp2p" }
+
+func (e EntryEthp2p) MarshalValue() ([]byte, error) {
+	if e == 0 {
+		return nil, errors.New("ethp2p capability flags must be non-zero")
+	}
+	return encodeUint(uint8(e)), nil
+}
+
+func (e *EntryEthp2p) UnmarshalValue(raw []byte) error {
+	item, err := decodeSingleRLP(raw)
+	if err != nil {
+		return err
+	}
+	flags, err := decodeUint[uint8](item)
+	if err != nil {
+		return err
+	}
+	if flags == 0 {
+		return errors.New("ethp2p capability flags must be non-zero")
+	}
+	*e = EntryEthp2p(flags)
+	return nil
+}
+
 // EntryID is the record's identity scheme under key id. Sign writes v4, and
 // Decode accepts only v4.
 type EntryID string

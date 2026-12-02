@@ -5,15 +5,15 @@
 // here.
 //
 // This is not a general ENR library. It implements only what the stack's
-// network view needs from a record, the peer's identity and its QUIC
-// endpoints, so it has one identity scheme, no record mutation, and entry
-// types only for the keys the stack reads.
+// network view needs from a record, the peer's identity, its QUIC endpoints,
+// and its ethp2p capabilities, so it has one identity scheme, no record
+// mutation, and entry types only for the keys the stack reads.
 //
 // # Differences from go-ethereum
 //
 // The records are the same on the wire as those of go-ethereum's p2p/enr and
 // p2p/enode; the API differs where those packages leave a caller room for a
-// mistake or copy what this one shares.
+// mistake.
 //
 //   - [Decode] verifies the signature, so every [Record] is authentic.
 //     go-ethereum decodes and verifies in separate steps, and a caller that
@@ -23,17 +23,16 @@
 //     SetSig signs it again, so a record can sit unsigned.
 //   - Entry types check what a value means as well as its size, in both
 //     directions: [EntryIP] and [EntryIP6] reject unspecified and multicast
-//     addresses, and [EntryQUIC] and [EntryQUIC6] reject port 0. Sign therefore
-//     cannot publish such an endpoint, and [Record.Get] never returns one.
-//     go-ethereum's entry types check only the size and leave the rest to the
-//     code that dials.
+//     addresses, [EntryQUIC] and [EntryQUIC6] reject port 0, and [EntryEthp2p]
+//     rejects 0. Sign therefore cannot publish such an entry, and [Record.Get]
+//     never returns one. go-ethereum's entry types check only the size and
+//     leave the rest to the code that dials.
 //   - [EntryIP6] rejects an IPv4-mapped address, which go-ethereum's enode
 //     package uses as an IPv4 endpoint. Accepting it would let one record carry
 //     two IPv4 endpoints, one under ip and one under ip6.
-//   - Decode keeps the caller's buffer instead of copying it: entry values and
-//     [Record.Encode] point into it, so the caller must not modify it.
-//     go-ethereum's decoder reads from an io.Reader and copies every value it
-//     returns.
+//   - [Decode] copies the input bytes once before parsing, and [Record.Encode]
+//     returns a copy of the canonical bytes, so mutating input or output slices
+//     cannot corrupt a [Record].
 //   - [Record.Get] returns the decoded entry instead of filling one passed by
 //     pointer, and there is no reflection-based catch-all like go-ethereum's
 //     WithEntry: an application declares a typed entry.
@@ -66,12 +65,14 @@ type Record struct {
 	entries map[string][]byte
 }
 
-// Decode parses canonical RLP bytes and verifies the v4 signature. The record
-// keeps raw, so the caller must not modify it afterwards.
+// Decode parses canonical RLP bytes and verifies the v4 signature. It copies
+// raw before parsing and storing it, so the caller may freely modify raw
+// afterwards.
 func Decode(raw []byte) (*Record, error) {
 	if len(raw) > MaxRecordSize {
 		return nil, fmt.Errorf("ENR exceeds %d-byte limit", MaxRecordSize)
 	}
+	raw = bytes.Clone(raw)
 	root, rest, err := decodeRLP(raw)
 	if err != nil {
 		return nil, fmt.Errorf("invalid RLP: %w", err)
@@ -133,10 +134,10 @@ func Decode(raw []byte) (*Record, error) {
 	return r, nil
 }
 
-// Encode returns the record's canonical RLP bytes, exactly as decoded or
-// signed; re-encoding from parsed entries could change unknown entries and
-// break the signature. The caller must not modify the result.
-func (r *Record) Encode() []byte { return r.raw }
+// Encode returns a copy of the record's canonical RLP bytes, exactly as
+// decoded or signed; re-encoding from parsed entries could change unknown
+// entries and break the signature. The caller may freely modify the result.
+func (r *Record) Encode() []byte { return bytes.Clone(r.raw) }
 
 // Seq returns the record sequence number.
 func (r *Record) Seq() uint64 {
