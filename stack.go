@@ -4,13 +4,15 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
+	"maps"
 	"net"
 	"net/netip"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
-	"github.com/ethp2p/ethp2p/control"
 	"github.com/ethp2p/ethp2p/enr"
 	"github.com/ethp2p/ethp2p/identity"
 	"github.com/ethp2p/ethp2p/transport"
@@ -18,82 +20,61 @@ import (
 	"github.com/quic-go/quic-go"
 )
 
-// ErrStackClosed reports operations on a closed stack.
-var ErrStackClosed = errors.New("stack closed")
-
-const defaultTimeout = 5 * time.Second
-
-// Stack owns ethp2p protocol registrations, the control protocol, and admitted
-// peer connections. It is Level 1 of the three-level Go stdlib Accept model
-// ([Stack] -> [Registration] -> [Peer]), acting like net.Listener / net.Dialer
-// for validated ethp2p connections without autonomous accept loops or retries.
-// Construct it with [NewStack]; its zero value is not usable.
-type Stack struct {
-	config Config
-
-	ctx    context.Context // ends in Close; stops Accept and handshakes
-	cancel context.CancelFunc
-	// wg holds all active peerConn goroutines and in-flight disconnections;
-	// joined by Close after stateClosed.
-	wg sync.WaitGroup
-
-	transport *transport.Ethp2pTransport
-
-	// control owns our HELLO and runs each connection's handshake; set by Start.
-	control *control.Control
-	enr     *enr.Record // set by Start if Config.ENR or Config.PrivKey is set
-
-	mu sync.Mutex
-	// state only moves forward: stateNew, stateStarted, stateClosed.
-	state         lifecycle
-	registrations []*Registration // appended by Register; immutable once started
-	peers         map[identity.PeerID]*peerConn
-	admittedCh    chan struct{}
-	pending       map[*PendingConn]struct{}
-
-	nextID         ConnID
-	sent, received uint64
-}
-
-// lifecycle is a Stack's position in new -> started -> closed. Guarded by Stack.mu.
-type lifecycle uint8
-
 const (
-	stateNew lifecycle = iota
-	stateStarted
-	stateClosed
+	defaultHelloTimeout  = 5 * time.Second
+	defaultHeaderTimeout = 5 * time.Second
 )
 
-// Config configures a Stack.
-type Config struct {
-	// PrivKey signs an auto-generated local ENR from the transport's listen
-	// address at Start when ENR is nil.
-	PrivKey *identity.PrivKey
-	// ENR is the optional local record sent in HELLO, signed by the
-	// endpoint's identity. Overrides PrivKey when both are set.
-	ENR *enr.Record
-	// HelloTimeout is HELLO_TIMEOUT, counted from when the connection's
-	// handshake starts. Zero means 5 seconds.
-	HelloTimeout time.Duration
-	// HeaderTimeout is CLASSIFY_TIMEOUT for reading one stream header.
-	// Zero means 5 seconds.
-	HeaderTimeout time.Duration
-}
+var (
+	// ErrStackClosed reports operations on a closed [Stack].
+	ErrStackClosed = errors.New("ethp2p: stack closed")
+	// ErrAlreadyActive reports [Stack.Register] called after first Accept, Serve, or Dial.
+	ErrAlreadyActive = errors.New("ethp2p: stack already active")
+	// ErrInvalidProtocol reports a reserved, control, duplicate, or out-of-range protocol ID.
+	ErrInvalidProtocol = errors.New("ethp2p: invalid protocol")
+	// ErrPeerClosed reports operations on a stopped or closed [Peer].
+	ErrPeerClosed = errors.New("ethp2p: peer closed")
+	// ErrDatagramsDisabled reports [Peer.SendDatagram] when datagrams were not negotiated.
+	ErrDatagramsDisabled = errors.New("ethp2p: datagrams disabled")
+	// ErrDatagramTooLarge reports [Peer.SendDatagram] when payload exceeds [Peer.MaxDatagramSize].
+	ErrDatagramTooLarge = errors.New("ethp2p: datagram too large")
+)
 
-// Effective returns c with zero timeouts replaced by their defaults.
-func (c *Config) Effective() Config {
-	return Config{
-		PrivKey:       c.PrivKey,
-		ENR:           c.ENR,
-		HelloTimeout:  cmp.Or(c.HelloTimeout, defaultTimeout),
-		HeaderTimeout: cmp.Or(c.HeaderTimeout, defaultTimeout),
-	}
-}
-
-// ConnID identifies an admitted connection locally. IDs increase and are never reused.
+// ConnID uniquely identifies an admitted connection within a [Stack].
 type ConnID uint64
 
-// ConnectionStats is a point-in-time snapshot of an active connection.
+// Config configures a [Stack].
+type Config struct {
+	LocalRecord   *enr.Record       // optional; if nil and PrivKey != nil, auto-signs from ep.Addr()
+	PrivKey       *identity.PrivKey // optional signing key for auto-signed LocalRecord
+	HelloTimeout  time.Duration     // default 5s
+	HeaderTimeout time.Duration     // default 5s
+}
+
+// Candidate describes an authenticated peer awaiting [Admission] after HELLO.
+type Candidate struct {
+	ID        identity.PeerID
+	Record    *enr.Record
+	Protocols []wire.Protocol
+	Outbound  bool
+}
+
+// Admission decides whether an authenticated peer [Candidate] may be committed.
+// Returning a non-nil error closes the connection with [wire.Refused] before
+// releasing any coexisting libp2p view.
+type Admission func(context.Context, Candidate) error
+
+// PeerInfo is an immutable snapshot of an admitted peer connection.
+type PeerInfo struct {
+	ID        identity.PeerID
+	Conn      ConnID
+	Record    *enr.Record
+	Protocols []wire.Protocol
+	Outbound  bool
+	Since     time.Time
+}
+
+// ConnectionStats is a point-in-time traffic snapshot of one active connection.
 type ConnectionStats struct {
 	ID            ConnID
 	Peer          identity.PeerID
@@ -103,90 +84,266 @@ type ConnectionStats struct {
 	BytesReceived uint64
 }
 
-// Stats is a snapshot of active connections and cumulative traffic from closed
-// and closing connections on a Stack.
+// Stats holds active connection stats and cumulative traffic from closed connections.
 type Stats struct {
 	Connections    []ConnectionStats
 	ClosedSent     uint64
 	ClosedReceived uint64
 }
 
-// Totals returns cumulative bytes sent and received across both active and
-// closed connections.
-func (st Stats) Totals() (sent, received uint64) {
-	sent, received = st.ClosedSent, st.ClosedReceived
-	for _, c := range st.Connections {
+// Totals returns cumulative bytes sent and received across active and closed connections.
+func (s Stats) Totals() (sent, received uint64) {
+	sent, received = s.ClosedSent, s.ClosedReceived
+	for _, c := range s.Connections {
 		sent += c.BytesSent
 		received += c.BytesReceived
 	}
 	return sent, received
 }
 
-// NewStack binds configuration to an ethp2p transport without starting it.
-func NewStack(t *transport.Ethp2pTransport, cfg Config) (*Stack, error) {
-	if t == nil {
-		return nil, errors.New("nil ethp2p transport")
-	}
-	if cfg.ENR != nil && cfg.ENR.PeerID() != t.PeerID() {
-		return nil, errors.New("local record identity mismatch")
-	}
-	if cfg.PrivKey != nil && cfg.PrivKey.Public().PeerID() != t.PeerID() {
-		return nil, errors.New("local private key identity mismatch")
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	return &Stack{
-		transport:  t,
-		config:     cfg.Effective(),
-		ctx:        ctx,
-		cancel:     cancel,
-		peers:      make(map[identity.PeerID]*peerConn),
-		admittedCh: make(chan struct{}),
-		pending:    make(map[*PendingConn]struct{}),
-	}, nil
+// Stack owns ethp2p protocol registrations, the HELLO handshake, and admitted
+// peer connections over a [transport.Endpoint]. Construct with [NewStack].
+type Stack struct {
+	ep            *transport.Endpoint
+	helloTimeout  time.Duration
+	headerTimeout time.Duration
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+
+	localRecord atomic.Pointer[enr.Record]
+
+	mu             sync.Mutex
+	active         bool
+	closed         bool
+	protocols      []wire.Protocol // sorted once when active becomes true
+	regs           map[wire.Protocol]*Registration
+	peers          map[identity.PeerID]*peerConn
+	nextID         ConnID
+	maxPeers       int
+	closedSent     uint64
+	closedReceived uint64
+
+	dialMu   sync.Mutex // lock order: dialMu -> mu
+	inFlight map[identity.PeerID]*dialCall
 }
 
-// Start freezes registration and builds the HELLO every connection sends.
-// It may be called once. Listening itself begins at Endpoint.Start, which the
-// application calls before Start per the startup choreography. Unlike prior
-// versions, Start spawns no accept loop; call [Stack.Accept] (or Serve).
-func (s *Stack) Start() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	switch s.state {
-	case stateStarted:
-		return errors.New("stack already started")
-	case stateClosed:
-		return ErrStackClosed
+// NewStack binds a passive [Stack] to ep without spawning any goroutines.
+func NewStack(ep *transport.Endpoint, cfg Config) (*Stack, error) {
+	if ep == nil {
+		return nil, errors.New("ethp2p: nil endpoint")
+	}
+	if cfg.HelloTimeout < 0 || cfg.HeaderTimeout < 0 {
+		return nil, errors.New("ethp2p: negative timeout")
+	}
+	if cfg.LocalRecord != nil && cfg.LocalRecord.PeerID() != ep.PeerID() {
+		return nil, errors.New("ethp2p: local record identity mismatch")
+	}
+	if cfg.PrivKey != nil && cfg.PrivKey.Public().PeerID() != ep.PeerID() {
+		return nil, errors.New("ethp2p: private key identity mismatch")
 	}
 
-	var rec *enr.Record
-	switch {
-	case s.config.ENR != nil:
-		rec = s.config.ENR
-	case s.config.PrivKey != nil:
+	rec := cfg.LocalRecord
+	if rec == nil && cfg.PrivKey != nil {
 		var err error
-		rec, err = localENR(s.config.PrivKey, s.transport.Addr())
-		if err != nil {
-			return err
+		if rec, err = autoSignRecord(cfg.PrivKey, ep.Addr()); err != nil {
+			return nil, fmt.Errorf("ethp2p: auto-sign local record: %w", err)
 		}
 	}
 
-	var record []byte
+	ctx, cancel := context.WithCancel(context.Background())
+	s := &Stack{
+		ep:            ep,
+		helloTimeout:  cmp.Or(cfg.HelloTimeout, defaultHelloTimeout),
+		headerTimeout: cmp.Or(cfg.HeaderTimeout, defaultHeaderTimeout),
+		ctx:           ctx,
+		cancel:        cancel,
+		regs:          make(map[wire.Protocol]*Registration),
+		peers:         make(map[identity.PeerID]*peerConn),
+		inFlight:      make(map[identity.PeerID]*dialCall),
+	}
 	if rec != nil {
-		record = rec.Encode()
+		s.localRecord.Store(rec)
 	}
+	return s, nil
+}
 
-	ctl, err := control.New(protocolIDs(s.registrations), record, s.config.HelloTimeout)
-	if err != nil {
-		return err
+// Register registers protocol id before the first [Stack.Accept], [Serve], or [Stack.Dial].
+func (s *Stack) Register(id wire.Protocol) (*Registration, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, ErrStackClosed
 	}
-	s.enr = rec
-	s.control = ctl
-	s.state = stateStarted
+	if s.active {
+		return nil, ErrAlreadyActive
+	}
+	if id == controlProtocol || id == wire.ReservedProtocol || len(s.regs) >= maxProtocols {
+		return nil, ErrInvalidProtocol
+	}
+	if _, exists := s.regs[id]; exists {
+		return nil, ErrInvalidProtocol
+	}
+	reg := &Registration{stack: s, id: id, peers: newWaitQueue[*Peer](0)}
+	s.regs[id] = reg
+	return reg, nil
+}
+
+// SetLocalRecord validates rec and atomically stores it for subsequent HELLO exchanges.
+func (s *Stack) SetLocalRecord(rec *enr.Record) error {
+	if rec == nil || rec.PeerID() != s.ep.PeerID() {
+		return errors.New("ethp2p: local record must be non-nil and match stack peer ID")
+	}
+	s.localRecord.Store(rec)
 	return nil
 }
 
-func localENR(key *identity.PrivKey, addr net.Addr) (*enr.Record, error) {
+// LocalRecord returns the local ENR currently advertised in HELLO, or nil.
+func (s *Stack) LocalRecord() *enr.Record { return s.localRecord.Load() }
+
+// PeerID returns the local peer identity of the underlying endpoint.
+func (s *Stack) PeerID() identity.PeerID { return s.ep.PeerID() }
+
+// Accept accepts one native transport connection, runs HELLO and admit, and commits it.
+func (s *Stack) Accept(ctx context.Context, admit Admission) (PeerInfo, error) {
+	protos, err := s.activate()
+	if err != nil {
+		return PeerInfo{}, err
+	}
+	acceptCtx, cleanup := joinContext(ctx, s.ctx)
+	defer cleanup()
+
+	conn, err := s.ep.Accept(acceptCtx)
+	if err != nil {
+		return PeerInfo{}, s.opErr(ctx, err)
+	}
+	return s.handshakeAndCommit(acceptCtx, ctx, conn, protos, admit, false)
+}
+
+// Disconnect closes id's active connection if and only if its [ConnID] matches conn.
+func (s *Stack) Disconnect(id identity.PeerID, conn ConnID) bool {
+	s.mu.Lock()
+	pc, ok := s.peers[id]
+	if !ok || pc.id != conn {
+		s.mu.Unlock()
+		return false
+	}
+	uni, bidi := s.retireLocked(pc, wrapPeerCause(&transport.ConnClosedError{Code: wire.Closing}))
+	s.mu.Unlock()
+
+	resetQueuedStreams(uni, bidi, wire.Closing)
+	_ = pc.conn.CloseWithCode(wire.Closing)
+	return true
+}
+
+// Peers returns snapshots of all currently admitted peer connections.
+func (s *Stack) Peers() []PeerInfo {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]PeerInfo, 0, len(s.peers))
+	for _, pc := range s.peers {
+		out = append(out, pc.info())
+	}
+	slices.SortFunc(out, func(a, b PeerInfo) int { return cmp.Compare(a.Conn, b.Conn) })
+	return out
+}
+
+// Stats returns active connection stats and cumulative closed-connection traffic.
+func (s *Stack) Stats() Stats {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := Stats{
+		Connections:    make([]ConnectionStats, 0, len(s.peers)),
+		ClosedSent:     s.closedSent,
+		ClosedReceived: s.closedReceived,
+	}
+	for _, pc := range s.peers {
+		sent, recv := pc.conn.Traffic()
+		st.Connections = append(st.Connections, ConnectionStats{
+			ID: pc.id, Peer: pc.peerID, Outbound: pc.outbound,
+			Since: pc.since, BytesSent: sent, BytesReceived: recv,
+		})
+	}
+	slices.SortFunc(st.Connections, func(a, b ConnectionStats) int { return cmp.Compare(a.ID, b.ID) })
+	return st
+}
+
+// Close shuts down s, closes active connections and registrations, and joins all
+// stack-owned goroutines. It is idempotent and does not close the endpoint.
+func (s *Stack) Close() error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		s.wg.Wait()
+		return nil
+	}
+	s.closed = true
+	s.cancel()
+
+	cause := wrapPeerCause(&transport.ConnClosedError{Code: wire.Closing})
+	conns := make([]*peerConn, 0, len(s.peers))
+	var uni []*quic.ReceiveStream
+	var bidi []*quic.Stream
+	for _, pc := range s.peers {
+		u, b := s.retireLocked(pc, cause)
+		uni, bidi = append(uni, u...), append(bidi, b...)
+		conns = append(conns, pc)
+	}
+	s.maxPeers = 0
+	s.updateCapacityLocked()
+	for _, reg := range s.regs {
+		reg.peers.close()
+	}
+	s.mu.Unlock()
+
+	resetQueuedStreams(uni, bidi, wire.Closing)
+	for _, pc := range conns {
+		_ = pc.conn.CloseWithCode(wire.Closing)
+	}
+	s.wg.Wait()
+	return nil
+}
+
+func (s *Stack) activate() ([]wire.Protocol, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, ErrStackClosed
+	}
+	if !s.active {
+		s.active = true
+		s.protocols = slices.Sorted(maps.Keys(s.regs))
+	}
+	return s.protocols, nil
+}
+
+func (s *Stack) retireLocked(pc *peerConn, cause error) ([]*quic.ReceiveStream, []*quic.Stream) {
+	if s.peers[pc.peerID] == pc {
+		sent, recv := pc.conn.Traffic()
+		s.closedSent += sent
+		s.closedReceived += recv
+		delete(s.peers, pc.peerID)
+		s.updateCapacityLocked()
+	}
+	return pc.closeRoutes(cause)
+}
+
+func (s *Stack) updateCapacityLocked() {
+	s.ep.SetNativeAtCapacity(s.maxPeers > 0 && len(s.peers) >= s.maxPeers)
+}
+
+func (s *Stack) opErr(callerCtx context.Context, err error) error {
+	if s.ctx.Err() != nil {
+		return ErrStackClosed
+	}
+	if callerCtx.Err() != nil {
+		return callerCtx.Err()
+	}
+	return err
+}
+
+func autoSignRecord(key *identity.PrivKey, addr net.Addr) (*enr.Record, error) {
 	var entries []enr.Entry
 	if addr != nil {
 		var ap netip.AddrPort
@@ -197,11 +354,12 @@ func localENR(key *identity.PrivKey, addr net.Addr) (*enr.Record, error) {
 		}
 		if ap.IsValid() && ap.Port() != 0 {
 			ip := ap.Addr().Unmap()
-			if !ip.IsUnspecified() && !ip.IsMulticast() {
+			switch {
+			case !ip.IsUnspecified() && !ip.IsMulticast():
 				entries = enr.EndpointEntries(netip.AddrPortFrom(ip, ap.Port()))
-			} else if ip.Is6() {
+			case ip.Is6():
 				entries = []enr.Entry{enr.EntryQUIC6(ap.Port())}
-			} else {
+			default:
 				entries = []enr.Entry{enr.EntryQUIC(ap.Port())}
 			}
 		}
@@ -209,417 +367,6 @@ func localENR(key *identity.PrivKey, addr net.Addr) (*enr.Record, error) {
 	return enr.Sign(key, 1, entries...)
 }
 
-// Record returns the local ENR advertised in HELLO, or nil if the stack has
-// not started or neither ENR nor PrivKey was configured.
-func (s *Stack) Record() *enr.Record {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.enr
-}
-
-func (s *Stack) ensureStarted() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	switch s.state {
-	case stateNew:
-		return errors.New("stack not started")
-	case stateClosed:
-		return ErrStackClosed
-	default:
-		return nil
-	}
-}
-
-func protocolIDs(regs []*Registration) []wire.Protocol {
-	protocols := make([]wire.Protocol, len(regs))
-	for i, reg := range regs {
-		protocols[i] = reg.id
-	}
-	slices.Sort(protocols)
-	return protocols
-}
-
-func (s *Stack) acceptErr(ctx context.Context, err error) error {
-	if s.ctx.Err() != nil {
-		return ErrStackClosed
-	}
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	return err
-}
-
-func (s *Stack) validateHello(id identity.PeerID, hello control.PeerHello) (*enr.Record, []*Registration, wire.Code) {
-	var rec *enr.Record
-	if len(hello.Record) != 0 {
-		var err error
-		rec, err = enr.Decode(hello.Record)
-		if err != nil || rec.PeerID() != id {
-			return nil, nil, wire.ControlViolation
-		}
-	}
-	// s.registrations is immutable after Start.
-	var protocols []*Registration
-	for _, reg := range s.registrations {
-		if reg.sharedWith(hello.Protocols) {
-			protocols = append(protocols, reg)
-		}
-	}
-	if len(protocols) == 0 {
-		return nil, nil, wire.NoSharedProtocols
-	}
-	return rec, protocols, wire.Unspecified
-}
-
-// PendingConn is an authenticated inbound connection that passed control HELLO
-// and phase-3 validation (ENR identity and shared protocols), awaiting the
-// application's admission decision via [PendingConn.Admit] or [PendingConn.Reject].
-type PendingConn struct {
-	stack     *Stack
-	id        identity.PeerID
-	conn      *transport.Conn
-	record    *enr.Record
-	protocols []*Registration
-}
-
-// PeerID returns the remote peer's authenticated identity.
-func (p *PendingConn) PeerID() identity.PeerID { return p.id }
-
-// Record returns the peer's ENR from HELLO, or nil if absent.
-func (p *PendingConn) Record() *enr.Record { return p.record }
-
-// Protocols returns the sorted protocol numbers shared with this peer.
-func (p *PendingConn) Protocols() []wire.Protocol {
-	return protocolIDs(p.protocols)
-}
-
-// Admit applies the duplicate rule, promotes the connection into the stack,
-// starts stream header readers, and delivers [*Peer] handles to shared
-// registrations.
-func (p *PendingConn) Admit() error {
-	return p.stack.admit(p, p.id, p.conn, p.record, p.protocols, nil)
-}
-
-// Reject closes the pending connection with code without notifying any
-// registration or displacing an existing connection. Idempotent.
-func (p *PendingConn) Reject(code wire.Code) {
-	p.stack.mu.Lock()
-	if _, ok := p.stack.pending[p]; !ok {
-		p.stack.mu.Unlock()
-		return
-	}
-	delete(p.stack.pending, p)
-	p.stack.mu.Unlock()
-	p.conn.CloseWithCode(code)
-}
-
-// Accept waits for the next valid inbound connection (completing QUIC accept,
-// control HELLO, and phase-3 validation) and returns it as a [*PendingConn] for
-// the caller to [PendingConn.Admit] or [PendingConn.Reject]. Connections that
-// fail handshake or validation are closed automatically and Accept continues.
-func (s *Stack) Accept(ctx context.Context) (*PendingConn, error) {
-	if err := s.ensureStarted(); err != nil {
-		return nil, err
-	}
-	bound, cleanup := joinContext(ctx, s.ctx)
-	defer cleanup()
-
-	for {
-		conn, err := s.transport.Accept(bound)
-		if err != nil {
-			return nil, s.acceptErr(ctx, err)
-		}
-		pending, err := s.handshakeInbound(bound, conn)
-		if err == nil {
-			return pending, nil
-		}
-		if s.ctx.Err() != nil || ctx.Err() != nil {
-			return nil, s.acceptErr(ctx, err)
-		}
-	}
-}
-
-func (s *Stack) handshakeInbound(ctx context.Context, conn *transport.Conn) (*PendingConn, error) {
-	hello, err := s.control.Handshake(ctx, conn)
-	if err != nil {
-		return nil, err
-	}
-
-	id := conn.RemotePeerID()
-	rec, protos, failCode := s.validateHello(id, hello)
-	if failCode != wire.Unspecified {
-		conn.CloseWithCode(failCode)
-		return nil, &transport.ConnClosedError{Code: failCode}
-	}
-
-	s.mu.Lock()
-	if s.state == stateClosed {
-		s.mu.Unlock()
-		conn.CloseWithCode(wire.Closing)
-		return nil, ErrStackClosed
-	}
-	p := &PendingConn{
-		stack:     s,
-		id:        id,
-		conn:      conn,
-		record:    rec,
-		protocols: protos,
-	}
-	s.pending[p] = struct{}{}
-	s.mu.Unlock()
-	return p, nil
-}
-
-// Dial connects to target's QUIC endpoints in order, completes the control
-// handshake and phase-3 validation, and admits the connection under the
-// duplicate rule. If target already has an active connection, Dial updates its
-// record if target has a higher Seq and returns nil.
-//
-// Dial does not coalesce concurrent calls to the same peer.
-func (s *Stack) Dial(ctx context.Context, target *enr.Record) error {
-	if target == nil {
-		return errors.New("nil target record")
-	}
-	id := target.PeerID()
-	if id == s.transport.PeerID() {
-		return errors.New("cannot connect to self")
-	}
-	endpoints := target.QUIC()
-	if len(endpoints) == 0 {
-		return errors.New("record has no QUIC endpoints")
-	}
-
-	s.mu.Lock()
-	if s.state != stateStarted {
-		state := s.state
-		s.mu.Unlock()
-		if state == stateClosed {
-			return ErrStackClosed
-		}
-		return errors.New("stack not started")
-	}
-	if pc := s.peers[id]; pc != nil {
-		pc.updateRecord(target)
-		s.mu.Unlock()
-		return nil
-	}
-	s.mu.Unlock()
-
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-
-	bound, cleanup := joinContext(ctx, s.ctx)
-	defer cleanup()
-
-	var failures []error
-	for _, ep := range endpoints {
-		if s.ctx.Err() != nil {
-			return ErrStackClosed
-		}
-		if ctx.Err() != nil {
-			failures = append(failures, ctx.Err())
-			break
-		}
-
-		conn, err := s.transport.Dial(bound, net.UDPAddrFromAddrPort(ep), id)
-		if err != nil {
-			if s.ctx.Err() != nil {
-				return ErrStackClosed
-			}
-			failures = append(failures, err)
-			if errors.Is(err, transport.ErrDialLegacyPeer) || ctx.Err() != nil {
-				break
-			}
-			continue
-		}
-
-		hello, err := s.control.Handshake(bound, conn)
-		if err != nil {
-			if s.ctx.Err() != nil {
-				return ErrStackClosed
-			}
-			mapped := transport.ConnError(err)
-			if closed, ok := errors.AsType[*transport.ConnClosedError](mapped); ok && closed.Remote && closed.Code == wire.Duplicate && id < s.transport.PeerID() {
-				if s.waitAdmitted(bound, id, target) {
-					return nil
-				}
-				if s.ctx.Err() != nil {
-					return ErrStackClosed
-				}
-			}
-			failures = append(failures, mapped)
-			if ctx.Err() != nil {
-				break
-			}
-			continue
-		}
-
-		rec, protos, failCode := s.validateHello(id, hello)
-		if failCode != wire.Unspecified {
-			conn.CloseWithCode(failCode)
-			failures = append(failures, &transport.ConnClosedError{Code: failCode})
-			continue
-		}
-
-		err = s.admit(nil, id, conn, rec, protos, target)
-		if err == nil {
-			return nil
-		}
-		if errors.Is(err, ErrStackClosed) {
-			return err
-		}
-		failures = append(failures, err)
-	}
-
-	if s.ctx.Err() != nil {
-		return ErrStackClosed
-	}
-	return errors.Join(failures...)
-}
-
-func (s *Stack) waitAdmitted(ctx context.Context, id identity.PeerID, target *enr.Record) bool {
-	waitCtx, cancel := context.WithTimeout(ctx, s.config.HelloTimeout)
-	defer cancel()
-	for {
-		s.mu.Lock()
-		if s.state == stateClosed {
-			s.mu.Unlock()
-			return false
-		}
-		if pc := s.peers[id]; pc != nil {
-			pc.updateRecord(target)
-			s.mu.Unlock()
-			return true
-		}
-		ch := s.admittedCh
-		s.mu.Unlock()
-		select {
-		case <-ch:
-		case <-waitCtx.Done():
-			return false
-		}
-	}
-}
-
-// Disconnect releases any admitted connection for id with wire.Closing,
-// returning once it is released. An unknown or non-admitted peer is a no-op.
-func (s *Stack) Disconnect(id identity.PeerID) error {
-	s.mu.Lock()
-	pc := s.peers[id]
-	if pc == nil {
-		s.mu.Unlock()
-		return nil
-	}
-	sent, recv := pc.conn.ConnectionStats()
-	s.sent += sent
-	s.received += recv
-	delete(s.peers, id)
-	uni, bidi := pc.closeHandlesLocked(wire.Closing, false)
-	tracked := s.state != stateClosed
-	if tracked {
-		s.wg.Add(1)
-	}
-	s.mu.Unlock()
-
-	if tracked {
-		defer s.wg.Done()
-	}
-	resetStreams(uni, bidi, wire.Closing)
-	pc.conn.CloseWithCode(wire.Closing)
-	return nil
-}
-
-// Close aborts all undecided pending connections, closes every admitted
-// connection with wire.Closing, closes every [Registration]'s peer queue,
-// and waits for all stack goroutines. Idempotent.
-func (s *Stack) Close() error {
-	s.mu.Lock()
-	if s.state == stateClosed {
-		s.mu.Unlock()
-		return nil
-	}
-	s.state = stateClosed
-	s.cancel()
-
-	pendingConns := make([]*transport.Conn, 0, len(s.pending))
-	for p := range s.pending {
-		pendingConns = append(pendingConns, p.conn)
-	}
-	clear(s.pending)
-
-	closingPeers := make([]*peerConn, 0, len(s.peers))
-	var (
-		allUni  []*quic.ReceiveStream
-		allBidi []*quic.Stream
-	)
-	for _, pc := range s.peers {
-		sent, recv := pc.conn.ConnectionStats()
-		s.sent += sent
-		s.received += recv
-		uni, bidi := pc.closeHandlesLocked(wire.Closing, false)
-		allUni = append(allUni, uni...)
-		allBidi = append(allBidi, bidi...)
-		closingPeers = append(closingPeers, pc)
-	}
-	clear(s.peers)
-	for _, reg := range s.registrations {
-		reg.peers.Close()
-	}
-	s.mu.Unlock()
-
-	resetStreams(allUni, allBidi, wire.Closing)
-	for _, conn := range pendingConns {
-		conn.CloseWithCode(wire.Closing)
-	}
-	for _, pc := range closingPeers {
-		pc.conn.CloseWithCode(wire.Closing)
-	}
-
-	s.wg.Wait()
-	return nil
-}
-
-func (s *Stack) updatePeerRecord(id identity.PeerID, rec *enr.Record) {
-	if rec == nil {
-		return
-	}
-	s.mu.Lock()
-	if pc := s.peers[id]; pc != nil {
-		pc.updateRecord(rec)
-	}
-	s.mu.Unlock()
-}
-
-// Stats returns snapshots of active connections sorted by local ConnID and
-// cumulative QUIC traffic across closed connections. Shared connections include
-// libp2p bytes.
-func (s *Stack) Stats() Stats {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	conns := make([]ConnectionStats, 0, len(s.peers))
-	for _, pc := range s.peers {
-		sent, received := pc.conn.ConnectionStats()
-		conns = append(conns, ConnectionStats{
-			ID:            pc.id,
-			Peer:          pc.peerID,
-			Outbound:      pc.outbound,
-			Since:         pc.since,
-			BytesSent:     sent,
-			BytesReceived: received,
-		})
-	}
-	slices.SortFunc(conns, func(a, b ConnectionStats) int { return cmp.Compare(a.ID, b.ID) })
-
-	return Stats{
-		Connections:    conns,
-		ClosedSent:     s.sent,
-		ClosedReceived: s.received,
-	}
-}
-
-// joinContext bounds wait by bound without losing ctx's deadline or cancellation.
 func joinContext(ctx, bound context.Context) (context.Context, func()) {
 	joined, cancel := context.WithCancelCause(ctx)
 	stop := context.AfterFunc(bound, func() { cancel(context.Cause(bound)) })

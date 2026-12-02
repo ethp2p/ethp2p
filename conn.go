@@ -3,362 +3,320 @@ package ethp2p
 import (
 	"context"
 	"errors"
-	"sync/atomic"
+	"fmt"
+	"slices"
+	"sync"
 	"time"
 
-	"github.com/ethp2p/ethp2p/control"
 	"github.com/ethp2p/ethp2p/enr"
 	"github.com/ethp2p/ethp2p/identity"
-	"github.com/ethp2p/ethp2p/internal/queue"
-	"github.com/ethp2p/ethp2p/internal/streamio"
 	"github.com/ethp2p/ethp2p/transport"
 	"github.com/ethp2p/ethp2p/wire"
 	"github.com/quic-go/quic-go"
 )
 
-// maxHeaderReads is MAX_STREAMS_PENDING_CLASSIFY: the stream headers read at
-// once per direction on one connection.
 const maxHeaderReads = 4
 
-const (
-	uniDir  = 0
-	bidiDir = 1
-)
-
-type receivedStream interface {
-	Read([]byte) (int, error)
-	CancelRead(quic.StreamErrorCode)
-	SetReadDeadline(time.Time) error
-}
-
-// peerConn is a single-use linear connection object (new -> admitted -> closed).
-// Connections are never hot-swapped or reused across reconnects: replacement
-// closes old handles strictly before publishing new handles under Stack.mu.
+// peerConn owns one admitted physical connection and its stream/datagram dispatchers.
 type peerConn struct {
 	id       ConnID
 	peerID   identity.PeerID
 	outbound bool
 	since    time.Time
+	record   *enr.Record
+	shared   []wire.Protocol
 	stack    *Stack
 	conn     *transport.Conn
-	record   atomic.Pointer[enr.Record]
 
-	ctx    context.Context
-	cancel context.CancelFunc
-
-	routes  map[wire.Protocol]*Peer
-	handles []*Peer
-	active  atomic.Int32
-
-	uniSem  chan struct{}
-	bidiSem chan struct{}
-	reading [2]atomic.Int32
+	ctx     context.Context
+	cancel  context.CancelFunc
+	routes  map[wire.Protocol]*Peer // immutable after construction
+	handles []*Peer                 // sorted by protocol, immutable
 }
 
-func (pc *peerConn) updateRecord(rec *enr.Record) {
-	if rec == nil {
-		return
+func newPeerConn(s *Stack, id ConnID, peerID identity.PeerID, conn *transport.Conn, rec *enr.Record, shared []wire.Protocol) *peerConn {
+	ctx, cancel := context.WithCancel(context.Background())
+	pc := &peerConn{
+		id: id, peerID: peerID, outbound: conn.Outbound(), since: time.Now(),
+		record: rec, shared: shared, stack: s, conn: conn, ctx: ctx, cancel: cancel,
+		routes:  make(map[wire.Protocol]*Peer, len(shared)),
+		handles: make([]*Peer, 0, len(shared)),
 	}
-	for {
-		old := pc.record.Load()
-		if old != nil && rec.Seq() <= old.Seq() {
-			return
-		}
-		if pc.record.CompareAndSwap(old, rec) {
-			return
-		}
+	for _, proto := range shared {
+		p := newPeer(pc, proto)
+		pc.routes[proto] = p
+		pc.handles = append(pc.handles, p)
+	}
+	return pc
+}
+
+func (pc *peerConn) info() PeerInfo {
+	return PeerInfo{
+		ID: pc.peerID, Conn: pc.id, Record: pc.record,
+		Protocols: slices.Clone(pc.shared), Outbound: pc.outbound, Since: pc.since,
 	}
 }
 
-func (pc *peerConn) closeHandlesLocked(code wire.Code, remote bool) (uni []*quic.ReceiveStream, bidi []*quic.Stream) {
+func (pc *peerConn) closeRoutes(cause error) (uni []*quic.ReceiveStream, bidi []*quic.Stream) {
 	pc.cancel()
-	for _, peer := range pc.handles {
-		if ran, u, b := peer.closeState(code, remote); ran {
-			uni = append(uni, u...)
-			bidi = append(bidi, b...)
-		}
+	for _, p := range pc.handles {
+		u, b := p.closeRoute(cause)
+		uni, bidi = append(uni, u...), append(bidi, b...)
 	}
 	return uni, bidi
 }
 
-func (s *Stack) admit(
-	pending *PendingConn,
-	id identity.PeerID,
+// handshakeAndCommit completes HELLO + optional Admission outside Stack.mu, then
+// commits under Stack.mu. ReleaseLibp2p is called ONLY after commit succeeds.
+func (s *Stack) handshakeAndCommit(
+	ctx, callerCtx context.Context,
 	conn *transport.Conn,
-	helloRec *enr.Record,
-	shared []*Registration,
-	dialRec *enr.Record,
-) error {
-	s.mu.Lock()
-	if pending != nil {
-		if _, ok := s.pending[pending]; !ok {
-			closed := s.state == stateClosed
-			s.mu.Unlock()
-			if closed {
-				return ErrStackClosed
+	localProtos []wire.Protocol,
+	admit Admission,
+	enforceCap bool,
+) (PeerInfo, error) {
+	remoteID := conn.RemotePeer()
+	if enforceCap {
+		if err := s.checkOpenCapacity(remoteID); err != nil {
+			code := wire.Refused
+			if errors.Is(err, ErrStackClosed) {
+				code = wire.Closing
 			}
-			return errors.New("pending connection already decided")
+			_ = conn.CloseWithCode(code)
+			return PeerInfo{}, err
 		}
-		delete(s.pending, pending)
 	}
-	if s.state == stateClosed {
-		s.mu.Unlock()
-		conn.CloseWithCode(wire.Closing)
+
+	shared, remoteRec, closeCode, err := exchangeHello(ctx, conn, localProtos, s.localRecord.Load(), s.helloTimeout)
+	if err != nil {
+		_ = conn.CloseWithCode(closeCode)
+		return PeerInfo{}, s.opErr(callerCtx, err)
+	}
+	if admit != nil {
+		cand := Candidate{ID: remoteID, Record: remoteRec, Protocols: slices.Clone(shared), Outbound: conn.Outbound()}
+		if err := admit(ctx, cand); err != nil {
+			_ = conn.CloseWithCode(wire.Refused)
+			if s.ctx.Err() != nil {
+				return PeerInfo{}, ErrStackClosed
+			}
+			return PeerInfo{}, err
+		}
+	}
+	return s.commitConn(conn, remoteID, remoteRec, shared, enforceCap)
+}
+
+func (s *Stack) checkOpenCapacity(remoteID identity.PeerID) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
 		return ErrStackClosed
 	}
-
-	old := s.peers[id]
-	var (
-		prevRec  *enr.Record
-		oldUni   []*quic.ReceiveStream
-		oldBidi  []*quic.Stream
-		replaced *peerConn
-	)
-	if old != nil {
-		if old.outbound != conn.Outbound() && conn.Outbound() != (s.transport.PeerID() < id) {
-			// Opposite directions: keep the connection dialed by the lower peer ID.
-			old.updateRecord(dialRec)
-			old.updateRecord(helloRec)
-			s.mu.Unlock()
-			conn.CloseWithCode(wire.Duplicate)
-			return nil
-		}
-		sent, recv := old.conn.ConnectionStats()
-		s.sent += sent
-		s.received += recv
-		delete(s.peers, id)
-		prevRec = old.record.Load()
-		// Close old's handles strictly before pushing new's to Registrations.
-		oldUni, oldBidi = old.closeHandlesLocked(wire.Duplicate, false)
-		replaced = old
-		s.wg.Add(1)
-	}
-
-	connCtx, connCancel := context.WithCancel(context.Background())
-	s.nextID++
-	var bidiSem chan struct{}
-	if conn.BidiEnabled() && !conn.PreclassifiedBidi() {
-		bidiSem = make(chan struct{}, maxHeaderReads)
-	}
-	pc := &peerConn{
-		id:       s.nextID,
-		peerID:   id,
-		outbound: conn.Outbound(),
-		since:    time.Now(),
-		stack:    s,
-		conn:     conn,
-		ctx:      connCtx,
-		cancel:   connCancel,
-		routes:   make(map[wire.Protocol]*Peer, len(shared)),
-		handles:  make([]*Peer, 0, len(shared)),
-		uniSem:   make(chan struct{}, maxHeaderReads),
-		bidiSem:  bidiSem,
-	}
-	pc.updateRecord(prevRec)
-	pc.updateRecord(dialRec)
-	pc.updateRecord(helloRec)
-
-	for _, reg := range shared {
-		pCtx, pCancel := context.WithCancelCause(context.Background())
-		peer := &Peer{
-			ctx:      pCtx,
-			cancel:   pCancel,
-			id:       id,
-			pc:       pc,
-			protocol: reg,
-			conn:     conn,
-			uniQ:     queue.New[*quic.ReceiveStream](),
-			bidiQ:    queue.New[*quic.Stream](),
-		}
-		pc.handles = append(pc.handles, peer)
-		pc.routes[reg.id] = peer
-	}
-	pc.active.Store(int32(len(pc.handles)))
-
-	s.peers[id] = pc
-	close(s.admittedCh)
-	s.admittedCh = make(chan struct{})
-	s.wg.Go(pc.watchConnClose)
-	s.wg.Go(func() {
-		pumpHeaders(pc, uniDir, pc.uniSem, pc.conn.AcceptUniStream, func(p *Peer, st *quic.ReceiveStream) bool {
-			return p.uniQ.Push(st)
-		})
-	})
-	switch {
-	case !pc.conn.BidiEnabled():
-		// Direction-partitioned dual mode routes all bidirectional streams to libp2p.
-	case pc.conn.PreclassifiedBidi():
-		s.wg.Go(pc.pumpPreclassifiedBidi)
-	default:
-		s.wg.Go(func() {
-			pumpHeaders(pc, bidiDir, pc.bidiSem, pc.conn.AcceptStream, func(p *Peer, st *quic.Stream) bool {
-				return p.bidiQ.Push(st)
-			})
-		})
-	}
-	for _, peer := range pc.handles {
-		if !peer.protocol.peers.Push(peer) {
-			// Defensive: Registrations only close during Stack.Close, which is guarded above.
-			_, u, b := peer.closeState(wire.Closing, false)
-			oldUni = append(oldUni, u...)
-			oldBidi = append(oldBidi, b...)
-		}
-	}
-	s.mu.Unlock()
-
-	resetStreams(oldUni, oldBidi, wire.Closing)
-	if replaced != nil {
-		replaced.conn.CloseWithCode(wire.Duplicate)
-		s.wg.Done()
+	if s.maxPeers > 0 && len(s.peers) >= s.maxPeers && s.peers[remoteID] == nil {
+		return &transport.ConnClosedError{Code: wire.Refused}
 	}
 	return nil
 }
 
-func (s *Stack) evictAndTeardown(pc *peerConn, code wire.Code, remote bool) {
+func (s *Stack) commitConn(
+	conn *transport.Conn,
+	remoteID identity.PeerID,
+	remoteRec *enr.Record,
+	shared []wire.Protocol,
+	enforceCap bool,
+) (PeerInfo, error) {
 	s.mu.Lock()
-	if s.state == stateClosed || s.peers[pc.peerID] != pc {
+	if s.closed {
 		s.mu.Unlock()
-		return
+		_ = conn.CloseWithCode(wire.Closing)
+		return PeerInfo{}, ErrStackClosed
 	}
-	sent, recv := pc.conn.ConnectionStats()
-	s.sent += sent
-	s.received += recv
-	delete(s.peers, pc.peerID)
-	uni, bidi := pc.closeHandlesLocked(code, remote)
+	if conn.Context().Err() != nil {
+		s.mu.Unlock()
+		return PeerInfo{}, context.Cause(conn.Context())
+	}
+
+	incumbent := s.peers[remoteID]
+	if incumbent == nil && enforceCap && s.maxPeers > 0 && len(s.peers) >= s.maxPeers {
+		s.mu.Unlock()
+		_ = conn.CloseWithCode(wire.Refused)
+		return PeerInfo{}, &transport.ConnClosedError{Code: wire.Refused}
+	}
+
+	var replaced *peerConn
+	var oldUni []*quic.ReceiveStream
+	var oldBidi []*quic.Stream
+	if incumbent != nil {
+		if incumbent.outbound != conn.Outbound() && conn.Outbound() != (s.ep.PeerID() < remoteID) {
+			s.mu.Unlock()
+			_ = conn.CloseWithCode(wire.Duplicate)
+			return PeerInfo{}, &transport.ConnClosedError{Code: wire.Duplicate}
+		}
+		oldUni, oldBidi = s.retireLocked(incumbent, wrapPeerCause(&transport.ConnClosedError{Code: wire.Duplicate}))
+		replaced = incumbent
+	}
+
+	s.nextID++
+	pc := newPeerConn(s, s.nextID, remoteID, conn, remoteRec, shared)
+	s.peers[remoteID] = pc
+	s.updateCapacityLocked()
+	for _, p := range pc.handles {
+		s.regs[p.proto].peers.push(p)
+	}
+	s.wg.Go(pc.run)
+	info := pc.info()
 	s.mu.Unlock()
 
-	resetStreams(uni, bidi, wire.Closing)
-	pc.conn.CloseWithCode(code)
+	if replaced != nil {
+		resetQueuedStreams(oldUni, oldBidi, wire.Duplicate)
+		_ = replaced.conn.CloseWithCode(wire.Duplicate)
+	}
+	conn.ReleaseLibp2p()
+	return info, nil
 }
 
-func (pc *peerConn) watchConnClose() {
+func (s *Stack) onConnClosed(pc *peerConn) {
+	cause := cmpOrErr(context.Cause(pc.conn.Context()), &transport.ConnClosedError{Code: wire.Closing})
+	s.mu.Lock()
+	uni, bidi := s.retireLocked(pc, wrapPeerCause(cause))
+	s.mu.Unlock()
+	resetQueuedStreams(uni, bidi, wire.Closing)
+}
+
+func (pc *peerConn) run() {
+	var wg sync.WaitGroup
+	wg.Go(func() { acceptLoop(pc.ctx, pc.conn.AcceptUniStream, pc.dispatchUni) })
+	if pc.conn.Profile() != transport.ProfileDirection {
+		wg.Go(func() { acceptLoop(pc.ctx, pc.conn.AcceptStream, pc.dispatchBidi) })
+	}
+	wg.Go(pc.readDatagrams)
+
 	select {
-	case <-pc.ctx.Done():
-		return
 	case <-pc.conn.Context().Done():
-		cause := context.Cause(pc.conn.Context())
-		code := wire.TimeoutOr(cause, wire.Unspecified)
-		remote := false
-		if closed, ok := errors.AsType[*transport.ConnClosedError](cause); ok {
-			code = closed.Code
-			remote = closed.Remote
-		} else if pc.stack.ctx.Err() != nil {
-			code = wire.Closing
-		}
-		pc.stack.evictAndTeardown(pc, code, remote)
+		pc.stack.onConnClosed(pc)
+	case <-pc.ctx.Done():
 	}
+	wg.Wait()
 }
 
-func (pc *peerConn) pumpPreclassifiedBidi() {
-	for {
-		s, err := pc.conn.AcceptStream(pc.ctx)
-		if err != nil {
-			return
-		}
-		sel, err := wire.ReadHeader(s)
-		if err != nil {
-			if pc.ctx.Err() == nil && !transport.ConnectionClosed(err) {
-				handleHeaderReadErr(s, err)
-			}
-			continue
-		}
-		pc.routeStream(sel, s, func(p *Peer) bool { return p.bidiQ.Push(s) })
-	}
-}
-
-func pumpHeaders[S receivedStream](
-	pc *peerConn,
-	dir int,
-	sem chan struct{},
-	accept func(context.Context) (S, error),
-	push func(*Peer, S) bool,
-) {
+func acceptLoop[S any](ctx context.Context, accept func(context.Context) (S, error), dispatch func(S)) {
+	sem := make(chan struct{}, maxHeaderReads)
+	var wg sync.WaitGroup
+	defer wg.Wait()
 	for {
 		select {
 		case sem <- struct{}{}:
-		case <-pc.ctx.Done():
+		case <-ctx.Done():
 			return
 		}
-		s, err := accept(pc.ctx)
+		s, err := accept(ctx)
 		if err != nil {
 			<-sem
 			return
 		}
-		pc.reading[dir].Add(1)
-		pc.stack.wg.Go(func() {
-			defer func() {
-				pc.reading[dir].Add(-1)
-				<-sem
-			}()
-			pc.handleStreamHeader(s, func(peer *Peer) bool { return push(peer, s) })
+		wg.Go(func() {
+			defer func() { <-sem }()
+			dispatch(s)
 		})
 	}
 }
 
-func (pc *peerConn) handleStreamHeader(s receivedStream, deliver func(*Peer) bool) {
-	sel, err := readHeader(pc.ctx, pc.stack.config.HeaderTimeout, s)
+func (pc *peerConn) dispatchUni(rs *quic.ReceiveStream) {
+	proto, err := readStreamHeader(pc.ctx, rs, pc.stack.headerTimeout)
 	if err != nil {
-		return
-	}
-	pc.routeStream(sel, s, deliver)
-}
-
-func (pc *peerConn) routeStream(sel wire.Protocol, s receivedStream, deliver func(*Peer) bool) {
-	if sel == control.ControlProtocol {
-		cancelReceived(s, wire.ControlViolation)
-		pc.stack.evictAndTeardown(pc, wire.ControlViolation, false)
-		return
-	}
-	peer := pc.routes[sel]
-	if peer == nil {
-		cancelReceived(s, wire.UnsupportedProtocol)
-		return
-	}
-	if !deliver(peer) {
-		code := wire.UnsupportedProtocol
-		if pc.ctx.Err() != nil {
-			code = wire.Closing
+		if pc.ctx.Err() == nil {
+			rs.CancelRead(quicCode(wire.TimeoutOr(err, wire.BadHeader)))
 		}
-		cancelReceived(s, code)
+		return
+	}
+	peer, ok := pc.routes[proto]
+	if !ok {
+		rs.CancelRead(quicCode(wire.UnsupportedProtocol))
+		return
+	}
+	if !peer.uniQ.push(rs) {
+		rs.CancelRead(quicCode(wire.Closing))
 	}
 }
 
-// readHeader reads a stream header within timeout (CLASSIFY_TIMEOUT). On
-// failure it cancels the stream with Timeout if the read deadline passed, else
-// BadHeader; a peer's reset of a bidirectional stream resets its write side
-// with Unspecified, and a connection end needs no reset. Cancellation of ctx
-// cancels a read in progress with Closing and reports ctx's error.
-func readHeader(ctx context.Context, timeout time.Duration, s receivedStream) (wire.Protocol, error) {
-	var sel wire.Protocol
-	err := streamio.Do(ctx, timeout, s.SetReadDeadline, func(error) {
-		cancelReceived(s, wire.Closing)
-	}, func() error {
-		var err error
-		sel, err = wire.ReadHeader(s)
-		return err
+func (pc *peerConn) dispatchBidi(s *quic.Stream) {
+	proto, err := readStreamHeader(pc.ctx, s, pc.stack.headerTimeout)
+	if err != nil {
+		if pc.ctx.Err() == nil {
+			if reset, ok := errors.AsType[*quic.StreamError](err); ok && reset.Remote {
+				resetBi(s, wire.Unspecified)
+			} else {
+				resetBi(s, wire.TimeoutOr(err, wire.BadHeader))
+			}
+		}
+		return
+	}
+	peer, ok := pc.routes[proto]
+	if !ok {
+		resetBi(s, wire.UnsupportedProtocol)
+		return
+	}
+	if !peer.bidiQ.push(s) {
+		resetBi(s, wire.Closing)
+	}
+}
+
+type deadlineReader interface {
+	Read([]byte) (int, error)
+	SetReadDeadline(time.Time) error
+}
+
+func readStreamHeader(ctx context.Context, r deadlineReader, timeout time.Duration) (wire.Protocol, error) {
+	hctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	var proto wire.Protocol
+	err := withDeadlineCancel(hctx, r.SetReadDeadline, func() error {
+		var rerr error
+		proto, rerr = wire.ReadHeader(r)
+		return rerr
 	})
-	if ctx.Err() != nil {
-		return 0, ctx.Err()
+	if err != nil {
+		return 0, err
 	}
-	if err != nil && !transport.ConnectionClosed(err) {
-		handleHeaderReadErr(s, err)
-	}
-	return sel, err
+	return proto, r.SetReadDeadline(time.Time{})
 }
 
-func handleHeaderReadErr(s receivedStream, err error) {
-	if _, reset := errors.AsType[*quic.StreamError](err); reset {
-		if bi, ok := s.(*quic.Stream); ok {
-			CancelWrite(bi, wire.Unspecified)
+func withDeadlineCancel(ctx context.Context, setDeadline func(time.Time) error, fn func() error) error {
+	if dl, ok := ctx.Deadline(); ok {
+		if err := setDeadline(dl); err != nil {
+			return err
 		}
-		return
 	}
-	cancelReceived(s, wire.TimeoutOr(err, wire.BadHeader))
+	stop := context.AfterFunc(ctx, func() { _ = setDeadline(time.Now()) })
+	err := fn()
+	if !stop() {
+		return cmpOrErr(err, ctx.Err())
+	}
+	return err
 }
 
-func cancelReceived(s receivedStream, code wire.Code) {
-	CancelRead(s, code)
-	if bi, ok := s.(*quic.Stream); ok {
-		CancelWrite(bi, code)
+func wrapPeerCause(cause error) error { return fmt.Errorf("%w: %w", ErrPeerClosed, cause) }
+
+func quicCode(code wire.Code) quic.StreamErrorCode { return quic.StreamErrorCode(code.Wire()) }
+
+func resetBi(s *quic.Stream, code wire.Code) {
+	c := quicCode(code)
+	s.CancelRead(c)
+	s.CancelWrite(c)
+}
+
+func resetQueuedStreams(uni []*quic.ReceiveStream, bidi []*quic.Stream, code wire.Code) {
+	c := quicCode(code)
+	for _, rs := range uni {
+		rs.CancelRead(c)
 	}
+	for _, s := range bidi {
+		resetBi(s, code)
+	}
+}
+
+func cmpOrErr(a, b error) error {
+	if a != nil {
+		return a
+	}
+	return b
 }
