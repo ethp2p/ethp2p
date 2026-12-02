@@ -27,6 +27,9 @@ const (
 	maxEnoughSent          = 1024
 	maxRemoteSubs          = 1024
 	enoughQueueCap         = 64
+	minInboundPerPeer      = 16
+	sendBackoffBase        = 5 * time.Millisecond
+	sendBackoffMax         = 500 * time.Millisecond
 )
 
 type enoughKey struct {
@@ -74,21 +77,24 @@ type peer struct {
 	cancel     context.CancelFunc
 	wg         sync.WaitGroup
 	gotControl atomic.Bool
+	inboundSem chan struct{}
 
 	ctrlMu    sync.Mutex
 	ctrlQ     []controlMsg
 	ctrlWake  chan struct{}
 	enoughOut chan enoughKey
 
-	schedMu     sync.Mutex
-	remoteSubs  map[TopicID]struct{}
-	ready       map[TopicID]*Topic
-	readySeq    map[TopicID]uint64
-	rrCursor    map[int]int
-	earlyEnough map[enoughKey]time.Time
-	inflight    map[uint64]inflightEntry
-	nextSendID  uint64
-	outWake     chan struct{}
+	schedMu      sync.Mutex
+	remoteSubs   map[TopicID]struct{}
+	ready        map[TopicID]*Topic
+	readySeq     map[TopicID]uint64
+	rrCursor     map[int]int
+	earlyEnough  map[enoughKey]time.Time
+	inflight     map[uint64]inflightEntry
+	nextSendID   uint64
+	failStreak   int
+	backoffUntil time.Time
+	outWake      chan struct{}
 }
 
 func newPeer(e *Engine, ep *ethp2p.Peer, initialSubs []TopicID) *peer {
@@ -97,7 +103,8 @@ func newPeer(e *Engine, ep *ethp2p.Peer, initialSubs []TopicID) *peer {
 	p := &peer{
 		engine: e, ep: ep, id: ep.ID(), key: PeerKey(ep.ConnID()),
 		ctx: ctx, cancel: func() { stop(); cancel() },
-		ctrlWake: make(chan struct{}, 1), enoughOut: make(chan enoughKey, enoughQueueCap),
+		inboundSem: make(chan struct{}, max(minInboundPerPeer, 2*e.limits.MaxOutboundPerPeer)),
+		ctrlWake:   make(chan struct{}, 1), enoughOut: make(chan enoughKey, enoughQueueCap),
 		remoteSubs: make(map[TopicID]struct{}), ready: make(map[TopicID]*Topic),
 		readySeq: make(map[TopicID]uint64), rrCursor: make(map[int]int),
 		earlyEnough: make(map[enoughKey]time.Time), inflight: make(map[uint64]inflightEntry),
@@ -122,6 +129,7 @@ func (p *peer) run() {
 	p.wg.Wait()
 
 	p.cancelInflight(func(inflightEntry) bool { return true }, SendFailed, wire.Closing, false)
+	p.ep.Stop()
 	for _, t := range p.engine.removePeer(p.key) {
 		t.post(func() { t.onPeerLeave(p.key) })
 	}
@@ -317,9 +325,9 @@ func (p *peer) readStreams() {
 			p.wg.Go(func() { defer stop(); p.readControl(s) })
 		case wireKindObject, wireKindShard:
 			select {
-			case p.engine.verifySem <- struct{}{}:
+			case p.inboundSem <- struct{}{}:
 				p.wg.Go(func() {
-					defer func() { <-p.engine.verifySem; stop() }()
+					defer func() { <-p.inboundSem; stop() }()
 					p.handleInboundPiece(kind, s)
 				})
 			case <-p.ctx.Done():
@@ -335,6 +343,7 @@ func (p *peer) readStreams() {
 }
 
 func (p *peer) readControl(s *quic.ReceiveStream) {
+	defer p.cancel()
 	for {
 		sub, topicID, err := readControlFrame(s)
 		if err != nil {
@@ -402,6 +411,12 @@ func (p *peer) handleInboundPiece(kind wire.Protocol, s *quic.ReceiveStream) {
 	var serveUntil time.Time
 	var expectedSize int
 	var hasExpected bool
+	var readerActive bool
+	defer func() {
+		if readerActive {
+			t.post(func() { t.onReaderDone(sessID, head.manifest.ObjectID) })
+		}
+	}()
 	for {
 		var chk inboundCheck
 		if !t.call(p.ctx, func() { chk = t.checkInbound(p, head.manifest, head.pieceHeader) }) {
@@ -428,6 +443,7 @@ func (p *peer) handleInboundPiece(kind wire.Protocol, s *quic.ReceiveStream) {
 			}
 		case inActionAccept:
 			sessID, verifier, serveUntil = chk.sessID, chk.verifier, chk.serveUntil
+			readerActive = true
 			if hasSizer {
 				sz, serr := sizer.PieceSize(head.manifest, head.pieceHeader)
 				if serr != nil {
@@ -445,6 +461,7 @@ func (p *peer) handleInboundPiece(kind wire.Protocol, s *quic.ReceiveStream) {
 			if sessID, verifier, serveUntil, expectedSize, hasExpected, ok = p.runAdmit(t, s, head, chk.admitToken); !ok {
 				return
 			}
+			readerActive = true
 		}
 		break
 	}
@@ -473,7 +490,15 @@ func (p *peer) handleInboundPiece(kind wire.Protocol, s *quic.ReceiveStream) {
 		}
 		return
 	}
+	select {
+	case p.engine.verifySem <- struct{}{}:
+	case <-p.ctx.Done():
+		return
+	case <-t.ctx.Done():
+		return
+	}
 	piece, err := verifier.Verify(head.pieceHeader, body)
+	<-p.engine.verifySem
 	if err != nil {
 		t.emitFault(p.id, head.manifest.ObjectID, FaultBadPieceProof, err)
 		if p.engine.obs != nil {
@@ -481,6 +506,7 @@ func (p *peer) handleInboundPiece(kind wire.Protocol, s *quic.ReceiveStream) {
 		}
 		return
 	}
+	readerActive = false
 	t.post(func() { t.onPieceVerified(sessID, head.manifest.ObjectID, p, piece, len(body)) })
 }
 
@@ -564,6 +590,38 @@ func (p *peer) hasReady() bool {
 	return len(p.ready) > 0
 }
 
+func (p *peer) recordSendOutcome(outcome SendOutcome) {
+	p.schedMu.Lock()
+	if outcome == SendFailed {
+		p.failStreak++
+		shift := min(p.failStreak-1, 7)
+		delay := min(sendBackoffBase<<shift, sendBackoffMax)
+		p.backoffUntil = time.Now().Add(delay)
+	} else {
+		p.failStreak = 0
+		p.backoffUntil = time.Time{}
+	}
+	p.schedMu.Unlock()
+}
+
+func (p *peer) waitBackoff() bool {
+	p.schedMu.Lock()
+	until := p.backoffUntil
+	p.schedMu.Unlock()
+	d := time.Until(until)
+	if d <= 0 {
+		return p.ctx.Err() == nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return p.ctx.Err() == nil
+	case <-p.ctx.Done():
+		return false
+	}
+}
+
 func (p *peer) outboundLoop() {
 	sem := make(chan struct{}, p.engine.limits.MaxOutboundPerPeer)
 	for {
@@ -574,6 +632,9 @@ func (p *peer) outboundLoop() {
 			case <-p.ctx.Done():
 				return
 			}
+		}
+		if !p.waitBackoff() {
+			return
 		}
 		select {
 		case sem <- struct{}{}:
@@ -660,6 +721,7 @@ func (p *peer) sendPiece(sendID uint64, sendCtx context.Context, cancel context.
 	}()
 
 	res, suppressed := p.writePieceStream(sendCtx, task)
+	p.recordSendOutcome(res.Outcome)
 	task.topic.post(func() {
 		task.topic.onSendDone(task.sessID, task.objID, p.key, p.id, task.header, res, suppressed)
 	})
@@ -710,6 +772,9 @@ func (p *peer) writePieceStream(sendCtx context.Context, task sendTask) (SendRes
 		case NotInterested:
 			p.markSuppressed(task.topic.id, task.objID)
 			p.cancelObject(task.topic.id, task.objID, SendCancelled, wire.Closing, true)
+			return SendResult{Outcome: SendCancelled, PayloadBytes: written}, true
+		case wire.UnsupportedProtocol:
+			p.cancel()
 			return SendResult{Outcome: SendCancelled, PayloadBytes: written}, true
 		}
 	}

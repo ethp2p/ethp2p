@@ -2468,3 +2468,198 @@ func TestTopicCloseDrainsQueuedFaults(t *testing.T) {
 		t.Fatalf("Close drained %d faults, want 3", got)
 	}
 }
+
+func TestHeaderFloodCannotStarveHonestDeliveryOrVerifyWorkers(t *testing.T) {
+	for _, subscribed := range []bool{false, true} {
+		name := "UnsubscribedAttacker"
+		wantCap := 1
+		if subscribed {
+			name = "SubscribedAttacker"
+			wantCap = 4
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := testCtx(t)
+			target := newTestNode(t, broadcast.Limits{MaxVerifyWorkers: 4})
+			honest := newTestNode(t, broadcast.Limits{})
+			_, attacker := newRawBroadcastPeer(t, ctx, target)
+
+			const topicID broadcast.TopicID = "flood"
+			tTarget, err := target.eng.Join(topicID, broadcast.TopicConfig{
+				Scheme:     testWholeScheme{hashCommitment: true},
+				MaxPending: 32,
+				MaxBytes:   4 << 20,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			tHonest, err := honest.eng.Join(topicID, broadcast.TopicConfig{
+				Scheme: testWholeScheme{hashCommitment: true},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			connectNodes(t, ctx, honest, target)
+			if subscribed {
+				subscribeRawPeer(t, ctx, attacker, topicID)
+				waitPeers(t, ctx, tTarget, 2)
+			} else {
+				waitPeers(t, ctx, tTarget, 1)
+			}
+			waitPeers(t, ctx, tHonest, 1)
+
+			// Attacker opens 30 header-only streams (small declared body, never sends body).
+			stalled := make([]*quic.SendStream, 0, 30)
+			for i := range 30 {
+				s, err := attacker.OpenUniStream(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var objID broadcast.ObjectID
+				objID[0] = byte(i + 1)
+				objID[31] = 0xEE
+				var body []byte
+				body = binary.AppendUvarint(body, uint64(len(topicID)))
+				body = append(body, topicID...)
+				body = append(body, objID[:]...)
+				body = binary.AppendUvarint(body, 128)
+				body = binary.AppendUvarint(body, 0)
+				if _, err := s.Write(frame.Append(wire.AppendHeader(nil, 1), 1, body)); err != nil {
+					t.Fatal(err)
+				}
+				stalled = append(stalled, s)
+			}
+
+			// Excess streams beyond the per-peer unverified cap must be refused quickly.
+			waitUntil(t, ctx, "excess attacker header-only streams refused", func() bool {
+				return tTarget.Stats().RefusedOverloaded >= uint64(30-wantCap)
+			})
+			if active := tTarget.Stats().ActiveSessions; active > wantCap {
+				t.Fatalf("attacker squatted %d ActiveSessions, want <= %d", active, wantCap)
+			}
+
+			// Honest publisher must deliver rapidly despite attacker's stalled bodies
+			// holding all wantCap slots (proves verifySem is not held across body reads
+			// and MaxPending is not exhausted).
+			id, data := makePayload(181, 2048)
+			if err := tHonest.Publish(ctx, broadcast.Object{ID: id, Data: data}, broadcast.PublishOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			recvCtx, cancelRecv := context.WithTimeout(ctx, 2*time.Second)
+			defer cancelRecv()
+			d, err := tTarget.Receive(recvCtx)
+			if err != nil {
+				t.Fatalf("honest Receive starved by header flood: %v", err)
+			}
+			if d.ID != id || !bytes.Equal(d.Data, data) {
+				t.Fatalf("honest payload mismatch")
+			}
+			if err := d.Accept(); err != nil {
+				t.Fatalf("honest Accept: %v", err)
+			}
+
+			// Aborting attacker's stalled streams must drop its zero-supplier sessions immediately.
+			for _, s := range stalled {
+				s.CancelWrite(1)
+			}
+			waitUntil(t, ctx, "aborted attacker sessions released immediately", func() bool {
+				// Only the honest accepted session should remain active.
+				return tTarget.Stats().ActiveSessions == 1
+			})
+		})
+	}
+}
+
+func TestRemoteEngineCloseDetachesPeerWithoutOutboundSpin(t *testing.T) {
+	t.Run("EngineCloseDetachesCleanly", func(t *testing.T) {
+		ctx := testCtx(t)
+		a := newTestNode(t, broadcast.Limits{})
+		b := newTestNode(t, broadcast.Limits{})
+
+		tA, err := a.eng.Join("spin", broadcast.TopicConfig{Scheme: testCodedScheme{k: 4, n: 12}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tB, err := b.eng.Join("spin", broadcast.TopicConfig{Scheme: testCodedScheme{k: 4, n: 12}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		connectNodes(t, ctx, a, b)
+		waitPeers(t, ctx, tA, 1)
+		waitPeers(t, ctx, tB, 1)
+
+		// Close B's broadcast engine while leaving B's Stack/QUIC connection alive.
+		if err := b.eng.Close(); err != nil {
+			t.Fatalf("b.eng.Close: %v", err)
+		}
+		waitUntil(t, ctx, "A detaches peer whose broadcast engine closed", func() bool {
+			return len(tA.Peers()) == 0
+		})
+		if len(a.stack.Peers()) != 1 {
+			t.Fatalf("underlying stack connection closed unexpectedly: peers=%d", len(a.stack.Peers()))
+		}
+
+		// Publishing on A must not spin outbound sends to B.
+		id, data := makePayload(191, 4*(64<<10))
+		if err := tA.Publish(ctx, broadcast.Object{ID: id, Data: data}, broadcast.PublishOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if got := a.obs.sentCount("spin", id); got != 0 {
+			t.Fatalf("sent %d pieces to detached peer, want 0", got)
+		}
+	})
+
+	t.Run("RepeatedSendFailedBacksOff", func(t *testing.T) {
+		ctx := testCtx(t)
+		a := newTestNode(t, broadcast.Limits{MaxOutboundPerPeer: 1})
+		_, rawPeer := newRawBroadcastPeer(t, ctx, a)
+
+		tA, err := a.eng.Join("backoff", broadcast.TopicConfig{Scheme: testCodedScheme{k: 4, n: 12}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		subscribeRawPeer(t, ctx, rawPeer, "backoff")
+		waitPeers(t, ctx, tA, 1)
+
+		// Keep control stream open, but reject every inbound data stream with wire.Refused (SendFailed).
+		done := make(chan struct{})
+		defer close(done)
+		go func() {
+			for {
+				s, err := rawPeer.AcceptUniStream(ctx)
+				if err != nil {
+					return
+				}
+				kind, err := wire.ReadHeader(s)
+				if err != nil {
+					continue
+				}
+				if kind == 0 {
+					continue
+				}
+				s.CancelRead(quic.StreamErrorCode(wire.Refused.Wire()))
+			}
+		}()
+
+		id, data := makePayload(192, 4*(256<<10))
+		if err := tA.Publish(ctx, broadcast.Object{ID: id, Data: data}, broadcast.PublishOptions{}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Wait until at least 3 failed attempts occur, then confirm exponential backoff prevents spinning.
+		waitUntil(t, ctx, "observe initial SendFailed outcomes", func() bool {
+			return a.obs.sentCount("backoff", id) >= 3
+		})
+		before := a.obs.sentCount("backoff", id)
+		timer := time.NewTimer(150 * time.Millisecond)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			t.Fatal(ctx.Err())
+		}
+		after := a.obs.sentCount("backoff", id)
+		if delta := after - before; delta > 10 {
+			t.Fatalf("outbound SendFailed busy-looped: %d sends in 150ms (want <= 10 with backoff)", delta)
+		}
+	})
+}

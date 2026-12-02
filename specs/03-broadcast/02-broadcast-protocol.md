@@ -116,7 +116,9 @@ HEADER        = frame(type=1,
 ### Object behavior
 
 1. Receiver reads `HEADER` bounded by `MAX_SHARD_HEAD_FRAME` (32 KiB) and checks all field lengths before allocating a body buffer.
-2. If the node is not joined to `topic_id` (or the sender has not subscribed), reset read side with `NotInterested`.
+2. If the node is not joined to `topic_id`, reset read side with `NotInterested`.
+   Inbound offers on a joined topic are capped per peer while unverified (zero verified pieces accepted: `1` for peers whose `SUB` has not yet been processed, up to `min(4, MaxPending)` for subscribed peers, and at most `MaxBytes/2` across multiple unverified offers from one peer when `MaxPending > 4`); excess offers are reset immediately with `Refused` before running `Admit` or reading body bytes.
+   If a body read or verification fails with zero verified pieces and no remaining active readers, the receiving session and its reservation are dropped immediately rather than waiting for `serveUntil`.
 3. If the object is already decoded, retired, or in-flight/duplicate, reset read side with `Redundant`.
 4. If local `MaxPending` / `MaxBytes` delivery capacity is exhausted, increment `RefusedOverloaded` and reset read side with `Refused`.
 5. Run `TopicConfig.Admit(ctx, Offer{From, ID: object_id, Size: obj_len, Commitment: object_id, SchemeID: 1, Evidence: evidence})` off-actor BEFORE reading `raw_body`.
@@ -263,8 +265,10 @@ Every implementation MUST enforce these hard bounds before allocating payload me
 | `MAX_SHARD_HEAD_FRAME` | `32 KiB` | `broadcast/wire.go` |
 | `MAX_OBJECT_SIZE` | `16 MiB` (overridable in `Limits`) | `broadcast/wire.go` |
 | `DEFAULT_OUTBOUND_SLOTS_PER_PEER` | `8` concurrent uni streams | `broadcast.Limits` |
+| `MIN_INBOUND_STREAMS_PER_PEER` | `max(16, 2 * MaxOutboundPerPeer)` | `broadcast/peer.go` |
+| `MAX_UNVERIFIED_SESSIONS_PER_PEER` | `1` pre-`SUB`; `min(4, MaxPending)` subscribed | `broadcast/topic.go` |
 | `DEFAULT_MAX_ACTIVE_OBJECTS_PER_TOPIC` | `256` | `broadcast.Limits` |
-| `DEFAULT_MAX_VERIFY_WORKERS` | `runtime.GOMAXPROCS(0)` | `broadcast.Limits` |
+| `DEFAULT_MAX_VERIFY_WORKERS` | `runtime.GOMAXPROCS(0)` (scoped to `Verify` CPU only) | `broadcast.Limits` |
 | `DEFAULT_MAX_DECODE_WORKERS` | `max(2, runtime.GOMAXPROCS(0)/2)` | `broadcast.Limits` |
 | `ENOUGH` re-hint cooldown | `100 ms` per `(peer, object_id)` | `broadcast/peer.go` |
 | Header read timeout | `5 s` | `broadcast/peer.go` |
@@ -273,7 +277,8 @@ Every implementation MUST enforce these hard bounds before allocating payload me
 ## Failure modes
 
 - **Oversized or malformed headers:** Checked against `MAX_SHARD_HEAD_FRAME` (32 KiB), `MAX_TOPIC_ID_LEN` (128 B), `MAX_EVIDENCE_LEN` (16 KiB), and `MAX_OBJECT_SIZE` before allocating any payload buffer.
-- **Unwanted or unsubscribed flood:** Rejected immediately with `NotInterested` or `Refused` before reading payload bytes; invalid offers report `FaultBadOffer`.
+- **Unwanted or header-only flood (unsubscribed or subscribed):** Unjoined topics reset immediately with `NotInterested`; per-peer unverified reservation caps (`1` pre-`SUB`, `<= 4` subscribed) reject excess header-only offers with `Refused` before reading payload bytes; per-peer inbound stream bounds and verify-only worker semaphores prevent stalled body reads from starving other peers; failed/aborted zero-supplier sessions release their reservations immediately on reader exit. Invalid offers report `FaultBadOffer`.
+- **Dead remote broadcast route:** Closing or violating the remote control stream (or receiving `UnsupportedProtocol` on data streams) detaches the broadcast peer immediately without closing the underlying QUIC connection; repeated `SendFailed` outcomes apply per-peer exponential backoff (`5 ms` to `500 ms`) to prevent busy-loop stream storms.
 - **Tampered shard bodies:** Caught off-actor by `Session.Verify`, never enter `Topic` state, never forwarded, and report `FaultBadPieceProof`.
 - **Spoofed `ENOUGH` datagram:** A peer that falsely sends `ENOUGH` only stops outbound shards to itself; it cannot affect other peers or corrupt local decoding.
 - **Early `ENOUGH` race:** Remembered in the bounded per-peer early-`ENOUGH` cache so fast neighbors finishing early do not receive wasted follow-up shards.

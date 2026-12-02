@@ -16,8 +16,9 @@ import (
 )
 
 const (
-	topicInboxCap     = 256
-	maxRetiredEntries = 4096
+	topicInboxCap        = 256
+	maxRetiredEntries    = 4096
+	maxUnverifiedPerPeer = 4
 )
 
 type sessionState uint8
@@ -30,19 +31,23 @@ const (
 )
 
 type objSession struct {
-	id            uint64
-	objID         ObjectID
-	manifest      Manifest
-	evidence      []byte
-	schemeSess    Session
-	state         sessionState
-	serveable     bool
-	reserved      bool
-	reservedBytes int
-	serveUntil    time.Time
-	stopped       atomic.Bool
-	peerDone      map[PeerKey]bool
-	suppliers     map[identity.PeerID]struct{}
+	id              uint64
+	objID           ObjectID
+	manifest        Manifest
+	evidence        []byte
+	schemeSess      Session
+	state           sessionState
+	serveable       bool
+	reserved        bool
+	reservedBytes   int
+	initiator       PeerKey
+	unverified      bool
+	unverifiedBytes int
+	inFlightReaders int
+	serveUntil      time.Time
+	stopped         atomic.Bool
+	peerDone        map[PeerKey]bool
+	suppliers       map[identity.PeerID]struct{}
 }
 
 type unresolvedEntry struct {
@@ -53,6 +58,7 @@ type unresolvedEntry struct {
 
 type admitEntry struct {
 	token         uint64
+	initiator     PeerKey
 	reservedBytes int
 	done          chan struct{}
 }
@@ -100,18 +106,20 @@ type Topic struct {
 	lastStats TopicStats
 
 	// Actor-owned state (touched exclusively by Topic.run).
-	nextID        uint64
-	members       map[PeerKey]*peer
-	sessions      map[ObjectID]*objSession
-	admitting     map[ObjectID]*admitEntry
-	retired       map[ObjectID]time.Time
-	pending       []*Delivery
-	pendingBytes  int
-	inFlightSlots int
-	inFlightBytes int
-	deliveries    map[uint64]unresolvedEntry
-	unresolvedCnt int
-	stats         TopicStats
+	nextID                uint64
+	members               map[PeerKey]*peer
+	sessions              map[ObjectID]*objSession
+	admitting             map[ObjectID]*admitEntry
+	unverifiedByPeer      map[PeerKey]int
+	unverifiedBytesByPeer map[PeerKey]int
+	retired               map[ObjectID]time.Time
+	pending               []*Delivery
+	pendingBytes          int
+	inFlightSlots         int
+	inFlightBytes         int
+	deliveries            map[uint64]unresolvedEntry
+	unresolvedCnt         int
+	stats                 TopicStats
 }
 
 func newTopic(e *Engine, id TopicID, cfg TopicConfig) *Topic {
@@ -121,7 +129,8 @@ func newTopic(e *Engine, id TopicID, cfg TopicConfig) *Topic {
 		stopCh: make(chan struct{}), done: make(chan struct{}),
 		inbox: make(chan func(), topicInboxCap), recvWake: make(chan struct{}, 1),
 		members: make(map[PeerKey]*peer), sessions: make(map[ObjectID]*objSession),
-		admitting: make(map[ObjectID]*admitEntry), retired: make(map[ObjectID]time.Time),
+		admitting: make(map[ObjectID]*admitEntry), unverifiedByPeer: make(map[PeerKey]int),
+		unverifiedBytesByPeer: make(map[PeerKey]int), retired: make(map[ObjectID]time.Time),
 		deliveries: make(map[uint64]unresolvedEntry),
 	}
 	t.urgency.Store(3)
@@ -405,6 +414,7 @@ func (t *Topic) publishActor(id ObjectID, m Manifest, schemeSess Session, ev []b
 			existing.serveUntil = serveUntil
 		}
 		if existing.state == sessReceiving || existing.state == sessDecoding {
+			t.clearUnverified(existing)
 			t.releaseReservation(existing)
 			existing.schemeSess, existing.evidence = schemeSess, ev
 			for _, p := range t.members {
@@ -452,6 +462,7 @@ func (t *Topic) checkInbound(p *peer, m Manifest, pieceHeader []byte) inboundChe
 		if !sess.schemeSess.Wants(pieceHeader) {
 			return inboundCheck{action: inActionReject, code: Redundant}
 		}
+		sess.inFlightReaders++
 		return inboundCheck{action: inActionAccept, sessID: sess.id, verifier: sess.schemeSess, serveUntil: sess.serveUntil}
 	}
 	if ad := t.admitting[objID]; ad != nil {
@@ -459,7 +470,16 @@ func (t *Topic) checkInbound(p *peer, m Manifest, pieceHeader []byte) inboundChe
 	}
 
 	objBytes := int(m.ObjectLength)
-	if t.inFlightSlots+len(t.pending)+1 > t.cfg.MaxPending ||
+	unverifiedCap := 1
+	if t.members[p.key] != nil {
+		unverifiedCap = min(maxUnverifiedPerPeer, t.cfg.MaxPending)
+	}
+	peerByteOver := t.cfg.MaxPending > maxUnverifiedPerPeer &&
+		t.unverifiedBytesByPeer[p.key] > 0 &&
+		t.unverifiedBytesByPeer[p.key]+objBytes > t.cfg.MaxBytes/2
+	if t.unverifiedByPeer[p.key] >= unverifiedCap ||
+		peerByteOver ||
+		t.inFlightSlots+len(t.pending)+1 > t.cfg.MaxPending ||
 		t.inFlightBytes+t.pendingBytes+objBytes > t.cfg.MaxBytes ||
 		len(t.sessions)+len(t.admitting)+1 > t.engine.limits.MaxActivePerTopic {
 		t.stats.RefusedOverloaded++
@@ -468,7 +488,9 @@ func (t *Topic) checkInbound(p *peer, m Manifest, pieceHeader []byte) inboundChe
 	t.nextID++
 	t.inFlightSlots++
 	t.inFlightBytes += objBytes
-	t.admitting[objID] = &admitEntry{token: t.nextID, reservedBytes: objBytes, done: make(chan struct{})}
+	t.unverifiedByPeer[p.key]++
+	t.unverifiedBytesByPeer[p.key] += objBytes
+	t.admitting[objID] = &admitEntry{token: t.nextID, initiator: p.key, reservedBytes: objBytes, done: make(chan struct{})}
 	return inboundCheck{action: inActionAdmit, admitToken: t.nextID}
 }
 
@@ -493,6 +515,7 @@ func (t *Topic) finishAdmit(
 	if err != nil || retired || t.sessions[objID] != nil || !serveUntil.After(time.Now()) || stale {
 		t.inFlightSlots--
 		t.inFlightBytes -= ad.reservedBytes
+		t.releaseUnverifiedPeer(ad.initiator, ad.reservedBytes)
 		if err != nil {
 			return 0, false, wire.Refused
 		}
@@ -501,21 +524,49 @@ func (t *Topic) finishAdmit(
 		}
 		return 0, false, wire.Closing
 	}
+	if !schemeSess.Wants(head.pieceHeader) {
+		t.inFlightSlots--
+		t.inFlightBytes -= ad.reservedBytes
+		t.releaseUnverifiedPeer(ad.initiator, ad.reservedBytes)
+		return 0, false, Redundant
+	}
 	m := head.manifest
 	m.Params = bytes.Clone(m.Params)
 	sess := t.installSession(objID, m, bytes.Clone(head.evidence), schemeSess, sessReceiving, false, serveUntil, true, ad.reservedBytes)
-	if !sess.schemeSess.Wants(head.pieceHeader) {
-		return sess.id, false, Redundant
-	}
+	sess.initiator = ad.initiator
+	sess.unverified = true
+	sess.unverifiedBytes = ad.reservedBytes
+	sess.inFlightReaders = 1
 	return sess.id, true, wire.Unspecified
 }
 
-func (t *Topic) onPieceVerified(sessID uint64, objID ObjectID, p *peer, piece Piece, rawBytes int) {
-	if p.ctx.Err() != nil {
-		return
-	}
+func (t *Topic) onReaderDone(sessID uint64, objID ObjectID) {
 	sess := t.sessions[objID]
 	if sess == nil || sess.id != sessID {
+		return
+	}
+	if sess.inFlightReaders > 0 {
+		sess.inFlightReaders--
+	}
+	t.dropIfUnverifiedIdle(sess)
+}
+
+func (t *Topic) dropIfUnverifiedIdle(sess *objSession) {
+	if sess.state == sessReceiving && len(sess.suppliers) == 0 && sess.inFlightReaders == 0 {
+		t.dropSession(sess.objID)
+	}
+}
+
+func (t *Topic) onPieceVerified(sessID uint64, objID ObjectID, p *peer, piece Piece, rawBytes int) {
+	sess := t.sessions[objID]
+	if sess == nil || sess.id != sessID {
+		return
+	}
+	if sess.inFlightReaders > 0 {
+		sess.inFlightReaders--
+	}
+	if p.ctx.Err() != nil {
+		t.dropIfUnverifiedIdle(sess)
 		return
 	}
 	fromKey, fromID := p.key, p.id
@@ -535,9 +586,11 @@ func (t *Topic) onPieceVerified(sessID uint64, objID ObjectID, p *peer, piece Pi
 	}
 	if verdict == VerdictInvalid {
 		t.emitFault(fromID, objID, FaultBadPieceProof, errors.New("broadcast: piece rejected by session"))
+		t.dropIfUnverifiedIdle(sess)
 		return
 	}
 	if verdict == VerdictAccepted {
+		t.clearUnverified(sess)
 		sess.suppliers[fromID] = struct{}{}
 		if t.cfg.Relay == VerifiedCutThrough {
 			sess.serveable = true
@@ -550,7 +603,9 @@ func (t *Topic) onPieceVerified(sessID uint64, objID ObjectID, p *peer, piece Pi
 			m.sendEnough(t.id, objID)
 		}
 		t.engine.enqueueDecode(decodeJob{topic: t, sessID: sess.id, objID: objID, sess: sess.schemeSess})
+		return
 	}
+	t.dropIfUnverifiedIdle(sess)
 }
 
 func (t *Topic) onDecodeDone(sessID uint64, objID ObjectID, data []byte, err error) {
@@ -719,11 +774,34 @@ func (t *Topic) installSession(
 func (t *Topic) dropSession(objID ObjectID) {
 	if sess := t.sessions[objID]; sess != nil {
 		sess.stopped.Store(true)
+		t.clearUnverified(sess)
 		t.releaseReservation(sess)
 		delete(t.sessions, objID)
 	}
 	for _, m := range t.members {
 		m.cancelObject(t.id, objID, SendCancelled, wire.Closing, false)
+	}
+}
+
+func (t *Topic) clearUnverified(sess *objSession) {
+	if !sess.unverified {
+		return
+	}
+	sess.unverified = false
+	t.releaseUnverifiedPeer(sess.initiator, sess.unverifiedBytes)
+	sess.unverifiedBytes = 0
+}
+
+func (t *Topic) releaseUnverifiedPeer(key PeerKey, n int) {
+	if c := t.unverifiedByPeer[key] - 1; c > 0 {
+		t.unverifiedByPeer[key] = c
+	} else {
+		delete(t.unverifiedByPeer, key)
+	}
+	if b := t.unverifiedBytesByPeer[key] - n; b > 0 {
+		t.unverifiedBytesByPeer[key] = b
+	} else {
+		delete(t.unverifiedBytesByPeer, key)
 	}
 }
 
