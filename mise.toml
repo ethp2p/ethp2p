@@ -71,7 +71,7 @@ run = 'uv run --project sim/cli simctl topology -n "${usage_n?}" -d "${usage_d?}
 [tasks.shadow]
 description = "Run a Shadow simulation"
 usage = 'arg "[config]" default="config.yaml"'
-run = 'uv run --project sim/cli simctl run "${usage_config?}" --mode=shadow'
+run = 'uv run --project sim/cli simctl run "${usage_config?}"'
 
 [tasks.build-simnode]
 description = "Build the simnode binary"

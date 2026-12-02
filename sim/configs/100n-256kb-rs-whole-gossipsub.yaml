@@ -1,5 +1,5 @@
-name: bench-1000-1mb
-description: "1000-node, 1 MiB benchmark comparing RS, RLNC, gossipsub"
+name: bench-100-256kb
+description: "100-node, 256 KiB realistic benchmark comparing RS, Whole, and gossipsub"
 
 simulation:
   driver: shadow
@@ -8,21 +8,26 @@ simulation:
 
 topology:
   generate:
-    num_nodes: 1000
+    num_nodes: 100
     degree: 8
     type: realistic
-    seed: 1828923
+    seed: 42
     super_node_fraction: 0.05
 
 workload:
   num_messages: 2
-  message_size: 1048576
-  publish_wait_seconds: 30.0
+  message_size: 262144
+  publish_wait_seconds: 10.0
   stop_time_minutes: 10.0
 
 strategies:
   - name: RS
     data_shards: 16
     parity_shards: 16
+    forward_multiplier: 4
+    relay_mode: VerifiedCutThrough
+
+  - name: Whole
+    relay_mode: AfterValidation
 
   - name: gossipsub

@@ -46,16 +46,14 @@ func TestGossipsubTrace_ProducesExpectedEvents(t *testing.T) {
 	})
 
 	trace.SendRPC(&pubsub.RPC{
-		RPC: pubsubpb.RPC{
-			Publish: []*pubsubpb.Message{{
-				Data:  encodeGossipsubMessage("msg-0", []byte("payload")),
-				Topic: topicPtr(channel),
-			}},
-			Control: &pubsubpb.ControlMessage{
-				Ihave:     []*pubsubpb.ControlIHave{{TopicID: topicPtr(channel), MessageIDs: []string{"msg-0"}}},
-				Iwant:     []*pubsubpb.ControlIWant{{MessageIDs: []string{"msg-0"}}},
-				Idontwant: []*pubsubpb.ControlIDontWant{{MessageIDs: []string{"msg-0"}}},
-			},
+		Publish: []*pubsubpb.Message{{
+			Data:  encodeGossipsubMessage("msg-0", []byte("payload")),
+			Topic: topicPtr(channel),
+		}},
+		Control: &pubsubpb.ControlMessage{
+			Ihave:     []*pubsubpb.ControlIHave{{TopicID: topicPtr(channel), MessageIDs: []string{"msg-0"}}},
+			Iwant:     []*pubsubpb.ControlIWant{{MessageIDs: []string{"msg-0"}}},
+			Idontwant: []*pubsubpb.ControlIDontWant{{MessageIDs: []string{"msg-0"}}},
 		},
 	}, peer.ID("peer-b"))
 

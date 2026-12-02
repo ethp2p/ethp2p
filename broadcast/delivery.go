@@ -7,7 +7,7 @@ import (
 )
 
 const (
-	delivUnresolved uint32 = iota
+	_ uint32 = iota // unresolved
 	delivExpired
 	delivRetired
 )

@@ -1,5 +1,5 @@
-name: bench-1000
-description: "1000-node, 2 MiB benchmark comparing gossipsub, RS with 16 KiB chunks, RLNC-ChunkLen"
+name: bench-1000-2mb
+description: "1000-node, 2 MiB realistic benchmark comparing RS and gossipsub"
 
 simulation:
   driver: shadow
@@ -21,8 +21,10 @@ workload:
   stop_time_minutes: 10.0
 
 strategies:
-  - name: gossipsub
-
   - name: RS
-    chunk_len: 16384
-    bitmap_threshold: 100
+    data_shards: 16
+    parity_shards: 16
+    forward_multiplier: 4
+    relay_mode: VerifiedCutThrough
+
+  - name: gossipsub

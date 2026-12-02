@@ -626,10 +626,10 @@ func TestDecodeKeepsArbitraryRLPValues(t *testing.T) {
 func TestDecodeSignRoundTripRandomEntries(t *testing.T) {
 	random := rand.New(rand.NewSource(778))
 	key := examplePrivateKey(t)
-	for i := 0; i < 60; i++ {
+	for i := range 60 {
 		entries := make([]entry, 0, 7)
 		count := random.Intn(6) + 1
-		for j := 0; j < count; j++ {
+		for j := range count {
 			value := make([]byte, random.Intn(16))
 			_, _ = random.Read(value)
 			entries = append(entries, rawEntry(fmt.Sprintf("custom-%02d-%02d", i, j), value))

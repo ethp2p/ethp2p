@@ -154,7 +154,6 @@ type nodeOptions struct {
 	transportCfg transport.Config
 	enableLibp2p bool
 	limits       broadcast.Limits
-	serveOpts    ethp2p.ServeOptions
 	protocols    []struct {
 		id  wire.Protocol
 		dst **ethp2p.Registration
@@ -179,12 +178,6 @@ func withLibp2p() nodeOption {
 func withLimits(limits broadcast.Limits) nodeOption {
 	return func(o *nodeOptions) {
 		o.limits = limits
-	}
-}
-
-func withServeOptions(opts ethp2p.ServeOptions) nodeOption {
-	return func(o *nodeOptions) {
-		o.serveOpts = opts
 	}
 }
 
@@ -331,7 +324,7 @@ func newNode(t *testing.T, opts ...nodeOption) *e2eNode {
 	serveCtx, serveCancel := context.WithCancel(context.Background())
 	serveDone := make(chan error, 1)
 	go func() {
-		serveDone <- ethp2p.Serve(serveCtx, stack, cfg.serveOpts)
+		serveDone <- ethp2p.Serve(serveCtx, stack, ethp2p.ServeOptions{})
 	}()
 
 	n := &e2eNode{

@@ -8,20 +8,26 @@ from simctl.config import StrategyConfig, get_strategy_dir_name
 
 
 class StrategyConfigTests(unittest.TestCase):
-    def test_rs_chunk_length_is_a_parameter_and_bitmaps_default_enabled(self) -> None:
-        strategy = StrategyConfig(name="RS", chunk_len=16_384)
+    def test_rs_default_directory_name(self) -> None:
+        strategy = StrategyConfig(name="RS")
 
         self.assertEqual(
             get_strategy_dir_name(strategy, num_nodes=10, msg_size=100_000),
-            "RS-d16-p16-cl16384-bm1-t100-n10-100000",
+            "RS-d16-p16-n10-100000",
         )
 
-    def test_disable_bitmap_controls_directory_bitmap_suffix(self) -> None:
-        strategy = StrategyConfig(name="RS", disable_bitmap=True)
+    def test_rs_custom_forward_multiplier_and_relay_mode(self) -> None:
+        strategy = StrategyConfig(
+            name="RS",
+            data_shards=8,
+            parity_shards=8,
+            forward_multiplier=2,
+            relay_mode="AfterValidation",
+        )
 
         self.assertEqual(
-            get_strategy_dir_name(strategy, num_nodes=10, msg_size=100_000),
-            "RS-d16-p16-bm0-t100-n10-100000",
+            get_strategy_dir_name(strategy, num_nodes=100, msg_size=262_144),
+            "RS-d8-p8-fm2-aftervalidation-n100-262144",
         )
 
     def test_whole_strategy_and_relay_mode_are_supported(self) -> None:

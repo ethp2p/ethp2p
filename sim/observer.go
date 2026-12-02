@@ -47,13 +47,13 @@ func NewObserver() *Observer {
 
 func (o *Observer) OnPublish(topic broadcast.TopicID, id broadcast.ObjectID, _ int) {
 	o.mu.Lock()
-	o.origins[sessionKey{topic, id}] = true
+	o.origins[sessionKey{topicID: topic, objectID: id}] = true
 	o.mu.Unlock()
 }
 
 func (o *Observer) OnPieceSent(topic broadcast.TopicID, id broadcast.ObjectID, _ identity.PeerID, _ broadcast.SendOutcome, bytes int) {
 	o.mu.Lock()
-	isOrigin := o.origins[sessionKey{topic, id}]
+	isOrigin := o.origins[sessionKey{topicID: topic, objectID: id}]
 	rb := o.sentByObject[id]
 	if isOrigin {
 		o.originSent += bytes

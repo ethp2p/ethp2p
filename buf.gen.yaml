@@ -1,5 +1,0 @@
-version: v2
-plugins:
-  - protoc_builtin: go
-    out: .
-    opt: paths=source_relative
