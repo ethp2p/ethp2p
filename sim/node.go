@@ -11,8 +11,12 @@ import (
 	"github.com/ethp2p/ethp2p"
 	"github.com/ethp2p/ethp2p/broadcast"
 	"github.com/ethp2p/ethp2p/broadcast/rs"
+	"github.com/ethp2p/ethp2p/identity"
 	"github.com/ethp2p/ethp2p/transport"
+	"github.com/ethp2p/ethp2p/wire"
 )
+
+const warmupProtocol wire.Protocol = 2
 
 // Node defines the interface for network simulation nodes.
 type Node interface {
@@ -20,6 +24,9 @@ type Node interface {
 	Publish(messageID string, data []byte)
 	Receive(ctx context.Context) (messageID string, data []byte, err error)
 	DialPeer(ctx context.Context, nodeNum int, addr net.Addr) error
+	AwaitReady(ctx context.Context, peers []int) error
+	WarmupPeer(ctx context.Context, nodeNum int, byteCount int) error
+	AwaitWarmup(ctx context.Context, peers []int) error
 	BandwidthStats() (sent, received int)
 	ResetBandwidthStats() (sent, received int)
 	Addr() net.Addr
@@ -50,6 +57,11 @@ type BroadcastNode struct {
 	closeErr  error
 	baseSent  int // cumulative baseline for ResetBandwidthStats
 	baseRecv  int
+
+	ready       *peerReadyTracker
+	warmup      warmupTracker
+	warmupPeers map[identity.PeerID]*ethp2p.Peer
+	warmupCh    chan struct{}
 }
 
 func (n *BroadcastNode) NodeNum() int {
@@ -101,10 +113,88 @@ func (n *BroadcastNode) DialPeer(ctx context.Context, p int, addr net.Addr) erro
 	return n.stack.Dial(ctx, rec)
 }
 
+func (n *BroadcastNode) AwaitReady(ctx context.Context, peers []int) error {
+	if n.ready == nil {
+		return nil
+	}
+	return n.ready.await(ctx, peers)
+}
+
+func (n *BroadcastNode) WarmupPeer(ctx context.Context, p int, byteCount int) error {
+	_, pid, err := nodeIdentity(p)
+	if err != nil {
+		return err
+	}
+	peer, err := n.awaitWarmupPeer(ctx, pid)
+	if err != nil {
+		return err
+	}
+	s, err := peer.OpenStream(ctx)
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+	return runWarmupInitiator(s, n.num, byteCount)
+}
+
+func (n *BroadcastNode) AwaitWarmup(ctx context.Context, peers []int) error {
+	return n.warmup.awaitIncoming(ctx, n.num, peers)
+}
+
+func (n *BroadcastNode) awaitWarmupPeer(ctx context.Context, pid identity.PeerID) (*ethp2p.Peer, error) {
+	for {
+		n.mu.Lock()
+		peer := n.warmupPeers[pid]
+		ch := n.warmupCh
+		n.mu.Unlock()
+		if peer != nil {
+			return peer, nil
+		}
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-n.ctx.Done():
+			return nil, n.ctx.Err()
+		}
+	}
+}
+
+func (n *BroadcastNode) serveWarmup(ctx context.Context, reg *ethp2p.Registration) {
+	for {
+		peer, err := reg.AcceptPeer(ctx)
+		if err != nil {
+			return
+		}
+		n.mu.Lock()
+		n.warmupPeers[peer.ID()] = peer
+		close(n.warmupCh)
+		n.warmupCh = make(chan struct{})
+		n.mu.Unlock()
+
+		n.wg.Go(func() { n.acceptWarmupStreams(ctx, peer) })
+	}
+}
+
+func (n *BroadcastNode) acceptWarmupStreams(ctx context.Context, peer *ethp2p.Peer) {
+	for {
+		s, err := peer.AcceptStream(ctx)
+		if err != nil {
+			return
+		}
+		peerNum, err := runWarmupResponder(s)
+		if err == nil {
+			n.warmup.mark(peerNum)
+		}
+		_ = s.Close()
+	}
+}
+
 func (n *BroadcastNode) BandwidthStats() (bytesSent, bytesReceived int) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	return n.rawBandwidth()
+	sent, recv := n.rawBandwidth()
+	return sent - n.baseSent, recv - n.baseRecv
 }
 
 func (n *BroadcastNode) rawBandwidth() (sent, received int) {
@@ -182,14 +272,25 @@ func newBroadcastNode(
 	if err != nil {
 		return nil, err
 	}
+	warmupReg, err := stack.Register(warmupProtocol)
+	if err != nil {
+		return nil, err
+	}
 	if err := endpoint.Start(); err != nil {
 		return nil, err
 	}
 	if err := stack.Start(); err != nil {
 		return nil, err
 	}
+
+	ready := newPeerReadyTracker(broadcastChannelID)
+	if obs == nil {
+		obs = broadcast.NoOpObserver{}
+	}
+	obs = &readinessObserver{Observer: obs, ready: ready}
+
 	engine = broadcast.NewEngine(broadcast.EngineConfig{Observer: obs})
-	channel, err = broadcast.AttachChannel(engine, "broadcast", rs.NewScheme(cfg))
+	channel, err = broadcast.AttachChannel(engine, broadcastChannelID, rs.NewScheme(cfg))
 	if err != nil {
 		return nil, err
 	}
@@ -201,17 +302,21 @@ func newBroadcastNode(
 
 	ctx, cancel := context.WithCancel(context.Background())
 	n := &BroadcastNode{
-		num:      nodeNum,
-		endpoint: endpoint,
-		packet:   conn,
-		stack:    stack,
-		engine:   engine,
-		channel:  channel,
-		recvCh:   recvCh,
-		ctx:      ctx,
-		cancel:   cancel,
+		num:         nodeNum,
+		endpoint:    endpoint,
+		packet:      conn,
+		stack:       stack,
+		engine:      engine,
+		channel:     channel,
+		recvCh:      recvCh,
+		ctx:         ctx,
+		cancel:      cancel,
+		ready:       ready,
+		warmupPeers: make(map[identity.PeerID]*ethp2p.Peer),
+		warmupCh:    make(chan struct{}),
 	}
 	n.wg.Go(func() { _ = ethp2p.Serve(ctx, stack, nil) })
 	n.wg.Go(func() { _ = engine.Serve(ctx, bcastReg) })
+	n.wg.Go(func() { n.serveWarmup(ctx, warmupReg) })
 	return n, nil
 }

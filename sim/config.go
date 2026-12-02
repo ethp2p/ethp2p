@@ -8,8 +8,14 @@ import (
 	"os"
 	"time"
 
+	"github.com/ethp2p/ethp2p/broadcast"
 	"github.com/ethp2p/ethp2p/broadcast/rs"
 	"gopkg.in/yaml.v3"
+)
+
+const (
+	broadcastChannelID = broadcast.ChannelID("broadcast")
+	autoWarmupDrain    = 10 * time.Second
 )
 
 // RunConfig is the unified YAML configuration for a simulation run.
@@ -60,6 +66,7 @@ type WorkloadConfig struct {
 	MessageSize        int     `yaml:"message_size"`
 	PublishWaitSeconds float64 `yaml:"publish_wait_seconds"`
 	StopTimeMinutes    float64 `yaml:"stop_time_minutes"`
+	Warmup             string  `yaml:"warmup,omitempty"`
 }
 
 func (c *WorkloadConfig) PublishWait() time.Duration {
@@ -68,6 +75,17 @@ func (c *WorkloadConfig) PublishWait() time.Duration {
 
 func (c *WorkloadConfig) StopTime() time.Duration {
 	return time.Duration(c.StopTimeMinutes * float64(time.Minute))
+}
+
+func (c *WorkloadConfig) WarmupEnabled() (bool, error) {
+	switch c.Warmup {
+	case "", "auto":
+		return true, nil
+	case "off":
+		return false, nil
+	default:
+		return false, fmt.Errorf("unknown workload.warmup: %s", c.Warmup)
+	}
 }
 
 // LoadRunConfig reads and parses a YAML run config from path.
@@ -157,6 +175,10 @@ func (rc *RunConfig) NewScenario(driver string, logger *slog.Logger) (*Scenario,
 	if err != nil {
 		return nil, err
 	}
+	warmupEnabled, err := rc.Workload.WarmupEnabled()
+	if err != nil {
+		return nil, err
+	}
 
 	var drv Driver
 	switch driver {
@@ -205,11 +227,20 @@ func (rc *RunConfig) NewScenario(driver string, logger *slog.Logger) (*Scenario,
 		logger = slog.New(slog.NewTextHandler(w, &slog.HandlerOptions{Level: level}))
 	}
 
+	var warmupBytes map[int]map[int]int
+	var warmupDrain time.Duration
+	if warmupEnabled {
+		warmupBytes = AutoWarmupBytes(topo, rc.Workload.MessageSize)
+		warmupDrain = autoWarmupDrain
+	}
+
 	return &Scenario{
 		NumMessages:           rc.Workload.NumMessages,
 		MessageSize:           rc.Workload.MessageSize,
 		Driver:                drv,
 		BandwidthLogFrequency: rc.Simulation.BandwidthLogFrequency(),
+		WarmupBytes:           warmupBytes,
+		WarmupDrain:           warmupDrain,
 		Logger:                logger,
 		topology:              topo,
 	}, nil
