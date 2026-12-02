@@ -489,7 +489,7 @@ func (t *Topic) finishAdmit(
 	defer close(ad.done)
 
 	_, retired := t.retired[objID]
-	stale := p.ctx.Err() != nil || t.members[p.key] == nil
+	stale := p.ctx.Err() != nil
 	if err != nil || retired || t.sessions[objID] != nil || !serveUntil.After(time.Now()) || stale {
 		t.inFlightSlots--
 		t.inFlightBytes -= ad.reservedBytes
@@ -511,7 +511,7 @@ func (t *Topic) finishAdmit(
 }
 
 func (t *Topic) onPieceVerified(sessID uint64, objID ObjectID, p *peer, piece Piece, rawBytes int) {
-	if p.ctx.Err() != nil || t.members[p.key] == nil {
+	if p.ctx.Err() != nil {
 		return
 	}
 	sess := t.sessions[objID]

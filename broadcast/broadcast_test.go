@@ -2255,6 +2255,50 @@ func TestStaleInboundAdmitAndVerifyFencedOnPeerDisconnect(t *testing.T) {
 	})
 }
 
+func TestInboundPieceBeforeRemoteSubscribeDelivered(t *testing.T) {
+	ctx := testCtx(t)
+	b := newTestNode(t, broadcast.Limits{})
+	_, rawPeer := newRawBroadcastPeer(t, ctx, b)
+
+	tB, err := b.eng.Join("unsub-in", broadcast.TopicConfig{Scheme: testWholeScheme{hashCommitment: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Do NOT send SUBSCRIBE from rawPeer: in QUIC, data uni streams can arrive
+	// before the remote peer's SUBSCRIBE control frame is processed.
+	id, data := makePayload(154, 512)
+	s, err := rawPeer.OpenUniStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body []byte
+	body = binary.AppendUvarint(body, uint64(len("unsub-in")))
+	body = append(body, "unsub-in"...)
+	body = append(body, id[:]...)
+	body = binary.AppendUvarint(body, uint64(len(data)))
+	body = binary.AppendUvarint(body, 0)
+	if _, err := s.Write(frame.Append(wire.AppendHeader(nil, 1), 1, body)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	d, err := tB.Receive(ctx)
+	if err != nil {
+		t.Fatalf("Receive from peer before SUBSCRIBE failed: %v", err)
+	}
+	if d.ID != id || !bytes.Equal(d.Data, data) {
+		t.Fatalf("payload mismatch")
+	}
+	if err := d.Accept(); err != nil {
+		t.Fatalf("Accept: %v", err)
+	}
+}
+
 func TestStopSendingNotInterestedSuppressesRetriesAndEnoughReportsCancelled(t *testing.T) {
 	t.Run("NotInterestedSuppressesObject", func(t *testing.T) {
 		ctx := testCtx(t)
