@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/ethp2p/ethp2p/identity"
+	"github.com/ethp2p/ethp2p/internal/ctxjoin"
 	"github.com/ethp2p/ethp2p/wire"
 )
 
@@ -166,10 +167,13 @@ func (t *Topic) Publish(ctx context.Context, obj Object, opts PublishOptions) er
 
 	evidence := bytes.Clone(opts.Evidence)
 	if opts.Attest != nil {
-		attestCtx, cleanup := joinContext(ctx, t.ctx)
+		attestCtx, cleanup := ctxjoin.Join(ctx, t.ctx)
 		ev, err := opts.Attest(attestCtx, manifest)
 		cleanup()
 		if err != nil {
+			if t.ctx.Err() != nil {
+				return ErrClosed
+			}
 			return err
 		}
 		if len(ev) > maxEvidenceLen {
@@ -194,12 +198,6 @@ func (t *Topic) Publish(ctx context.Context, obj Object, opts PublishOptions) er
 func (t *Topic) Receive(ctx context.Context) (*Delivery, error) {
 	woke := false
 	for {
-		if err := ctx.Err(); err != nil {
-			if woke {
-				signalNonBlocking(t.recvWake)
-			}
-			return nil, err
-		}
 		var d *Delivery
 		ok := t.call(ctx, func() {
 			if len(t.pending) == 0 {

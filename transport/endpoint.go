@@ -244,9 +244,7 @@ func (e *Endpoint) dialRaw(ctx context.Context, addr net.Addr, tlsConf *tls.Conf
 	e.wg.Add(1)
 	e.wgMu.RUnlock()
 
-	bound, cleanup := joinContext(ctx, e.ctx)
-	raw, err := e.raw.Dial(bound, addr, tlsConf, e.config.quicConfig())
-	cleanup()
+	raw, err := e.raw.Dial(ctx, addr, tlsConf, e.config.quicConfig())
 	if err != nil {
 		e.wg.Done()
 		if e.ctx.Err() != nil {

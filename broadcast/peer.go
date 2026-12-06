@@ -14,6 +14,7 @@ import (
 
 	"github.com/ethp2p/ethp2p"
 	"github.com/ethp2p/ethp2p/identity"
+	"github.com/ethp2p/ethp2p/internal/ctxjoin"
 	"github.com/ethp2p/ethp2p/wire"
 	"github.com/quic-go/quic-go"
 )
@@ -74,7 +75,6 @@ type peer struct {
 	id         identity.PeerID
 	key        PeerKey
 	ctx        context.Context
-	cancel     context.CancelFunc
 	wg         sync.WaitGroup
 	gotControl atomic.Bool
 	inboundSem chan struct{}
@@ -98,11 +98,9 @@ type peer struct {
 }
 
 func newPeer(e *Engine, ep *ethp2p.Peer, initialSubs []TopicID) *peer {
-	ctx, cancel := context.WithCancel(e.ctx)
-	stop := context.AfterFunc(ep.Context(), cancel)
 	p := &peer{
 		engine: e, ep: ep, id: ep.ID(), key: PeerKey(ep.ConnID()),
-		ctx: ctx, cancel: func() { stop(); cancel() },
+		ctx:        ep.Context(),
 		inboundSem: make(chan struct{}, max(minInboundPerPeer, 2*e.limits.MaxOutboundPerPeer)),
 		ctrlWake:   make(chan struct{}, 1), enoughOut: make(chan enoughKey, enoughQueueCap),
 		remoteSubs: make(map[TopicID]struct{}), ready: make(map[TopicID]*Topic),
@@ -119,7 +117,7 @@ func newPeer(e *Engine, ep *ethp2p.Peer, initialSubs []TopicID) *peer {
 	return p
 }
 
-func (p *peer) close() { p.cancel(); p.ep.Stop() }
+func (p *peer) close() { p.ep.Stop() }
 
 func (p *peer) run() {
 	p.wg.Go(p.controlLoop)
@@ -219,7 +217,7 @@ func (p *peer) cancelInflight(match func(inflightEntry) bool, reason SendOutcome
 func (p *peer) controlLoop() {
 	s, err := p.ep.OpenUniStream(p.ctx)
 	if err != nil {
-		p.cancel()
+		p.ep.Stop()
 		return
 	}
 	s.SetPriority(0, false)
@@ -227,7 +225,7 @@ func (p *peer) controlLoop() {
 	defer func() { stop(); s.CancelWrite(quicCode(wire.Closing)) }()
 
 	if _, err := s.Write(wire.AppendHeader(nil, wireKindControl)); err != nil {
-		p.cancel()
+		p.ep.Stop()
 		return
 	}
 	enoughSent := make(map[enoughKey]time.Time)
@@ -250,7 +248,7 @@ func (p *peer) controlLoop() {
 		}
 	}
 	if !flush() {
-		p.cancel()
+		p.ep.Stop()
 		return
 	}
 	for {
@@ -259,7 +257,7 @@ func (p *peer) controlLoop() {
 			return
 		case <-p.ctrlWake:
 			if !flush() {
-				p.cancel()
+				p.ep.Stop()
 				return
 			}
 		case k := <-p.enoughOut:
@@ -300,7 +298,7 @@ func (p *peer) readDatagrams() {
 }
 
 func (p *peer) readStreams() {
-	defer p.cancel()
+	defer p.ep.Stop()
 	for {
 		s, err := p.ep.AcceptUniStream(p.ctx)
 		if err != nil {
@@ -343,7 +341,7 @@ func (p *peer) readStreams() {
 }
 
 func (p *peer) readControl(s *quic.ReceiveStream) {
-	defer p.cancel()
+	defer p.ep.Stop()
 	for {
 		sub, topicID, err := readControlFrame(s)
 		if err != nil {
@@ -544,7 +542,7 @@ func (p *peer) runAdmit(t *Topic, s *quic.ReceiveStream, head inboundHead, token
 
 	serveUntil := time.Now().Add(defaultServeTTL)
 	if t.cfg.Admit != nil {
-		admitCtx, cleanup := joinContext(p.ctx, t.ctx)
+		admitCtx, cleanup := ctxjoin.Join(p.ctx, t.ctx)
 		offer := Offer{
 			From:       p.id,
 			ID:         head.manifest.ObjectID,
@@ -558,10 +556,12 @@ func (p *peer) runAdmit(t *Topic, s *quic.ReceiveStream, head inboundHead, token
 		cleanup()
 		if aerr != nil {
 			switch {
+			case p.ctx.Err() != nil:
+				abort(aerr, wire.Closing, 0)
+			case t.ctx.Err() != nil || errors.Is(aerr, ErrNotWanted):
+				abort(aerr, NotInterested, 0)
 			case isInvalidErr(aerr):
 				abort(aerr, wire.Refused, FaultBadOffer)
-			case errors.Is(aerr, ErrNotWanted):
-				abort(aerr, NotInterested, 0)
 			default:
 				abort(aerr, wire.Refused, 0)
 			}
@@ -775,7 +775,7 @@ func (p *peer) writePieceStream(sendCtx context.Context, task sendTask) (SendRes
 			p.cancelObject(task.topic.id, task.objID, SendCancelled, wire.Closing, true)
 			return SendResult{Outcome: SendCancelled, PayloadBytes: written}, true
 		case wire.UnsupportedProtocol:
-			p.cancel()
+			p.ep.Stop()
 			return SendResult{Outcome: SendCancelled, PayloadBytes: written}, true
 		}
 	}

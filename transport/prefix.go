@@ -45,6 +45,7 @@ func (r *prefixRouter) closeAll() {
 }
 
 func (r *prefixRouter) drainBidi(c *Conn) {
+	defer r.closeAll()
 	ctx := c.conn.Context()
 	for {
 		select {

@@ -8,6 +8,7 @@ import (
 
 	"github.com/ethp2p/ethp2p/enr"
 	"github.com/ethp2p/ethp2p/identity"
+	"github.com/ethp2p/ethp2p/internal/ctxjoin"
 	"github.com/ethp2p/ethp2p/transport"
 	"github.com/ethp2p/ethp2p/wire"
 	"github.com/quic-go/quic-go"
@@ -145,10 +146,7 @@ func (p *Peer) openWithHeader[S deadlineWriter](
 	abortFn func(S, wire.Code),
 ) (S, error) {
 	var zero S
-	if p.ctx.Err() != nil {
-		return zero, p.closedErr()
-	}
-	bound, cleanup := joinContext(ctx, p.ctx)
+	bound, cleanup := ctxjoin.Join(ctx, p.ctx)
 	defer cleanup()
 
 	s, err := openFn(bound)

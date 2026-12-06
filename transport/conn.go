@@ -52,12 +52,14 @@ func (c *Conn) RemoteAddr() net.Addr { return c.conn.RemoteAddr() }
 
 // OpenUniStream opens a unidirectional stream, waiting for stream credit.
 func (c *Conn) OpenUniStream(ctx context.Context) (*quic.SendStream, error) {
-	return viewStreamOp(ctx, c.ctx, c.errOrView, cancelSend, c.conn.OpenUniStreamSync)
+	s, err := c.conn.OpenUniStreamSync(ctx)
+	return s, c.errOrView(err)
 }
 
 // AcceptUniStream accepts the next incoming unidirectional stream.
 func (c *Conn) AcceptUniStream(ctx context.Context) (*quic.ReceiveStream, error) {
-	return viewStreamOp(ctx, c.ctx, c.errOrView, cancelRecv, c.conn.AcceptUniStream)
+	s, err := c.conn.AcceptUniStream(ctx)
+	return s, c.errOrView(err)
 }
 
 // OpenStream opens a bidirectional ethp2p stream. Returns [ErrBidiDisabled] on
@@ -66,7 +68,8 @@ func (c *Conn) OpenStream(ctx context.Context) (*quic.Stream, error) {
 	if c.profile == ProfileDirection {
 		return nil, ErrBidiDisabled
 	}
-	return viewStreamOp(ctx, c.ctx, c.errOrView, resetBiClosing, c.conn.OpenStreamSync)
+	s, err := c.conn.OpenStreamSync(ctx)
+	return s, c.errOrView(err)
 }
 
 // AcceptStream accepts the next incoming bidirectional ethp2p stream. Returns
@@ -75,11 +78,12 @@ func (c *Conn) AcceptStream(ctx context.Context) (*quic.Stream, error) {
 	if c.profile == ProfileDirection {
 		return nil, ErrBidiDisabled
 	}
-	accept := c.conn.AcceptStream
 	if c.dual != nil && c.dual.prefix != nil {
-		accept = c.dual.prefix.ethBidi.pop
+		s, err := c.dual.prefix.ethBidi.pop(ctx)
+		return s, c.errOrView(err)
 	}
-	return viewStreamOp(ctx, c.ctx, c.errOrView, resetBiClosing, accept)
+	s, err := c.conn.AcceptStream(ctx)
+	return s, c.errOrView(err)
 }
 
 // SendDatagram sends an RFC 9221 QUIC datagram on the connection.
@@ -102,7 +106,11 @@ func (c *Conn) SendDatagram(b []byte) error {
 
 // ReceiveDatagram blocks until the next RFC 9221 QUIC datagram arrives.
 func (c *Conn) ReceiveDatagram(ctx context.Context) ([]byte, error) {
-	return viewStreamOp(ctx, c.ctx, c.errOrView, nil, c.conn.ReceiveDatagram)
+	if c.ctx.Err() != nil {
+		return nil, context.Cause(c.ctx)
+	}
+	b, err := c.conn.ReceiveDatagram(ctx)
+	return b, c.errOrView(err)
 }
 
 // MaxDatagramSize returns the maximum QUIC datagram payload budget, or 0 if
@@ -126,14 +134,11 @@ func (c *Conn) ReleaseLibp2p() {
 // terminating both ethp2p and any coexisting libp2p view.
 func (c *Conn) CloseWithCode(code wire.Code) error {
 	c.closeOnce.Do(func() {
-		c.cancel(&ConnClosedError{Code: code})
 		if c.dual != nil {
 			c.dual.cancelLibp2p(ErrConnClosed)
 		}
+		c.cancel(&ConnClosedError{Code: code})
 		c.closeErr = c.conn.CloseWithError(quic.ApplicationErrorCode(code.Wire()), code.String())
-		if c.dual != nil && c.dual.prefix != nil {
-			c.dual.prefix.closeAll()
-		}
 	})
 	return c.closeErr
 }
@@ -145,6 +150,9 @@ func (c *Conn) Traffic() (sent, received uint64) {
 }
 
 func (c *Conn) errOrView(err error) error {
+	if err == nil {
+		return nil
+	}
 	if c.ctx.Err() != nil {
 		return context.Cause(c.ctx)
 	}
@@ -205,12 +213,16 @@ func newConn(raw *quic.Conn, ep *Endpoint, remote identity.PeerID, profile Profi
 		ep.unregisterConn(c)
 		if dual != nil {
 			dual.abort()
+			if dual.prefix != nil {
+				dual.prefix.closeAll()
+			}
 		}
 	}
 	c.cancel = cancelEth
 	c.maxDatagram.Store(defaultMaxDatagramSize)
 	if !ep.registerConn(c) {
 		cancelEth(&ConnClosedError{Code: wire.Closing})
+		_ = raw.CloseWithError(quic.ApplicationErrorCode(wire.Closing.Wire()), wire.Closing.String())
 		return c
 	}
 	stop := context.AfterFunc(raw.Context(), func() {
@@ -229,46 +241,7 @@ func newConn(raw *quic.Conn, ep *Endpoint, remote identity.PeerID, profile Profi
 	return c
 }
 
-func viewStreamOp[S any](ctx, viewCtx context.Context, mapErr func(error) error, cancel func(S), op func(context.Context) (S, error)) (S, error) {
-	var zero S
-	if viewCtx.Err() != nil {
-		return zero, context.Cause(viewCtx)
-	}
-	bound, cleanup := joinContext(ctx, viewCtx)
-	defer cleanup()
-
-	s, err := op(bound)
-	if err != nil {
-		if viewCtx.Err() != nil {
-			return zero, context.Cause(viewCtx)
-		}
-		if mapErr != nil {
-			return zero, mapErr(err)
-		}
-		return zero, err
-	}
-	if viewCtx.Err() != nil {
-		if cancel != nil {
-			cancel(s)
-		}
-		return zero, context.Cause(viewCtx)
-	}
-	return s, nil
-}
-
-func joinContext(ctx, bound context.Context) (context.Context, func()) {
-	joined, cancel := context.WithCancelCause(ctx)
-	stop := context.AfterFunc(bound, func() { cancel(context.Cause(bound)) })
-	if bound.Err() != nil {
-		cancel(context.Cause(bound))
-	}
-	return joined, func() { stop(); cancel(nil) }
-}
-
 func quicCode(code wire.Code) quic.StreamErrorCode { return quic.StreamErrorCode(code.Wire()) }
-func cancelSend(s *quic.SendStream)                { s.CancelWrite(quicCode(wire.Closing)) }
-func cancelRecv(s *quic.ReceiveStream)             { s.CancelRead(quicCode(wire.Closing)) }
-func resetBiClosing(s *quic.Stream)                { resetBi(s, wire.Closing) }
 
 func resetBi(stream *quic.Stream, code wire.Code) {
 	stream.CancelRead(quicCode(code))

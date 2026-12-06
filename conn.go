@@ -11,6 +11,7 @@ import (
 
 	"github.com/ethp2p/ethp2p/enr"
 	"github.com/ethp2p/ethp2p/identity"
+	"github.com/ethp2p/ethp2p/internal/ctxjoin"
 	"github.com/ethp2p/ethp2p/transport"
 	"github.com/ethp2p/ethp2p/wire"
 	"github.com/quic-go/quic-go"
@@ -70,7 +71,7 @@ func (pc *peerConn) closeRoutes(cause error) (uni []*quic.ReceiveStream, bidi []
 // handshakeAndCommit completes HELLO + optional Admission outside Stack.mu, then
 // commits under Stack.mu. ReleaseLibp2p is called ONLY after commit succeeds.
 func (s *Stack) handshakeAndCommit(
-	ctx, callerCtx context.Context,
+	ctx context.Context,
 	conn *transport.Conn,
 	localProtos []wire.Protocol,
 	admit Admission,
@@ -91,26 +92,23 @@ func (s *Stack) handshakeAndCommit(
 	shared, remoteRec, closeCode, err := exchangeHello(ctx, conn, localProtos, s.localRecord.Load(), s.helloTimeout)
 	if err != nil {
 		_ = conn.CloseWithCode(closeCode)
-		return PeerInfo{}, s.opErr(callerCtx, err)
+		return PeerInfo{}, s.opErr(ctx, err)
 	}
 	if admit != nil {
-		admitCtx, cleanupAdmit := joinContext(ctx, conn.Context())
+		admitCtx, cleanup := ctxjoin.Join(ctx, conn.Context())
 		cand := Candidate{ID: remoteID, Record: remoteRec, Protocols: slices.Clone(shared), Outbound: conn.Outbound()}
 		admitErr := admit(admitCtx, cand)
-		cleanupAdmit()
-		if admitErr != nil {
-			_ = conn.CloseWithCode(wire.Refused)
-			if s.ctx.Err() != nil {
-				return PeerInfo{}, ErrStackClosed
-			}
-			return PeerInfo{}, admitErr
-		}
+		cleanup()
 		if ctx.Err() != nil {
 			_ = conn.CloseWithCode(wire.Closing)
-			return PeerInfo{}, s.opErr(callerCtx, ctx.Err())
+			return PeerInfo{}, s.opErr(ctx, ctx.Err())
 		}
 		if conn.Context().Err() != nil {
 			return PeerInfo{}, context.Cause(conn.Context())
+		}
+		if admitErr != nil {
+			_ = conn.CloseWithCode(wire.Refused)
+			return PeerInfo{}, admitErr
 		}
 	}
 	return s.commitConn(conn, remoteID, remoteRec, shared)

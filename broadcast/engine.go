@@ -316,12 +316,3 @@ func (e *Engine) runDecodeWorker() {
 		job.topic.post(func() { job.topic.onDecodeDone(job.sessID, job.objID, data, err) })
 	}
 }
-
-func joinContext(a, b context.Context) (context.Context, func()) {
-	joined, cancel := context.WithCancel(a)
-	stop := context.AfterFunc(b, cancel)
-	if b.Err() != nil {
-		cancel()
-	}
-	return joined, func() { stop(); cancel() }
-}

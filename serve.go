@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync"
 
+	"github.com/ethp2p/ethp2p/internal/ctxjoin"
 	"github.com/ethp2p/ethp2p/transport"
 )
 
@@ -50,30 +51,27 @@ func Serve(ctx context.Context, s *Stack, opts ServeOptions) error {
 		}()
 	}
 
-	serveCtx, cleanup := joinContext(ctx, s.ctx)
-	defer cleanup()
-
+	loopCtx, cancelLoop := context.WithCancel(ctx)
+	serveCtx, cleanup := ctxjoin.Join(loopCtx, s.ctx)
 	sem := make(chan struct{}, maxInFlight)
 	var wg sync.WaitGroup
-	defer wg.Wait()
+	defer func() {
+		cancelLoop()
+		wg.Wait()
+		cleanup()
+	}()
 
 	for {
 		select {
 		case sem <- struct{}{}:
 		case <-serveCtx.Done():
-			return s.opErr(ctx, serveCtx.Err())
+			return s.opErr(serveCtx, serveCtx.Err())
 		}
 		conn, err := s.ep.Accept(serveCtx)
 		if err != nil {
 			<-sem
-			if s.ctx.Err() != nil {
-				return ErrStackClosed
-			}
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			if errors.Is(err, transport.ErrClosed) {
-				return err
+			if serveCtx.Err() != nil || errors.Is(err, transport.ErrClosed) {
+				return s.opErr(serveCtx, err)
 			}
 			if opts.OnError != nil {
 				opts.OnError(err)
@@ -82,7 +80,7 @@ func Serve(ctx context.Context, s *Stack, opts ServeOptions) error {
 		}
 		wg.Go(func() {
 			defer func() { <-sem }()
-			if _, err := s.handshakeAndCommit(serveCtx, ctx, conn, protos, opts.Admit, enforceCap); err != nil {
+			if _, err := s.handshakeAndCommit(serveCtx, conn, protos, opts.Admit, enforceCap); err != nil {
 				if opts.OnError != nil && serveCtx.Err() == nil {
 					opts.OnError(err)
 				}

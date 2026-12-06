@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 
 	"github.com/ethp2p/ethp2p/identity"
+	"github.com/ethp2p/ethp2p/internal/ctxjoin"
 	"github.com/ethp2p/ethp2p/wire"
 	"github.com/quic-go/quic-go"
 )
@@ -277,15 +278,37 @@ func drainClosedBidi(raw *quic.Conn) {
 type libp2pConn Conn
 
 func (c *libp2pConn) AcceptStream(ctx context.Context) (*quic.Stream, error) {
-	accept := c.conn.AcceptStream
+	var (
+		s   *quic.Stream
+		err error
+	)
 	if c.dual.prefix != nil {
-		accept = c.dual.prefix.libStreams.pop
+		s, err = c.dual.prefix.libStreams.pop(ctx)
+	} else {
+		bound, cleanup := ctxjoin.Join(ctx, c.dual.libp2pCtx)
+		defer cleanup()
+		s, err = c.conn.AcceptStream(bound)
 	}
-	return viewStreamOp(ctx, c.dual.libp2pCtx, nil, resetBiClosing, accept)
+	if c.dual.libp2pCtx.Err() != nil {
+		if err == nil {
+			resetBi(s, wire.Closing)
+		}
+		return nil, context.Cause(c.dual.libp2pCtx)
+	}
+	return s, err
 }
 
 func (c *libp2pConn) OpenStreamSync(ctx context.Context) (*quic.Stream, error) {
-	return viewStreamOp(ctx, c.dual.libp2pCtx, nil, resetBiClosing, c.conn.OpenStreamSync)
+	bound, cleanup := ctxjoin.Join(ctx, c.dual.libp2pCtx)
+	defer cleanup()
+	s, err := c.conn.OpenStreamSync(bound)
+	if c.dual.libp2pCtx.Err() != nil {
+		if err == nil {
+			resetBi(s, wire.Closing)
+		}
+		return nil, context.Cause(c.dual.libp2pCtx)
+	}
+	return s, err
 }
 
 func (c *libp2pConn) CloseWithError(quic.ApplicationErrorCode, string) error {

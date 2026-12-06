@@ -15,6 +15,7 @@ import (
 
 	"github.com/ethp2p/ethp2p/enr"
 	"github.com/ethp2p/ethp2p/identity"
+	"github.com/ethp2p/ethp2p/internal/ctxjoin"
 	"github.com/ethp2p/ethp2p/transport"
 	"github.com/ethp2p/ethp2p/wire"
 	"github.com/quic-go/quic-go"
@@ -109,7 +110,7 @@ type Stack struct {
 	headerTimeout time.Duration
 
 	ctx    context.Context
-	cancel context.CancelFunc
+	cancel context.CancelCauseFunc
 	wg     sync.WaitGroup
 
 	localRecord atomic.Pointer[enr.Record]
@@ -152,7 +153,7 @@ func NewStack(ep *transport.Endpoint, cfg Config) (*Stack, error) {
 		}
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancelCause(context.Background())
 	s := &Stack{
 		ep:            ep,
 		helloTimeout:  cmp.Or(cfg.HelloTimeout, defaultHelloTimeout),
@@ -211,14 +212,14 @@ func (s *Stack) Accept(ctx context.Context, admit Admission) (PeerInfo, error) {
 	if err != nil {
 		return PeerInfo{}, err
 	}
-	acceptCtx, cleanup := joinContext(ctx, s.ctx)
+	acceptCtx, cleanup := ctxjoin.Join(ctx, s.ctx)
 	defer cleanup()
 
 	conn, err := s.ep.Accept(acceptCtx)
 	if err != nil {
-		return PeerInfo{}, s.opErr(ctx, err)
+		return PeerInfo{}, s.opErr(acceptCtx, err)
 	}
-	return s.handshakeAndCommit(acceptCtx, ctx, conn, protos, admit, true)
+	return s.handshakeAndCommit(acceptCtx, conn, protos, admit, true)
 }
 
 // Disconnect closes id's active connection if and only if its [ConnID] matches conn.
@@ -279,7 +280,7 @@ func (s *Stack) Close() error {
 		return nil
 	}
 	s.closed = true
-	s.cancel()
+	s.cancel(ErrStackClosed)
 
 	cause := wrapPeerCause(&transport.ConnClosedError{Code: wire.Closing})
 	conns := make([]*peerConn, 0, len(s.peers))
@@ -372,13 +373,4 @@ func autoSignRecord(key *identity.PrivKey, addr net.Addr) (*enr.Record, error) {
 		}
 	}
 	return enr.Sign(key, 1, entries...)
-}
-
-func joinContext(ctx, bound context.Context) (context.Context, func()) {
-	joined, cancel := context.WithCancelCause(ctx)
-	stop := context.AfterFunc(bound, func() { cancel(context.Cause(bound)) })
-	if bound.Err() != nil {
-		cancel(context.Cause(bound))
-	}
-	return joined, func() { stop(); cancel(nil) }
 }

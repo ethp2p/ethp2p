@@ -8,6 +8,7 @@ import (
 
 	"github.com/ethp2p/ethp2p/enr"
 	"github.com/ethp2p/ethp2p/identity"
+	"github.com/ethp2p/ethp2p/internal/ctxjoin"
 	"github.com/ethp2p/ethp2p/transport"
 	"github.com/ethp2p/ethp2p/wire"
 )
@@ -29,14 +30,17 @@ func (s *Stack) Dial(ctx context.Context, addr netip.AddrPort, expected identity
 	if err != nil {
 		return PeerInfo{}, err
 	}
-	dialCtx, cleanup := joinContext(ctx, s.ctx)
+	dialCtx, cleanup := ctxjoin.Join(ctx, s.ctx)
 	defer cleanup()
+	return s.dial(dialCtx, protos, addr, expected)
+}
 
-	conn, err := s.ep.Dial(dialCtx, net.UDPAddrFromAddrPort(addr), expected)
+func (s *Stack) dial(ctx context.Context, protos []wire.Protocol, addr netip.AddrPort, expected identity.PeerID) (PeerInfo, error) {
+	conn, err := s.ep.Dial(ctx, net.UDPAddrFromAddrPort(addr), expected)
 	if err != nil {
 		return PeerInfo{}, s.opErr(ctx, err)
 	}
-	return s.handshakeAndCommit(dialCtx, ctx, conn, protos, nil, true)
+	return s.handshakeAndCommit(ctx, conn, protos, nil, true)
 }
 
 // DialRecord dials rec with per-peer single-flight coalescing on s. If the peer
@@ -47,7 +51,8 @@ func DialRecord(ctx context.Context, s *Stack, rec *enr.Record) (PeerInfo, error
 	if s == nil || rec == nil {
 		return PeerInfo{}, errors.New("ethp2p: nil stack or record")
 	}
-	if _, err := s.activate(); err != nil {
+	protos, err := s.activate()
+	if err != nil {
 		return PeerInfo{}, err
 	}
 	id := rec.PeerID()
@@ -77,7 +82,7 @@ func DialRecord(ctx context.Context, s *Stack, rec *enr.Record) (PeerInfo, error
 		call = &dialCall{done: make(chan struct{}), cancel: cancelCall, waiters: 1}
 		s.inFlight[id] = call
 		s.wg.Go(func() {
-			call.info, call.err = s.dialAddrs(callCtx, addrs, id)
+			call.info, call.err = s.dialAddrs(callCtx, protos, addrs, id)
 			s.dialMu.Lock()
 			if s.inFlight[id] == call {
 				delete(s.inFlight, id)
@@ -110,10 +115,10 @@ func DialRecord(ctx context.Context, s *Stack, rec *enr.Record) (PeerInfo, error
 	}
 }
 
-func (s *Stack) dialAddrs(ctx context.Context, addrs []netip.AddrPort, expected identity.PeerID) (PeerInfo, error) {
+func (s *Stack) dialAddrs(ctx context.Context, protos []wire.Protocol, addrs []netip.AddrPort, expected identity.PeerID) (PeerInfo, error) {
 	var lastErr error
 	for _, addr := range addrs {
-		info, err := s.Dial(ctx, addr, expected)
+		info, err := s.dial(ctx, protos, addr, expected)
 		if err == nil {
 			return info, nil
 		}
