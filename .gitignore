@@ -21,4 +21,7 @@ ref/
 .claude/
 
 .rumdl_cache/
+.cache/
 .DS_Store
+
+.agents/

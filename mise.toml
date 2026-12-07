@@ -1,0 +1,93 @@
+# Dev tools are pinned here; Go itself comes from go.mod. Run `mise install`
+# once, then `mise tasks` lists the commands below.
+
+[tools]
+golangci-lint = "2.15.0"
+rumdl = "0.2.55"
+staticcheck = "2026.2.1"
+uv = "0.9.20"
+
+[tasks.build]
+description = "Build all three Go modules (root, compat/libp2p, sim)"
+run = [
+  "go build ./...",
+  "sh -c 'cd compat/libp2p && go build ./...'",
+  "sh -c 'cd sim && go build ./...'",
+]
+
+[tasks.vet]
+description = "Run go vet across all three Go modules"
+run = [
+  "go vet ./...",
+  "sh -c 'cd compat/libp2p && go vet ./...'",
+  "sh -c 'cd sim && go vet ./...'",
+]
+
+[tasks.test]
+description = "Run race-enabled tests across root, compat/libp2p, and sim"
+run = [
+  "go test -race -count=1 ./...",
+  "sh -c 'cd compat/libp2p && go test -race -count=1 ./...'",
+  "sh -c 'cd sim && go test -race -count=1 ./...'",
+]
+
+[tasks.test-core]
+description = "Run race-enabled tests in the root ethp2p module"
+run = "go test -race -count=1 ./..."
+
+[tasks.test-compat]
+description = "Run race-enabled stock go-libp2p interop tests"
+dir = "compat/libp2p"
+run = "go test -race -count=1 ./..."
+
+[tasks.test-simnet]
+description = "Run simnet tests in the sim module"
+dir = "sim"
+run = "go test -race -count=1 ./... -v"
+
+[tasks.specs]
+description = "Format specs with rumdl"
+run = "rumdl fmt specs/"
+
+[tasks.specs-check]
+description = "Lint specs with rumdl"
+run = "rumdl check specs/"
+
+[tasks.install-cli]
+description = "Install Python CLI"
+dir = "sim/cli"
+run = "uv sync"
+
+[tasks.topology]
+description = "Generate a topology"
+usage = '''
+arg "[n]" default="10"
+arg "[d]" default="4"
+arg "[seed]" default="42"
+arg "[out]" default="topology.json"
+'''
+run = 'uv run --project sim/cli simctl topology -n "${usage_n?}" -d "${usage_d?}" -s "${usage_seed?}" -o "${usage_out?}"'
+
+[tasks.shadow]
+description = "Run a Shadow simulation"
+usage = 'arg "[config]" default="config.yaml"'
+run = 'uv run --project sim/cli simctl run "${usage_config?}"'
+
+[tasks.build-simnode]
+description = "Build the simnode binary"
+dir = "sim"
+run = "go build -o cmd/shadow/shadow ./cmd/shadow"
+
+[tasks.init-config]
+description = "Generate default config"
+usage = 'arg "[out]" default="config.yaml"'
+run = 'uv run --project sim/cli simctl init -o "${usage_out?}"'
+
+[tasks.analyze]
+description = "Open analysis notebook"
+dir = "sim/analysis"
+run = "jupyter notebook broadcast-analysis.ipynb"
+
+[tasks.clean]
+description = "Clean generated files"
+run = "rm -rf runs/ topology.json config.yaml sim/cmd/shadow/shadow"
