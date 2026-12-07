@@ -1,10 +1,13 @@
 package transport
 
 import (
+	"bytes"
+	"crypto/ed25519"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
+	"errors"
 	"fmt"
 	"slices"
 
@@ -12,9 +15,11 @@ import (
 )
 
 const (
-	// AlpnEthp2p identifies the shared ethp2p transport protocol.
-	AlpnEthp2p = "ethp2p_0"
-	// AlpnLibp2p identifies the stock libp2p QUIC transport protocol.
+	// AlpnEthp2pPrefix negotiates dual/native ethp2p with 0x13 bidi prefix routing.
+	AlpnEthp2pPrefix = "ethp2p_0p"
+	// AlpnEthp2pDir negotiates dual/native ethp2p with direction-partitioned streams.
+	AlpnEthp2pDir = "ethp2p_0d"
+	// AlpnLibp2p negotiates plain stock go-libp2p only.
 	AlpnLibp2p = "libp2p"
 )
 
@@ -23,34 +28,19 @@ type signedKey struct {
 	Signature []byte
 }
 
-// handshaker owns one identity certificate and the TLS configuration shared
-// by all dials and accepts for that identity. It produces one handshake per
-// connection.
 type handshaker struct {
 	peerID identity.PeerID
 	config tls.Config
 }
 
-// remoteIdentitySlot is the per-connection rendezvous between the handshake
-// verify callback, which authenticates the remote key, and the dial or accept
-// path, which reads it back. The callback runs during the handshake and the
-// reader runs only after the handshake completes, so the write happens-before
-// the read without further synchronization.
-//
-// The slot holds the public key rather than a peer ID because the key is the
-// authenticated value and the peer ID is derived from it.
-//
-// The dial path owns its slot as a local variable. The accept path has nothing
-// local that spans both the TLS configuration and the accepted connection, so
-// it carries its slot on the connection context instead.
-type remoteIdentitySlot struct{ pubKey *identity.PubKey }
+type remoteIdentitySlot struct {
+	pubKey *identity.PubKey
+	peerID identity.PeerID
+	err    error
+}
 
 type remoteIdentityContextKey struct{}
 
-// newHandshaker configures TLS 1.3 for key, preferring ethp2p over libp2p.
-// InsecureSkipVerify turns off chain verification only: connConfig's
-// VerifyPeerCertificate does all checking. RequireAnyClientCert makes the
-// listener receive the dialer's certificate at all.
 func newHandshaker(key *identity.PrivKey) (*handshaker, error) {
 	cert, err := issueCertificate(key)
 	if err != nil {
@@ -63,107 +53,178 @@ func newHandshaker(key *identity.PrivKey) (*handshaker, error) {
 			InsecureSkipVerify:     true,
 			ClientAuth:             tls.RequireAnyClientCert,
 			Certificates:           []tls.Certificate{*cert},
-			NextProtos:             []string{AlpnEthp2p, AlpnLibp2p},
 			SessionTicketsDisabled: true,
 		},
 	}, nil
 }
 
-// serverConfig returns the listener configuration whose top-level ALPN is
-// libp2p. GetConfigForClient replaces it with the full preference order, so the
-// listener accepts both ethp2p_0 and libp2p, and hands the per-connection
-// identity slot installed by ConnContext to the verify callback.
-func (h *handshaker) serverConfig() *tls.Config {
+func selectALPN(serverProtos, clientProtos []string) string {
+	for _, s := range serverProtos {
+		if slices.Contains(clientProtos, s) {
+			return s
+		}
+	}
+	return ""
+}
+
+func (h *handshaker) serverConfig(alpnFunc func() []string, kex KeyExchange) *tls.Config {
 	return &tls.Config{
-		NextProtos: []string{AlpnLibp2p},
+		NextProtos: alpnFunc(),
 		GetConfigForClient: func(info *tls.ClientHelloInfo) (*tls.Config, error) {
 			slot := info.Context().Value(remoteIdentityContextKey{}).(*remoteIdentitySlot)
-			return h.connConfig(slot, ""), nil
+			protos := alpnFunc()
+			alpn := selectALPN(protos, info.SupportedProtos)
+			cfg := h.connConfig(slot, "", protos, alpn == AlpnLibp2p)
+			if _, native := profileFromALPN(alpn); native {
+				kex.configureTLS(cfg, false)
+			}
+			return cfg, nil
 		},
 	}
 }
 
-// connConfig returns a single-connection TLS config whose verify callback
-// authenticates the presented certificate, pins it to expect when nonempty, and
-// records the identity into slot.
-//
-// It is the security boundary for inbound and outbound handshakes: the peer
-// identity is trustworthy because this callback rejected the connection
-// otherwise, and it is authenticated here exactly once per connection.
-// Build one per dial and per accept: the callback closes over slot and expect,
-// so a shared config would mix identities and pins.
-func (h *handshaker) connConfig(slot *remoteIdentitySlot, expect identity.PeerID) *tls.Config {
-	config := h.config.Clone()
-	config.VerifyPeerCertificate = func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
-		chain, err := parseChain(rawCerts)
-		if err != nil {
-			return err
+// configureTLS sets policy on a per-connection config that can negotiate native
+// ethp2p. A mixed client has to send its key shares before it knows the ALPN.
+func (k KeyExchange) configureTLS(cfg *tls.Config, mixed bool) {
+	switch k {
+	case KEXDefault:
+		return
+	case KEXClassicalX25519:
+		cfg.CurvePreferences = []tls.CurveID{tls.X25519}
+	case KEXHybridX25519MLKEM:
+		cfg.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768, tls.X25519}
+	case KEXRequireHybrid:
+		if !mixed {
+			cfg.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768}
+		} else {
+			cfg.CurvePreferences = mixedHybridCurves(cfg.CurvePreferences)
 		}
-		key, err := authenticate(chain)
-		if err != nil {
-			return err
+		verify := cfg.VerifyConnection
+		cfg.VerifyConnection = func(state tls.ConnectionState) error {
+			if _, native := profileFromALPN(state.NegotiatedProtocol); native && state.CurveID != tls.X25519MLKEM768 {
+				return fmt.Errorf("X25519MLKEM768 required for %s, negotiated %s", state.NegotiatedProtocol, state.CurveID)
+			}
+			if verify != nil {
+				return verify(state)
+			}
+			return nil
 		}
-		if actual := key.PeerID(); expect != "" && expect != actual {
-			return fmt.Errorf("peer ID mismatch: expected %x, actual %x", []byte(expect), []byte(actual))
-		}
-		slot.pubKey = key
-		return nil
+	default:
+		panic("transport: unknown key exchange policy")
 	}
-	return config
 }
 
-// authenticate verifies the single self-signed certificate required by
-// the libp2p TLS spec and returns its authenticated identity key.
-func authenticate(chain []*x509.Certificate) (*identity.PubKey, error) {
-	if len(chain) != 1 {
-		return nil, errCertChain
+func mixedHybridCurves(curves []tls.CurveID) []tls.CurveID {
+	if len(curves) == 0 {
+		// Keep Go 1.27's default groups available for plain libp2p, even
+		// when GODEBUG disables TLS's default hybrid offer.
+		return []tls.CurveID{
+			tls.X25519MLKEM768, tls.SecP256r1MLKEM768, tls.SecP384r1MLKEM1024,
+			tls.X25519, tls.CurveP256, tls.CurveP384, tls.CurveP521,
+		}
 	}
-	cert := chain[0]
-	i := slices.IndexFunc(cert.Extensions, func(ext pkix.Extension) bool {
+	if slices.Contains(curves, tls.X25519MLKEM768) {
+		return curves
+	}
+	return append(slices.Clone(curves), tls.X25519MLKEM768)
+}
+
+func (h *handshaker) connConfig(slot *remoteIdentitySlot, expect identity.PeerID, protos []string, allowAnyLibp2p bool) *tls.Config {
+	cfg := h.config.Clone()
+	cfg.NextProtos = slices.Clone(protos)
+	cfg.VerifyPeerCertificate = func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+		key, peerID, err := authenticateCert(rawCerts, allowAnyLibp2p)
+		if err != nil {
+			return err
+		}
+		if expect != "" && peerID != expect {
+			return fmt.Errorf("peer ID mismatch: expected %x, actual %x", []byte(expect), []byte(peerID))
+		}
+		slot.pubKey = key
+		slot.peerID = peerID
+		return nil
+	}
+	return cfg
+}
+
+// libp2pDialConfig clones tlsConf for an outbound libp2p dial, advertising protos
+// while running tlsConf's existing verifier and populating slot for ethp2p upgrades.
+// Slot errors are checked only when an ethp2p ALPN is negotiated so legacy peers
+// using non-secp256k1 keys remain dialable over AlpnLibp2p.
+func libp2pDialConfig(tlsConf *tls.Config, slot *remoteIdentitySlot, protos []string) *tls.Config {
+	cfg := tlsConf.Clone()
+	cfg.SessionTicketsDisabled = true
+	cfg.NextProtos = slices.Clone(protos)
+	origVerify := cfg.VerifyPeerCertificate
+	cfg.VerifyPeerCertificate = func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error {
+		if origVerify != nil {
+			if err := origVerify(rawCerts, verifiedChains); err != nil {
+				return err
+			}
+		}
+		slot.pubKey, slot.peerID, slot.err = authenticateCert(rawCerts, false)
+		return nil
+	}
+	return cfg
+}
+
+var ed25519ProtoPrefix = []byte{0x08, 0x01, 0x12, 0x20}
+
+func authenticateCert(rawCerts [][]byte, allowAnyLibp2p bool) (*identity.PubKey, identity.PeerID, error) {
+	if len(rawCerts) != 1 {
+		return nil, "", errCertChain
+	}
+	cert, err := x509.ParseCertificate(rawCerts[0])
+	if err != nil {
+		return nil, "", err
+	}
+	idx := slices.IndexFunc(cert.Extensions, func(ext pkix.Extension) bool {
 		return ext.Id.Equal(certLibp2pPubkeyExt)
 	})
-	if i < 0 {
-		return nil, errNoKeyExtension
+	if idx < 0 {
+		return nil, "", errNoKeyExtension
 	}
-	keyExt := cert.Extensions[i]
-	// The standard library rejects unhandled critical extensions; the identity
-	// extension is handled here, so verify a copy without it in that list.
+	keyExt := cert.Extensions[idx]
+
 	verifying := *cert
-	verifying.UnhandledCriticalExtensions = slices.DeleteFunc(slices.Clone(cert.UnhandledCriticalExtensions), func(oid asn1.ObjectIdentifier) bool {
-		return oid.Equal(keyExt.Id)
-	})
+	verifying.UnhandledCriticalExtensions = slices.DeleteFunc(
+		slices.Clone(cert.UnhandledCriticalExtensions),
+		func(oid asn1.ObjectIdentifier) bool { return oid.Equal(keyExt.Id) },
+	)
 	pool := x509.NewCertPool()
 	pool.AddCert(cert)
 	if _, err := verifying.Verify(x509.VerifyOptions{Roots: pool}); err != nil {
-		return nil, fmt.Errorf("certificate verification failed: %w", err)
+		return nil, "", fmt.Errorf("certificate verification failed: %w", err)
 	}
 	var binding signedKey
 	if _, err := asn1.Unmarshal(keyExt.Value, &binding); err != nil {
-		return nil, fmt.Errorf("unmarshalling signed certificate failed: %w", err)
+		return nil, "", fmt.Errorf("unmarshal signed key: %w", err)
 	}
-	key, err := identity.UnmarshalPubKey(binding.PubKey)
-	if err != nil {
-		return nil, fmt.Errorf("unmarshalling public key failed: %w", err)
-	}
-	// The signer signed the PKIX DER re-encoding of the key, not the raw bytes.
 	certKey, err := x509.MarshalPKIXPublicKey(cert.PublicKey)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	if !key.Verify(append([]byte(certLibp2pPubkeyDst), certKey...), binding.Signature) {
-		return nil, errInvalidSig
-	}
-	return key, nil
-}
-
-func parseChain(rawCerts [][]byte) ([]*x509.Certificate, error) {
-	chain := make([]*x509.Certificate, len(rawCerts))
-	for i, raw := range rawCerts {
-		cert, err := x509.ParseCertificate(raw)
-		if err != nil {
-			return nil, err
+	msg := append([]byte(certLibp2pPubkeyDst), certKey...)
+	key, err := identity.UnmarshalPubKey(binding.PubKey)
+	if err == nil {
+		if !key.Verify(msg, binding.Signature) {
+			return nil, "", errInvalidSig
 		}
-		chain[i] = cert
+		return key, key.PeerID(), nil
 	}
-	return chain, nil
+	if !allowAnyLibp2p || !errors.Is(err, identity.ErrUnsupportedKey) {
+		return nil, "", fmt.Errorf("unmarshal identity key: %w", err)
+	}
+	// Stock go-libp2p plain AlpnLibp2p peer with a non-secp256k1 identity.
+	if rawKey, ok := bytes.CutPrefix(binding.PubKey, ed25519ProtoPrefix); ok && len(rawKey) == ed25519.PublicKeySize {
+		edPub := ed25519.PublicKey(rawKey)
+		if !ed25519.Verify(edPub, msg, binding.Signature) {
+			return nil, "", errInvalidSig
+		}
+		pid := make([]byte, 0, 2+len(binding.PubKey))
+		pid = append(pid, 0x00, byte(len(binding.PubKey)))
+		pid = append(pid, binding.PubKey...)
+		return nil, identity.PeerID(pid), nil
+	}
+	return nil, "", fmt.Errorf("unmarshal identity key: %w", err)
 }
