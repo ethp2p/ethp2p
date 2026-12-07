@@ -1,5 +1,6 @@
-// Package identity implements the secp256k1 node identity keys shared by the
-// transport handshake and Ethereum Node Records.
+// Package identity defines node identity signing and verification. It
+// implements the secp256k1 keys shared by the transport handshake and Ethereum
+// Node Records.
 //
 // Two signature schemes use the same key. Sign and Verify hash a message with
 // SHA-256 and use DER signatures, as the libp2p TLS handshake requires.
@@ -15,6 +16,7 @@ import (
 
 	"github.com/decred/dcrd/dcrec/secp256k1/v4"
 	decrecdsa "github.com/decred/dcrd/dcrec/secp256k1/v4/ecdsa"
+	"golang.org/x/crypto/sha3"
 	"google.golang.org/protobuf/encoding/protowire"
 )
 
@@ -22,6 +24,28 @@ import (
 // We purposefully don't use libp2p.PeerID to avoid the dependency.
 // The type is simple enough to handle manually.
 type PeerID string
+
+// Scheme identifies a node identity signature scheme.
+type Scheme uint8
+
+// SchemeSecp256k1 identifies the secp256k1 identity scheme.
+const SchemeSecp256k1 Scheme = 1
+
+// Verifier identifies a peer and verifies signatures made by its identity key.
+type Verifier interface {
+	Scheme() Scheme
+	PeerID() PeerID
+	Commitment() [32]byte
+	Marshal() []byte
+	Verify(message, signature []byte) bool
+}
+
+// Signer signs messages with a node identity key.
+type Signer interface {
+	Scheme() Scheme
+	Public() Verifier
+	Sign(message []byte) []byte
+}
 
 // secp256k1KeyType is the libp2p crypto.proto enum value for secp256k1.
 const secp256k1KeyType = 2
@@ -66,6 +90,16 @@ func (k *PrivKey) Bytes() []byte { return k.key.Serialize() }
 
 // Public returns the public key for k.
 func (k *PrivKey) Public() *PubKey { return &PubKey{key: k.key.PubKey()} }
+
+// Scheme returns [SchemeSecp256k1].
+func (k *PrivKey) Scheme() Scheme { return SchemeSecp256k1 }
+
+// Signer returns an algorithm-independent signer backed by k.
+func (k *PrivKey) Signer() Signer { return secp256k1Signer{k} }
+
+type secp256k1Signer struct{ *PrivKey }
+
+func (s secp256k1Signer) Public() Verifier { return s.PrivKey.Public() }
 
 // Sign returns a DER signature over the SHA-256 hash of message.
 func (k *PrivKey) Sign(message []byte) []byte {
@@ -122,12 +156,42 @@ func UnmarshalPubKey(wire []byte) (*PubKey, error) {
 	return ParsePubKey(keyData)
 }
 
+// UnmarshalVerifier parses a public identity key as encoded by [Verifier.Marshal].
+func UnmarshalVerifier(wire []byte) (Verifier, error) {
+	key, err := UnmarshalPubKey(wire)
+	if err != nil {
+		return nil, err
+	}
+	return key, nil
+}
+
 // Bytes returns the 33-byte compressed SEC1 encoding of k.
 func (k *PubKey) Bytes() []byte { return k.key.SerializeCompressed() }
 
+// Scheme returns [SchemeSecp256k1].
+func (k *PubKey) Scheme() Scheme { return SchemeSecp256k1 }
+
+// Commitment returns the Keccak-256 hash of the scheme byte followed by the
+// compressed public key.
+func (k *PubKey) Commitment() [32]byte {
+	h := sha3.NewLegacyKeccak256()
+	h.Write([]byte{byte(k.Scheme())})
+	h.Write(k.Bytes())
+	var out [32]byte
+	h.Sum(out[:0])
+	return out
+}
+
 // PeerID returns the inline identity-multihash peer ID of k.
-func (k *PubKey) PeerID() PeerID {
-	raw := k.Marshal()
+func (k *PubKey) PeerID() PeerID { return inlinePeerID(k.Marshal()) }
+
+// PeerIDFromCommitment returns an identity multihash of the scheme byte
+// followed by the commitment. [PubKey.PeerID] retains its libp2p encoding.
+func PeerIDFromCommitment(scheme Scheme, comm [32]byte) PeerID {
+	return inlinePeerID(append([]byte{byte(scheme)}, comm[:]...))
+}
+
+func inlinePeerID(raw []byte) PeerID {
 	id := []byte{0} // identity multihash code
 	id = protowire.AppendVarint(id, uint64(len(raw)))
 	return PeerID(append(id, raw...))

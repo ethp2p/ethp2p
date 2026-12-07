@@ -3,6 +3,7 @@ package identity
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"testing"
 
@@ -17,6 +18,51 @@ func testKey(t *testing.T) *PrivKey {
 		t.Fatal(err)
 	}
 	return key
+}
+
+func TestSignerVerifierCommitment(t *testing.T) {
+	secret := make([]byte, 32)
+	secret[31] = 1
+	key, err := ParsePrivKey(secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer := key.Signer()
+	pub := signer.Public()
+	decoded, err := UnmarshalVerifier(pub.Marshal())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, scheme := range []Scheme{key.Scheme(), signer.Scheme(), pub.Scheme(), decoded.Scheme()} {
+		if scheme != SchemeSecp256k1 {
+			t.Fatalf("scheme = %d, want secp256k1", scheme)
+		}
+	}
+	// Keccak-256 of 0x01 followed by the compressed secp256k1 generator.
+	const want = "629ff94cc81cefb42963e6c59088d741bf98d74febcee7584967c4fe841b6e0c"
+	commitment := pub.Commitment()
+	if hex.EncodeToString(commitment[:]) != want || decoded.Commitment() != commitment {
+		t.Fatalf("commitment = %x, decoded = %x, want %s", commitment, decoded.Commitment(), want)
+	}
+	pinned := PeerIDFromCommitment(pub.Scheme(), commitment)
+	wantID := PeerID(append([]byte{0, 33, 1}, commitment[:]...))
+	if pinned != wantID || pinned == pub.PeerID() || pinned == PeerIDFromCommitment(2, commitment) {
+		t.Fatalf("unexpected commitment peer ID %x", pinned)
+	}
+	if decoded.PeerID() != key.Public().PeerID() {
+		t.Fatal("verifier changed the libp2p peer ID")
+	}
+	msg := []byte("identity verifier")
+	sig := signer.Sign(msg)
+	if !decoded.Verify(msg, sig) || decoded.Verify([]byte("tampered"), sig) {
+		t.Fatal("verifier did not distinguish valid and tampered messages")
+	}
+	if _, err := UnmarshalVerifier([]byte{8, 1, 18, 1, 1}); !errors.Is(err, ErrUnsupportedKey) {
+		t.Fatalf("unknown verifier scheme: %v", err)
+	}
+	if _, err := UnmarshalVerifier([]byte{0xff}); err == nil {
+		t.Fatal("accepted malformed verifier")
+	}
 }
 
 func TestParsePrivKeyRoundTripsAndRejectsNonCanonicalScalars(t *testing.T) {

@@ -27,7 +27,7 @@ type rlpItem struct {
 }
 
 // decodeRLP recurses once per list level, so nesting depth is bounded by
-// the input length; Decode caps records at maxRecordSize bytes.
+// the input length; Decode caps records at MaxRecordSize bytes.
 func decodeRLP(input []byte) (rlpItem, []byte, error) {
 	if len(input) == 0 {
 		return rlpItem{}, nil, errors.New("truncated RLP item")
@@ -124,7 +124,7 @@ func decodeLongLength(input []byte, lengthBytes int) (int, int, error) {
 
 // decodeUint decodes item as a canonical RLP integer. A value wider than T is
 // an error, so callers need no range check of their own.
-func decodeUint[T unsigned](item rlpItem) (T, error) {
+func (item rlpItem) decodeUint[T unsigned]() (T, error) {
 	if item.kind != rlpString {
 		return 0, errors.New("RLP integer is not a string")
 	}
