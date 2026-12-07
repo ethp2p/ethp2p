@@ -128,12 +128,11 @@ func logMessageStats(scenario *sim.Scenario, drv *sim.ShadowDriver, node sim.Nod
 	}
 	if drv != nil {
 		if obs := drv.Observer(); obs != nil {
-			snap := obs.Reset()
+			snap := obs.ResetMessage(messageID)
 			args = append(args,
 				"accepted", snap.Chunks.Accepted,
 				"redundant", snap.Chunks.Redundant,
-				"decoding", snap.Chunks.Decoding,
-				"surplus", snap.Chunks.Surplus,
+				"invalid", snap.Chunks.Invalid,
 			)
 		}
 	}

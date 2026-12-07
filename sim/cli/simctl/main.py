@@ -24,7 +24,7 @@ from simctl.topology import generate_random_topology, generate_ring_topology
 
 @click.group()
 def cli() -> None:
-    """Simulation control CLI for eth-ec-broadcast."""
+    """Simulation control CLI for ethp2p."""
     pass
 
 

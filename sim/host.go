@@ -4,15 +4,19 @@
 package sim
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"math/rand/v2"
 	"net"
 	"net/netip"
+	"strings"
 
+	"github.com/ethp2p/ethp2p/broadcast"
 	"github.com/ethp2p/ethp2p/enr"
 	"github.com/ethp2p/ethp2p/identity"
-	"github.com/ethp2p/ethp2p/transport"
 )
 
 // nodeRecord derives the simulation identity and advertises its bound endpoint.
@@ -26,6 +30,7 @@ func nodeRecord(nodeNum int, addr net.Addr) (*enr.Record, error) {
 	if err != nil {
 		return nil, err
 	}
+	endpoint = netip.AddrPortFrom(endpoint.Addr().Unmap(), endpoint.Port())
 	return enr.Sign(key, 1, enr.EndpointEntries(endpoint)...)
 }
 
@@ -47,20 +52,34 @@ func nodeIdentity(nodeNum int) (*identity.PrivKey, identity.PeerID, error) {
 	return key, key.Public().PeerID(), nil
 }
 
-// newNodeEndpoint builds the shared QUIC endpoint for a simulation node over the
-// packet connection supplied by the driver. The config disables path MTU
-// discovery, which Shadow requires, and raises the stream limits for large
-// topologies.
-//
-// The caller owns the packet connection and the endpoint's shutdown.
-func newNodeEndpoint(nodeNum int, packetConn net.PacketConn) (*transport.Endpoint, error) {
-	key, _, err := nodeIdentity(nodeNum)
-	if err != nil {
-		return nil, err
+// objectIDFromMessageID maps a simulation message ID (such as "msg-0") to a
+// 32-byte broadcast.ObjectID. Printable ASCII IDs up to 32 bytes are stored
+// verbatim (zero-padded) so independent Shadow processes recover the original
+// message ID without shared state; longer IDs fall back to SHA-256.
+func objectIDFromMessageID(messageID string) broadcast.ObjectID {
+	var id broadcast.ObjectID
+	if len(messageID) <= len(id) && !strings.ContainsRune(messageID, 0) {
+		copy(id[:], messageID)
+		return id
 	}
-	endpoint, err := transport.NewEndpoint(key, packetConn, transport.Shadow())
-	if err != nil {
-		return nil, fmt.Errorf("create endpoint: %w", err)
+	return sha256.Sum256([]byte(messageID))
+}
+
+// messageIDFromObjectID recovers the simulation message ID from a
+// broadcast.ObjectID, falling back to hex encoding for binary IDs.
+func messageIDFromObjectID(id broadcast.ObjectID) string {
+	trimmed := bytes.TrimRight(id[:], "\x00")
+	if len(trimmed) > 0 && isPrintableASCII(trimmed) {
+		return string(trimmed)
 	}
-	return endpoint, nil
+	return hex.EncodeToString(id[:])
+}
+
+func isPrintableASCII(b []byte) bool {
+	for _, c := range b {
+		if c < 0x20 || c > 0x7e {
+			return false
+		}
+	}
+	return true
 }

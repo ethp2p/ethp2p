@@ -1,3 +1,3 @@
-"""simctl - Simulation control CLI for eth-ec-broadcast."""
+"""simctl - Simulation control CLI for ethp2p."""
 
 __version__ = "0.1.0"

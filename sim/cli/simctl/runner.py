@@ -59,29 +59,29 @@ def get_run_dir(config: Config, base_dir: Path, mode: str) -> Path:
 def build_simnode(output_path: Path) -> None:
     """Build the shadow node Go binary."""
     sim_dir = Path(__file__).parent.parent.parent.resolve()
-    simnode_src = sim_dir / "cmd" / "shadow"
     cmd = [
         "go",
         "build",
         "-buildvcs=false",
         "-o",
         str(output_path.resolve()),
-        str(simnode_src),
+        "./cmd/shadow",
     ]
-    subprocess.run(cmd, check=True)
+    subprocess.run(cmd, check=True, cwd=sim_dir)
 
 
 def build_simnet_test(output_path: Path) -> None:
     """Compile the simnet test binary."""
+    sim_dir = get_ethp2p_root() / "sim"
     cmd = [
         "go",
         "test",
         "-c",
         "-o",
         str(output_path.resolve()),
-        "./sim/cmd/simnet",
+        "./cmd/simnet",
     ]
-    subprocess.run(cmd, check=True, cwd=get_ethp2p_root())
+    subprocess.run(cmd, check=True, cwd=sim_dir)
 
 
 def write_resolved_config(

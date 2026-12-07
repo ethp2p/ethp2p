@@ -1,3 +1,6 @@
+name: smoke-4n-100kb
+description: "4-node, 100 KB smoke comparison across RS, Whole, and gossipsub"
+
 simulation:
   driver: shadow
   log_level: info
@@ -6,6 +9,10 @@ strategies:
   - name: RS
     data_shards: 16
     parity_shards: 16
+    relay_mode: VerifiedCutThrough
+
+  - name: Whole
+    relay_mode: AfterValidation
 
   - name: gossipsub
 
@@ -13,7 +20,7 @@ workload:
   num_messages: 1
   message_size: 100000
   publish_wait_seconds: 5.0
-  stop_time_minutes: 30.0
+  stop_time_minutes: 5.0
 
 topology:
   generate:

@@ -65,7 +65,7 @@ func (s *SimnetDriver) init() {
 func (s *SimnetDriver) NewNode(nodeNum int, logger *slog.Logger) (Node, error) {
 	s.init()
 	// simnet indexes endpoints by raw IP bytes. Match the canonical IPv4 form
-	// produced when Connect decodes an ENR endpoint.
+	// produced when Dial decodes an ENR endpoint.
 	ip := simnet.IntToPublicIPv4(nodeNum).To4()
 	ns := s.nodeSpecs[nodeNum]
 	ls := simnet.NodeBiDiLinkSettings{

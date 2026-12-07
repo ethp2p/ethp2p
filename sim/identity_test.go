@@ -17,7 +17,7 @@ func TestBuildTraceHeaderOptionsPeerIDs(t *testing.T) {
 		Edges: []EdgeSpec{{Source: 0, Target: 1, LatencyMs: 50}},
 	}
 
-	for _, strategy := range []string{"gossipsub", "RS"} {
+	for _, strategy := range []string{"gossipsub", "RS", "Whole"} {
 		t.Run(strategy, func(t *testing.T) {
 			rc := &RunConfig{Strategy: Strategy{Name: strategy}}
 			opts, err := rc.BuildTraceHeaderOptions(topo)

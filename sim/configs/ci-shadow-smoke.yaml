@@ -1,9 +1,6 @@
-# Minimal Shadow smoke config: 4 nodes, one RS message.
-# Derived from 4n-100kb-rs-rlnc-gossipsub.yaml, trimmed for CI:
-# a single strategy (RS) and a 5-minute simulated stop time. The node's
-# virtual timeline needs ~2.5 min (10s start + 2min pre-publish wait +
-# delivery), so 5 min bounds a failed-delivery run without cutting off
-# a successful one.
+# Minimal Shadow smoke config for CI: 4 nodes, one RS message, and a 5-minute
+# simulated stop time (enough for startup, pre-publish warmup, and delivery
+# without hanging on failure).
 simulation:
   driver: shadow
   log_level: info
