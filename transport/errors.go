@@ -9,55 +9,55 @@ import (
 )
 
 var (
-	// ErrDialLegacyPeer reports that [Ethp2pTransport.Dial] authenticated the
-	// peer but negotiated libp2p instead of ethp2p_0.
-	ErrDialLegacyPeer = errors.New("peer dialed by ethp2p is legacy")
-	// ErrViewClosed matches any ViewClosedError regardless of its code or origin.
-	ErrViewClosed = errors.New("connection view closed")
+	// ErrBidiDisabled reports that ethp2p bidirectional streams are disabled
+	// on a [ProfileDirection] connection.
+	ErrBidiDisabled = errors.New("bidirectional streams disabled in direction profile")
+	// ErrDialLegacyPeer reports that [Endpoint.Dial] negotiated [AlpnLibp2p]
+	// instead of an ethp2p profile.
+	ErrDialLegacyPeer = errors.New("peer negotiated legacy libp2p ALPN")
+	// ErrConnClosed matches any [*ConnClosedError] regardless of code or origin.
+	ErrConnClosed = errors.New("ethp2p connection closed")
+	// ErrClosed reports an operation on a closed [Endpoint] or [Libp2pListener].
+	ErrClosed = errors.New("endpoint closed")
 
-	// ErrClosed reports an operation on a closed Endpoint or an Accept
-	// on a detached libp2p listener.
-	ErrClosed           = errors.New("endpoint closed")
 	errAlreadyListening = errors.New("already listening")
-	errNotWired         = errors.New("transport: Start before both views are wired")
 	errAlreadyStarted   = errors.New("transport: Start called twice")
-	errNoKeyExtension   = errors.New("expected certificate to contain the key extension")
-	errCertChain        = errors.New("expected one certificate in the chain")
+	errNoKeyExtension   = errors.New("certificate missing libp2p key extension")
+	errCertChain        = errors.New("expected exactly one certificate in chain")
 	errNilPacketConn    = errors.New("nil PacketConn")
 	errNilKey           = errors.New("nil identity key")
-	errInvalidSig       = errors.New("signature invalid")
+	errNilTLSConfig     = errors.New("nil TLS config")
+	errInvalidSig       = errors.New("invalid certificate key signature")
 )
 
 const (
-	// A libp2p-last normal release is Unspecified to an ethp2p receiver
-	// still awaiting GoAway. Generic failures stay outside the stack namespace.
 	appNoError quic.ApplicationErrorCode = 0
 	appFailure quic.ApplicationErrorCode = 1
 )
 
-// ViewClosedError is the closure cause of an ethp2p view: a local CloseWithCode,
-// or, with Remote set, a peer that closed the connection with a stack code.
-type ViewClosedError struct {
+// ConnClosedError is the closure cause of an ethp2p connection: either a local
+// [Conn.CloseWithCode] or, when Remote is true, a peer close carrying a defined
+// stack [wire.Code].
+type ConnClosedError struct {
 	Code   wire.Code
 	Remote bool
 }
 
-func (e *ViewClosedError) Error() string {
+func (e *ConnClosedError) Error() string {
 	if e.Remote {
-		return fmt.Sprintf("peer closed ethp2p view: %s", e.Code)
+		return fmt.Sprintf("peer closed ethp2p connection: %s", e.Code)
 	}
-	return fmt.Sprintf("closed ethp2p view: %s", e.Code)
+	return fmt.Sprintf("closed ethp2p connection: %s", e.Code)
 }
 
-// Is matches ErrViewClosed independently of the code and origin.
-func (e *ViewClosedError) Is(target error) bool { return target == ErrViewClosed }
+// Is matches [ErrConnClosed] regardless of code or origin.
+func (e *ConnClosedError) Is(target error) bool { return target == ErrConnClosed }
 
-// ethp2pError maps a remote connection close carrying a defined even stack
-// code to a ViewClosedError; a local close's ViewClosedError is kept. An even
-// code ParseCode does not round-trip is not a stack code: ParseCode's
-// Unspecified fallback would misreport it as a view closure.
-func ethp2pError(err error) error {
-	if _, ok := errors.AsType[*ViewClosedError](err); ok {
+// ConnError maps a remote QUIC application close carrying a defined even stack
+// code to [*ConnClosedError]. Existing [*ConnClosedError] values are returned
+// unchanged; odd, unknown, local, and non-application errors pass through.
+func ConnError(err error) error {
+	if _, ok := errors.AsType[*ConnClosedError](err); ok {
 		return err
 	}
 	app, ok := errors.AsType[*quic.ApplicationError](err)
@@ -69,18 +69,15 @@ func ethp2pError(err error) error {
 	if code.Wire() != raw {
 		return err
 	}
-	return &ViewClosedError{Code: code, Remote: true}
+	return &ConnClosedError{Code: code, Remote: true}
 }
 
-// ConnectionClosed reports whether a stream operation failed because the whole
-// QUIC connection ended: an application or transport close, a stateless reset,
-// or an idle timeout. quic-go returns these from blocked stream calls before
-// [Conn.Done] is necessarily closed, so callers cannot use Done to tell a
-// connection end from a stream-level failure.
+// ConnectionClosed reports whether err indicates the underlying QUIC connection
+// terminated (application close, transport error, stateless reset, or idle timeout).
 func ConnectionClosed(err error) bool {
 	_, app := errors.AsType[*quic.ApplicationError](err)
-	_, transport := errors.AsType[*quic.TransportError](err)
+	_, tr := errors.AsType[*quic.TransportError](err)
 	_, reset := errors.AsType[*quic.StatelessResetError](err)
 	_, idle := errors.AsType[*quic.IdleTimeoutError](err)
-	return app || transport || reset || idle
+	return app || tr || reset || idle
 }

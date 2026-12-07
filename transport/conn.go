@@ -2,337 +2,256 @@ package transport
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
-	"log/slog"
+	"net"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/ethp2p/ethp2p/identity"
 	"github.com/ethp2p/ethp2p/wire"
-	"github.com/libp2p/go-libp2p/p2p/transport/quicreuse"
 	"github.com/quic-go/quic-go"
 )
 
-// Conn is the ethp2p view of an authenticated QUIC connection. A Conn can be
-// used concurrently by multiple goroutines.
-//
-// Accept and Dial return a Conn once TLS has authenticated the peer.
+// defaultMaxDatagramSize fits safely inside RFC 9000's 1200-byte minimum QUIC
+// packet (1200 - 25B max short header - 16B AEAD tag - 3B DATAGRAM frame header).
+const defaultMaxDatagramSize = 1152
+
+// Conn is the native ethp2p view of an authenticated QUIC connection.
 type Conn struct {
-	outbound bool
-	conn     *quic.Conn
-	biSem    chan struct{}
-	// Each view's context ends when that view closes or the connection does;
-	// pending operations on the view wait on it.
-	libp2pCtx    context.Context
-	cancelLibp2p context.CancelCauseFunc
-	ethp2pCtx    context.Context
-	cancelEthp2p context.CancelCauseFunc
-	// wg owns this connection's dispatcher and classification goroutines.
-	// Starts require a tracked parent: the accept loop or a Dial reservation.
-	wg *sync.WaitGroup
-
-	// Delivery queues for incoming streams. ethp2p streams wait unread, each
-	// holding its stream credit, so the peer's stream limit bounds the queue.
-	libp2pStreams *streamQueue[*quic.Stream]
-	ethp2pBidi    *streamQueue[*quic.Stream]
-	ethp2pUni     *streamQueue[*quic.ReceiveStream]
-	// closed is a bitfield of released views. The raw connection closes once
-	// both are released, so closing one view never kills the other.
-	closed atomic.Uint32
-
-	remote identity.PeerID
-	// endpoint is the Endpoint's lifetime. CloseCode reports Closing
-	// while it is done, distinguishing endpoint shutdown from other closures.
-	endpoint context.Context
-
-	classifyTimeout time.Duration
+	outbound    bool
+	profile     Profile
+	conn        *quic.Conn
+	ep          *Endpoint
+	ctx         context.Context
+	cancel      context.CancelCauseFunc
+	closeOnce   sync.Once
+	closeErr    error
+	dual        *dualView
+	remote      identity.PeerID
+	maxDatagram atomic.Int32
 }
 
-// RemotePeerID returns the identity authenticated for the remote endpoint.
-func (c *Conn) RemotePeerID() identity.PeerID { return c.remote }
+// RemotePeer returns the authenticated remote peer ID.
+func (c *Conn) RemotePeer() identity.PeerID { return c.remote }
 
-// Outbound reports whether this endpoint dialed the connection.
+// Outbound reports whether this endpoint initiated the QUIC connection.
 func (c *Conn) Outbound() bool { return c.outbound }
 
-// OpenStream opens a bidirectional stream, waiting for stream credit until ctx
-// or the view ends. The caller writes the stream header.
-func (c *Conn) OpenStream(ctx context.Context) (*quic.Stream, error) {
-	bound, cleanup := joinContext(ctx, c.ethp2pCtx)
-	defer cleanup()
-	s, err := c.conn.OpenStreamSync(bound)
-	if err != nil {
-		if c.ethp2pCtx.Err() != nil {
-			return nil, ethp2pError(context.Cause(c.ethp2pCtx))
-		}
-		return nil, ethp2pError(err)
-	}
-	return s, nil
-}
+// Profile returns the negotiated ethp2p ALPN profile for this connection.
+func (c *Conn) Profile() Profile { return c.profile }
 
-// OpenUniStream opens a unidirectional stream, waiting for stream credit until
-// ctx or the view ends. The caller writes the stream header.
+// KeyExchange returns the key exchange mechanism negotiated by TLS.
+func (c *Conn) KeyExchange() tls.CurveID { return c.conn.ConnectionState().TLS.CurveID }
+
+// Context returns the connection context, cancelled with a [*ConnClosedError]
+// on local close, endpoint shutdown, or remote stack close.
+func (c *Conn) Context() context.Context { return c.ctx }
+
+// LocalAddr returns the local UDP address of the QUIC connection.
+func (c *Conn) LocalAddr() net.Addr { return c.conn.LocalAddr() }
+
+// RemoteAddr returns the remote UDP address of the QUIC connection.
+func (c *Conn) RemoteAddr() net.Addr { return c.conn.RemoteAddr() }
+
+// OpenUniStream opens a unidirectional stream, waiting for stream credit.
 func (c *Conn) OpenUniStream(ctx context.Context) (*quic.SendStream, error) {
-	bound, cleanup := joinContext(ctx, c.ethp2pCtx)
-	defer cleanup()
-	s, err := c.conn.OpenUniStreamSync(bound)
-	if err != nil {
-		if c.ethp2pCtx.Err() != nil {
-			return nil, ethp2pError(context.Cause(c.ethp2pCtx))
+	s, err := c.conn.OpenUniStreamSync(ctx)
+	return s, c.errOrView(err)
+}
+
+// AcceptUniStream accepts the next incoming unidirectional stream.
+func (c *Conn) AcceptUniStream(ctx context.Context) (*quic.ReceiveStream, error) {
+	s, err := c.conn.AcceptUniStream(ctx)
+	return s, c.errOrView(err)
+}
+
+// OpenStream opens a bidirectional ethp2p stream. Returns [ErrBidiDisabled] on
+// [ProfileDirection] connections.
+func (c *Conn) OpenStream(ctx context.Context) (*quic.Stream, error) {
+	if c.profile == ProfileDirection {
+		return nil, ErrBidiDisabled
+	}
+	s, err := c.conn.OpenStreamSync(ctx)
+	return s, c.errOrView(err)
+}
+
+// AcceptStream accepts the next incoming bidirectional ethp2p stream. Returns
+// [ErrBidiDisabled] on [ProfileDirection] connections.
+func (c *Conn) AcceptStream(ctx context.Context) (*quic.Stream, error) {
+	if c.profile == ProfileDirection {
+		return nil, ErrBidiDisabled
+	}
+	if c.dual != nil && c.dual.prefix != nil {
+		s, err := c.dual.prefix.ethBidi.pop(ctx)
+		return s, c.errOrView(err)
+	}
+	s, err := c.conn.AcceptStream(ctx)
+	return s, c.errOrView(err)
+}
+
+// SendDatagram sends an RFC 9221 QUIC datagram on the connection.
+func (c *Conn) SendDatagram(b []byte) error {
+	if c.ctx.Err() != nil {
+		return context.Cause(c.ctx)
+	}
+	err := c.conn.SendDatagram(b)
+	if err == nil {
+		return nil
+	}
+	if dtl, ok := errors.AsType[*quic.DatagramTooLargeError](err); ok && dtl.MaxDatagramPayloadSize >= 0 {
+		limit := int32(min(dtl.MaxDatagramPayloadSize, int64(defaultMaxDatagramSize)))
+		for cur := c.maxDatagram.Load(); limit < cur && !c.maxDatagram.CompareAndSwap(cur, limit); cur = c.maxDatagram.Load() {
 		}
-		return nil, ethp2pError(err)
+		return err
 	}
-	return s, nil
+	return c.errOrView(err)
 }
 
-// Streams is the wake channel (capacity 1) of the bidirectional stream queue.
-// It is signaled when a stream is queued; the consumer then drains with
-// NextStream until it reports empty.
-func (c *Conn) Streams() <-chan struct{} { return c.ethp2pBidi.ready }
-
-// NextStream returns the next incoming bidirectional ethp2p stream, unread,
-// in classification completion order. It never blocks; it reports false when
-// the queue is empty or the view is closed. The caller owns the stream and
-// must end both sides.
-func (c *Conn) NextStream() (*quic.Stream, bool) {
-	if c.ethp2pCtx.Err() != nil {
-		return nil, false
+// ReceiveDatagram blocks until the next RFC 9221 QUIC datagram arrives.
+func (c *Conn) ReceiveDatagram(ctx context.Context) ([]byte, error) {
+	if c.ctx.Err() != nil {
+		return nil, context.Cause(c.ctx)
 	}
-	return c.ethp2pBidi.tryPop()
+	b, err := c.conn.ReceiveDatagram(ctx)
+	return b, c.errOrView(err)
 }
 
-// UniStreams is the wake channel (capacity 1) of the unidirectional stream
-// queue, signaled like Streams.
-func (c *Conn) UniStreams() <-chan struct{} { return c.ethp2pUni.ready }
-
-// NextUniStream returns the next incoming unidirectional ethp2p stream,
-// unread, in stream ID order, so the first one returned is the peer's first
-// unidirectional stream. It never blocks; it reports false when the queue is
-// empty or the view is closed.
-func (c *Conn) NextUniStream() (*quic.ReceiveStream, bool) {
-	if c.ethp2pCtx.Err() != nil {
-		return nil, false
+// MaxDatagramSize returns the maximum QUIC datagram payload budget, or 0 if
+// datagrams were not negotiated.
+func (c *Conn) MaxDatagramSize() int {
+	if st := c.conn.ConnectionState().SupportsDatagrams; !st.Local || !st.Remote {
+		return 0
 	}
-	return c.ethp2pUni.tryPop()
+	return int(c.maxDatagram.Load())
 }
 
-// Done closes when the view is released. CloseCode then reports the cause.
-func (c *Conn) Done() <-chan struct{} { return c.ethp2pCtx.Done() }
-
-// CloseCode reports how the view closed. It is valid once Done is closed: a
-// CloseWithCode closure keeps its code; an endpoint shutdown is Closing; a
-// timeout is Timeout; anything else is Unspecified.
-func (c *Conn) CloseCode() wire.Code {
-	err := ethp2pError(context.Cause(c.ethp2pCtx))
-	if closed, ok := errors.AsType[*ViewClosedError](err); ok {
-		return closed.Code
+// ReleaseLibp2p publishes the held libp2p view of a dual connection once native
+// admission succeeds. It is an idempotent no-op if pure, released, or closed.
+func (c *Conn) ReleaseLibp2p() {
+	if c.dual != nil {
+		c.dual.release(c)
 	}
-	if c.endpoint.Err() != nil {
-		return wire.Closing
-	}
-	return wire.TimeoutOr(err, wire.Unspecified)
 }
 
-// Close releases the view with Closing.
-func (c *Conn) Close() { c.CloseWithCode(wire.Closing) }
-
-// CloseWithCode releases the view: queued streams are reset with Closing, and
-// once the libp2p view is also released the connection closes with code. It
-// sends no GOAWAY. The first closure cause wins; later calls are no-ops.
-func (c *Conn) CloseWithCode(code wire.Code) {
-	c.closeSide(sideEthp2p, quic.ApplicationErrorCode(code.Wire()), code.String(), func() {
-		c.cancelEthp2p(&ViewClosedError{Code: code})
+// CloseWithCode closes the underlying physical QUIC connection carrying code,
+// terminating both ethp2p and any coexisting libp2p view.
+func (c *Conn) CloseWithCode(code wire.Code) error {
+	c.closeOnce.Do(func() {
+		if c.dual != nil {
+			c.dual.cancelLibp2p(ErrConnClosed)
+		}
+		c.cancel(&ConnClosedError{Code: code})
+		c.closeErr = c.conn.CloseWithError(quic.ApplicationErrorCode(code.Wire()), code.String())
 	})
+	return c.closeErr
 }
 
-// ConnectionStats returns the bytes sent and received on the whole QUIC
-// connection, libp2p traffic included.
-func (c *Conn) ConnectionStats() (uint64, uint64) {
+// Traffic returns the cumulative QUIC bytes sent and received on this connection.
+func (c *Conn) Traffic() (sent, received uint64) {
 	s := c.conn.ConnectionStats()
 	return s.BytesSent, s.BytesReceived
 }
 
-func newConn(raw *quic.Conn, wg *sync.WaitGroup, remote identity.PeerID, endpoint context.Context, classifyTimeout time.Duration) *Conn {
-	libp2pCtx, cancelLibp2p := context.WithCancelCause(raw.Context())
-	ethp2pCtx, cancelEthp2p := context.WithCancelCause(raw.Context())
-	sc := &Conn{
-		conn:            raw,
-		libp2pCtx:       libp2pCtx,
-		cancelLibp2p:    cancelLibp2p,
-		ethp2pCtx:       ethp2pCtx,
-		cancelEthp2p:    cancelEthp2p,
-		wg:              wg,
-		remote:          remote,
-		biSem:           make(chan struct{}, maxStreamsPendingClassify),
-		libp2pStreams:   newStreamQueue[*quic.Stream](),
-		ethp2pBidi:      newStreamQueue[*quic.Stream](),
-		ethp2pUni:       newStreamQueue[*quic.ReceiveStream](),
-		endpoint:        endpoint,
-		classifyTimeout: classifyTimeout,
-	}
-	for range maxStreamsPendingClassify {
-		sc.biSem <- struct{}{}
-	}
-	return sc
+// Telemetry returns cumulative traffic and path-quality counters for this
+// connection: bytes sent and received, smoothed RTT, and declared-lost packets.
+// It is safe to call concurrently and after the connection closes.
+func (c *Conn) Telemetry() (sent, received uint64, rtt time.Duration, packetsLost uint64) {
+	s := c.conn.ConnectionStats()
+	return s.BytesSent, s.BytesReceived, s.SmoothedRTT, s.PacketsLost
 }
 
-// startDispatchers starts the connection's only accepters of incoming streams,
-// one per direction. Both end with the connection's context.
-func (c *Conn) startDispatchers() {
-	c.wg.Go(c.drainBidi)
-	c.wg.Go(c.drainUni)
+func (c *Conn) errOrView(err error) error {
+	if err == nil {
+		return nil
+	}
+	if c.ctx.Err() != nil {
+		return context.Cause(c.ctx)
+	}
+	if c.ep.ctx.Err() != nil {
+		return &ConnClosedError{Code: wire.Closing}
+	}
+	return ConnError(err)
 }
 
-// claimRelease atomically marks want's view released. first reports that
-// this call made the transition (and so owns the release work); last
-// reports that both views are now released. It is the single release
-// mechanism for both views: a concurrent releaser observes its bit
-// already set and does nothing.
-func (c *Conn) claimRelease(want side) (first, last bool) {
-	prev := c.closed.Or(uint32(want))
-	return prev&uint32(want) == 0,
-		prev|uint32(want) == uint32(sideLibp2p|sideEthp2p)
-}
-
-// closeSide releases want's view. onFirst, if set, runs for the first
-// releaser before the connection is closed (CloseWithCode records the
-// view's cause there).
-func (c *Conn) closeSide(want side, code quic.ApplicationErrorCode, reason string, onFirst func()) {
-	first, last := c.claimRelease(want)
-	if !first {
-		return
-	}
-	if onFirst != nil {
-		onFirst()
-	}
-	if want == sideLibp2p {
-		c.cancelLibp2p(ErrViewClosed)
-	}
-	// Releasing the last view closes the connection before its queued streams
-	// are reset, so the resets cannot hand the peer stream credit.
-	if last {
-		_ = c.conn.CloseWithError(code, reason)
-	}
-	switch want {
-	case sideLibp2p:
-		c.drainLibp2pQueue()
-	case sideEthp2p:
-		c.drainEthp2pQueues()
+func (c *Conn) startPrefix() {
+	if c.dual != nil && c.dual.prefix != nil {
+		c.ep.wg.Go(func() { c.dual.prefix.drainBidi(c) })
 	}
 }
 
-// joinContext bounds a caller's wait by bound - a view's context, or the
-// endpoint's - without losing the caller's deadline or cancellation. The
-// returned cleanup stops the callback.
-func joinContext(ctx, bound context.Context) (context.Context, func()) {
-	joined, cancel := context.WithCancelCause(ctx)
-	stop := context.AfterFunc(bound, func() { cancel(context.Cause(bound)) })
-	if bound.Err() != nil {
-		cancel(context.Cause(bound))
+func (e *Endpoint) registerConn(c *Conn) bool {
+	e.connsMu.Lock()
+	defer e.connsMu.Unlock()
+	if e.stopped.Load() {
+		return false
 	}
-	return joined, func() { stop(); cancel(nil) }
+	e.conns[c] = struct{}{}
+	return true
 }
 
-func (c *Conn) drainLibp2pQueue() {
-	for _, s := range c.libp2pStreams.close() {
-		resetBi(s, wire.Closing)
+func (e *Endpoint) unregisterConn(c *Conn) {
+	e.connsMu.Lock()
+	delete(e.conns, c)
+	e.connsMu.Unlock()
+}
+
+func (e *Endpoint) cancelLiveConns() {
+	e.connsMu.Lock()
+	live := make([]*Conn, 0, len(e.conns))
+	for c := range e.conns {
+		live = append(live, c)
+	}
+	clear(e.conns)
+	e.connsMu.Unlock()
+	for _, c := range live {
+		_ = c.CloseWithCode(wire.Closing)
 	}
 }
 
-func (c *Conn) drainEthp2pQueues() {
-	for _, s := range c.ethp2pBidi.close() {
-		s.CancelRead(quicCode(wire.Closing))
-		s.CancelWrite(quicCode(wire.Closing))
+func newConn(raw *quic.Conn, ep *Endpoint, remote identity.PeerID, profile Profile, outbound, libEnabled, waitReady bool) *Conn {
+	var dual *dualView
+	if libEnabled {
+		dual = newDualView(raw, profile, waitReady)
 	}
-	for _, s := range c.ethp2pUni.close() {
-		s.CancelRead(quicCode(wire.Closing))
+	ethCtx, cancelRaw := context.WithCancelCause(context.Background())
+	c := &Conn{outbound: outbound, profile: profile, conn: raw, ep: ep, ctx: ethCtx, dual: dual, remote: remote}
+	var stopRaw atomic.Pointer[func() bool]
+	cancelEth := func(cause error) {
+		cancelRaw(cause)
+		if fn := stopRaw.Swap(nil); fn != nil {
+			(*fn)()
+		}
+		ep.unregisterConn(c)
+		if dual != nil {
+			dual.abort()
+			if dual.prefix != nil {
+				dual.prefix.closeAll()
+			}
+		}
 	}
-}
-
-func (c *Conn) libp2p() quicreuse.QUICConn {
-	return (*libp2pConn)(c)
-}
-
-// drainBidi accepts bidirectional streams and classifies them as ethp2p or
-// libp2p. It takes a biSem token before asking QUIC for the next stream, so
-// streams beyond the bound stay in QUIC's accept queue.
-func (c *Conn) drainBidi() {
-	ctx := c.conn.Context()
-	for {
-		select {
-		case <-c.biSem:
-		case <-ctx.Done():
+	c.cancel = cancelEth
+	c.maxDatagram.Store(defaultMaxDatagramSize)
+	if !ep.registerConn(c) {
+		cancelEth(&ConnClosedError{Code: wire.Closing})
+		_ = raw.CloseWithError(quic.ApplicationErrorCode(wire.Closing.Wire()), wire.Closing.String())
+		return c
+	}
+	stop := context.AfterFunc(raw.Context(), func() {
+		if ep.ctx.Err() != nil {
+			cancelEth(&ConnClosedError{Code: wire.Closing})
 			return
 		}
-		accepted, err := c.conn.AcceptStream(ctx)
-		if err != nil {
-			c.biSem <- struct{}{}
-			if ctx.Err() == nil {
-				slog.Warn("failed to accept stream", "err", err)
-			}
-			return
+		cancelEth(ConnError(context.Cause(raw.Context())))
+	})
+	stopRaw.Store(&stop)
+	if c.ctx.Err() != nil {
+		if fn := stopRaw.Swap(nil); fn != nil {
+			(*fn)()
 		}
-		c.wg.Go(func() {
-			defer func() { c.biSem <- struct{}{} }()
-			libp2p, err := classifyBi(accepted, c.classifyTimeout)
-			if err != nil {
-				if ctx.Err() == nil {
-					if peerReset(err) {
-						accepted.CancelWrite(quicCode(wire.Unspecified))
-					} else {
-						resetBi(accepted, wire.TimeoutOr(err, wire.BadSelector))
-					}
-				}
-				return
-			}
-			if !libp2p {
-				if c.ethp2pCtx.Err() != nil {
-					resetBi(accepted, wire.Closing)
-					return
-				}
-				// The send side stays open until the protocol ends it, so a
-				// queued bidi stream holds credit even after receiving FIN.
-				if !c.ethp2pBidi.push(accepted) {
-					resetBi(accepted, wire.Closing)
-				}
-				return
-			}
-			if c.libp2pCtx.Err() != nil {
-				resetBi(accepted, wire.Closing)
-				return
-			}
-			if !c.libp2pStreams.push(accepted) {
-				resetBi(accepted, wire.Closing)
-			}
-		})
 	}
-}
-
-// multistreamFirstByte begins every multistream-select header: it is the
-// length of "/multistream/1.0.0\n". No ethp2p stream header begins with it,
-// because family 19 is reserved.
-const multistreamFirstByte = 0x13
-
-// classifyBi peeks a bidirectional stream's first byte within timeout,
-// leaving it unread, and reports whether it begins libp2p's
-// multistream-select header.
-func classifyBi(stream *quic.Stream, timeout time.Duration) (libp2p bool, err error) {
-	if err := stream.SetReadDeadline(time.Now().Add(timeout)); err != nil {
-		return false, err
-	}
-	defer func() {
-		_ = stream.SetReadDeadline(time.Time{})
-	}()
-	var first [1]byte
-	if _, err := stream.Peek(first[:]); err != nil {
-		return false, err
-	}
-	return first[0] == multistreamFirstByte, nil
-}
-
-func peerReset(err error) bool {
-	reset, ok := errors.AsType[*quic.StreamError](err)
-	return ok && reset.Remote
+	return c
 }
 
 func quicCode(code wire.Code) quic.StreamErrorCode { return quic.StreamErrorCode(code.Wire()) }
@@ -340,23 +259,4 @@ func quicCode(code wire.Code) quic.StreamErrorCode { return quic.StreamErrorCode
 func resetBi(stream *quic.Stream, code wire.Code) {
 	stream.CancelRead(quicCode(code))
 	stream.CancelWrite(quicCode(code))
-}
-
-// drainUni hands every unidirectional stream to the ethp2p uni queue unread, in
-// stream ID order, the order QUIC accepts them; the stack takes the first as
-// the peer's control stream. libp2p opens no unidirectional streams.
-func (c *Conn) drainUni() {
-	ctx := c.conn.Context()
-	for {
-		s, err := c.conn.AcceptUniStream(ctx)
-		if err != nil {
-			if ctx.Err() == nil {
-				slog.Warn("failed to accept stream", "err", err)
-			}
-			return
-		}
-		if c.ethp2pCtx.Err() != nil || !c.ethp2pUni.push(s) {
-			s.CancelRead(quicCode(wire.Closing))
-		}
-	}
 }
