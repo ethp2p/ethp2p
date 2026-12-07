@@ -1,0 +1,314 @@
+/*
+ * Theme tokens. Raw values live under :root (light) and [data-theme="dark"]; `data-theme` is
+ * always set on <html> (index.html before first paint, then the app), so the attribute alone
+ * decides the theme and the `dark:` variant agrees with the tokens.
+ * Tailwind's default palette, radii and shadows are cleared: only these tokens exist, so no
+ * component can reach for a red, a rounded corner or an ad-hoc shadow.
+ */
+
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+
+:root {
+  color-scheme: light;
+  --ael-ground: #e9e5e2;
+  --ael-panel: #dedad7;
+  --ael-raised: #f3efec;
+  --ael-ink: #120f0d;
+  --ael-secondary: #55524f;
+  --ael-tertiary: #9b9794;
+  --ael-rail: #74716e;
+  --ael-resting: #c1bdba;
+  --ael-bar: #120f0d;
+  --ael-on-bar: #f3efec;
+  --ael-on-bar-secondary: #9b9794;
+  --ael-invert: #120f0d;
+  --ael-on-invert: #f3efec;
+  --ael-layer-intent: #3e3088;
+  --ael-layer-architecture: #1d4987;
+  --ael-layer-behavior: #007397;
+  --ael-layer-reasoning: #009393;
+  --ael-accent: #0c47f3;
+  --ael-yellow: #edff00;
+  --ael-selection: #dde3ff;
+  /*
+   * Forbids: the one red in the palette, kept for a boundary a component must not cross (its
+   * `forbids`, and what it is forbidden to). Errors keep the hazard stripe, so red never means
+   * "broken". A restrained brick in light, a soft coral in dark; the tint is the hue at a whisper
+   * over ground, for hover and the boundary chart's blocked lane.
+   */
+  --ael-forbid: oklch(0.5 0.16 27);
+  --ael-forbid-tint: oklch(0.915 0.028 27);
+  /* Layer tints (reading view chips): the layer hue as a pale fill under ink text. */
+  --ael-tint-intent: #e5e5fd;
+  --ael-tint-architecture: #dbe9fe;
+  --ael-tint-behavior: #d3edf9;
+  --ael-tint-reasoning: #d0efee;
+  /* Layer colours that read on the invert fill: the other theme's layer colours. */
+  --ael-layer-intent-inv: #8b87d6;
+  --ael-layer-architecture-inv: #7dacf3;
+  --ael-layer-behavior-inv: #6ad3ff;
+  --ael-layer-reasoning-inv: #70f3f2;
+  /* Popups: an offset ink shadow in light; an outline instead in dark. */
+  --ael-popup-shadow: 4px 4px 0 rgb(18 15 13 / 0.12);
+  --ael-popup-outline: transparent;
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+  --ael-ground: #1a1815;
+  --ael-panel: #24211f;
+  --ael-raised: #24211f;
+  --ael-ink: #f3efec;
+  --ael-secondary: #9b9794;
+  --ael-tertiary: #74716e;
+  --ael-rail: #74716e;
+  --ael-resting: #383533;
+  --ael-bar: #120f0d;
+  --ael-on-bar: #f3efec;
+  --ael-on-bar-secondary: #9b9794;
+  --ael-invert: #f3efec;
+  --ael-on-invert: #120f0d;
+  --ael-layer-intent: #8b87d6;
+  --ael-layer-architecture: #7dacf3;
+  --ael-layer-behavior: #6ad3ff;
+  --ael-layer-reasoning: #70f3f2;
+  --ael-accent: #cedeff;
+  --ael-yellow: #edff00;
+  --ael-selection: #2b2f45;
+  --ael-forbid: oklch(0.72 0.13 24);
+  --ael-forbid-tint: oklch(0.27 0.035 24);
+  /* The layer colour at 20% over ground. */
+  --ael-tint-intent: #312e3c;
+  --ael-tint-architecture: #2e3641;
+  --ael-tint-behavior: #2a3d44;
+  --ael-tint-reasoning: #2b4441;
+  --ael-layer-intent-inv: #3e3088;
+  --ael-layer-architecture-inv: #1d4987;
+  --ael-layer-behavior-inv: #007397;
+  --ael-layer-reasoning-inv: #009393;
+  --ael-popup-shadow: none;
+  --ael-popup-outline: var(--ael-tertiary);
+}
+
+@theme {
+  --color-*: initial;
+  --radius-*: initial;
+  --shadow-*: initial;
+  --inset-shadow-*: initial;
+  --drop-shadow-*: initial;
+}
+
+@theme inline {
+  --color-ground: var(--ael-ground);
+  --color-panel: var(--ael-panel);
+  --color-raised: var(--ael-raised);
+  --color-ink: var(--ael-ink);
+  --color-secondary: var(--ael-secondary);
+  --color-tertiary: var(--ael-tertiary);
+  --color-rail: var(--ael-rail);
+  --color-resting: var(--ael-resting);
+  --color-bar: var(--ael-bar);
+  --color-on-bar: var(--ael-on-bar);
+  --color-on-bar-secondary: var(--ael-on-bar-secondary);
+  --color-invert: var(--ael-invert);
+  --color-on-invert: var(--ael-on-invert);
+  --color-layer-intent: var(--ael-layer-intent);
+  --color-layer-architecture: var(--ael-layer-architecture);
+  --color-layer-behavior: var(--ael-layer-behavior);
+  --color-layer-reasoning: var(--ael-layer-reasoning);
+  --color-accent: var(--ael-accent);
+  --color-yellow: var(--ael-yellow);
+  --color-selection: var(--ael-selection);
+  --color-forbid: var(--ael-forbid);
+  --color-forbid-tint: var(--ael-forbid-tint);
+  --color-tint-intent: var(--ael-tint-intent);
+  --color-tint-architecture: var(--ael-tint-architecture);
+  --color-tint-behavior: var(--ael-tint-behavior);
+  --color-tint-reasoning: var(--ael-tint-reasoning);
+  --color-layer-intent-inv: var(--ael-layer-intent-inv);
+  --color-layer-architecture-inv: var(--ael-layer-architecture-inv);
+  --color-layer-behavior-inv: var(--ael-layer-behavior-inv);
+  --color-layer-reasoning-inv: var(--ael-layer-reasoning-inv);
+  --color-transparent: transparent;
+  --color-current: currentColor;
+
+  --font-sans: "Inter Variable", ui-sans-serif, system-ui, sans-serif;
+  --font-serif: "Geist Serif", ui-serif, Georgia, serif;
+  --font-mono: "JetBrains Mono Variable", ui-monospace, Menlo, monospace;
+}
+
+/*
+ * Severity "error": the hazard stripe, 135deg, 4px ink / 4px ground. Used as a 12x12 swatch
+ * (`HazardSwatch`) or as a block fill behind an ink-on-ground label.
+ */
+@utility hazard {
+  background-image: repeating-linear-gradient(
+    135deg,
+    var(--ael-ink) 0 4px,
+    var(--ael-ground) 4px 8px
+  );
+}
+
+/* The hazard on the top bar, which is ink in both themes: drawn in on-bar / bar instead. */
+@utility hazard-on-bar {
+  background-image: repeating-linear-gradient(
+    135deg,
+    var(--ael-on-bar) 0 4px,
+    var(--ael-bar) 4px 8px
+  );
+}
+
+/*
+ * The shell's split views (allotment): a 1px hairline between panes, its sash lit in the
+ * accent while hovered or dragged. Isolated, so a sash never stacks over a popup or a drawer.
+ */
+@utility splits {
+  --separator-border: var(--ael-resting);
+  --focus-border: var(--ael-accent);
+  --sash-hover-size: 2px;
+  --sash-hover-transition-duration: 120ms;
+  isolation: isolate;
+  /* Until allotment has measured itself and sized a pane, the pane fills the split, unseen. */
+  & .split-view-view:not([style]) {
+    width: 100%;
+    height: 100%;
+    visibility: hidden;
+  }
+  /* A finger's sash sits wholly above the rule, so the row under it keeps its own taps. */
+  @media (pointer: coarse) {
+    & .sash.sash-horizontal {
+      translate: 0 calc(var(--sash-size) / -2);
+    }
+  }
+}
+
+/* A pane's own scrollbar: thin, in the rail's tone, on a clear track. */
+@utility scroll-thin {
+  scrollbar-width: thin;
+  scrollbar-color: var(--ael-rail) transparent;
+}
+
+/* Raised surface for peek, jump and other popups. */
+@utility surface-popup {
+  background-color: var(--ael-raised);
+  color: var(--ael-ink);
+  box-shadow: var(--ael-popup-shadow);
+  outline: 1px solid var(--ael-popup-outline);
+}
+
+/*
+ * On a coarse pointer, an invisible hit area of at least 40x40 centred on a small control, so the
+ * visible type keeps its size. The control must not use ::after for anything else.
+ */
+@utility touch-hit {
+  @media (pointer: coarse) {
+    position: relative;
+    &::after {
+      content: "";
+      position: absolute;
+      left: 50%;
+      top: 50%;
+      width: max(100%, 40px);
+      height: max(100%, 40px);
+      translate: -50% -50%;
+    }
+  }
+}
+
+/*
+ * Keyboard focus drawn inside the control: for full-width rows in scrolling lists, where an
+ * outline outside the box is clipped by the scroller into two bright rules above and below.
+ */
+@utility focus-inset {
+  &:focus-visible {
+    outline: none;
+    box-shadow: inset 0 0 0 1.5px var(--ael-accent);
+  }
+}
+
+/* Popup motion: 120 ms opacity and a 4px rise on Base UI's starting/ending styles. */
+@utility motion-popup {
+  transition-property: opacity, translate;
+  transition-duration: 120ms;
+  transition-timing-function: ease-out;
+  &[data-starting-style],
+  &[data-ending-style] {
+    opacity: 0;
+    translate: 0 4px;
+  }
+}
+
+/*
+ * Hover glide (atoms/Glide), on Fluid Functionalism's fast spring (Motion's `{ duration: 0.08,
+ * bounce: 0 }`): every move starts from rest on a critically damped curve that lands in exactly
+ * 80 ms. Motion's duration springs drop inherited velocity, so a CSS transition, which restarts
+ * from the current value on each retarget, plays the same motion; `linear()` samples the curve
+ * 1 - e^(-u t)(1 + u t) with u = 9.2334 (Motion's root for settling within 0.1%) to within 0.6%.
+ * The fill fades in over 80 ms and out over 60 ms; a fresh hover session only fades in where it
+ * lands.
+ */
+@utility motion-glide {
+  --glide-spring: linear(
+    0,
+    0.023 2.5%,
+    0.079 5%,
+    0.153 7.5%,
+    0.236 10%,
+    0.321 12.5%,
+    0.403 15%,
+    0.48 17.5%,
+    0.551 20%,
+    0.671 25%,
+    0.764 30%,
+    0.833 35%,
+    0.883 40%,
+    0.944 50%,
+    0.974 60%,
+    0.988 70%,
+    0.995 80%,
+    1
+  );
+  transition-property: opacity, translate, width, height;
+  transition-duration: 60ms, 80ms, 80ms, 80ms;
+  transition-timing-function:
+    ease-out, var(--glide-spring), var(--glide-spring), var(--glide-spring);
+  &[data-lit] {
+    transition-duration: 80ms;
+  }
+  &[data-fresh] {
+    transition-property: opacity;
+  }
+}
+
+@layer base {
+  html,
+  body {
+    background-color: var(--ael-ground);
+    color: var(--ael-ink);
+  }
+
+  /* Where a page's sticky rows stop: under the 40px top bar while the window scrolls the page; a
+     column that scrolls on its own under the bar sets it to 0. */
+  html {
+    --page-top: 40px;
+  }
+
+  ::selection {
+    background-color: var(--ael-selection);
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--ael-accent);
+    outline-offset: 1px;
+  }
+}
+
+/* Unlayered, so it outranks every utility layer without !important. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  ::before,
+  ::after {
+    transition: none;
+    animation: none;
+  }
+}

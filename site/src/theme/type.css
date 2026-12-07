@@ -1,0 +1,94 @@
+/*
+ * Type roles. Each role is a complete utility (family, size/line, weight, colour where the
+ * role owns one), so markup names a role instead of composing type by hand. Inter runs with
+ * ss04 + tabular figures everywhere; caps labels add case-sensitive forms.
+ */
+
+@layer base {
+  body {
+    font-family: var(--font-sans);
+    font-feature-settings: "ss04";
+    font-size: 13px;
+    line-height: 20px;
+    -webkit-font-smoothing: antialiased;
+  }
+}
+
+@utility t-title {
+  font-family: var(--font-serif);
+  font-size: 26px;
+  line-height: 32px;
+  font-weight: 500;
+}
+
+@utility t-subtitle {
+  font-family: var(--font-serif);
+  font-size: 20px;
+  line-height: 26px;
+  font-weight: 500;
+}
+
+@utility t-lead {
+  font-family: var(--font-sans);
+  font-size: 15px;
+  line-height: 22px;
+  font-weight: 400;
+}
+
+@utility t-body {
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 20px;
+  font-weight: 400;
+}
+
+@utility t-strong {
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 20px;
+  font-weight: 500;
+}
+
+@utility t-label {
+  font-family: var(--font-sans);
+  font-size: 12px;
+  line-height: 20px;
+  font-weight: 400;
+  color: var(--ael-secondary);
+}
+
+@utility t-caps {
+  font-family: var(--font-sans);
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  font-feature-settings: "ss04", "tnum", "case";
+  color: var(--ael-secondary);
+}
+
+@utility t-note {
+  font-family: var(--font-sans);
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 400;
+  color: var(--ael-secondary);
+}
+
+@utility t-mono {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 20px;
+  font-weight: 400;
+  font-feature-settings: normal;
+}
+
+@utility t-mono-s {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 400;
+  font-feature-settings: normal;
+  color: var(--ael-secondary);
+}

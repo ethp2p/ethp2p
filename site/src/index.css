@@ -1,0 +1,788 @@
+@import "tailwindcss";
+@import "./theme/fonts.css";
+@import "./theme/tokens.css";
+@import "./theme/type.css";
+@import "./typeset.css";
+
+/*
+ * ethp2p site. Everything below draws from the ael3 tokens (src/theme, copied verbatim): ground,
+ * raised, ink, the three greys, the resting hairline, accent and selection. No radii, no shadows;
+ * structure is 1px hairlines in --ael-resting.
+ */
+
+html,
+body {
+  height: 100%;
+  overflow: hidden;
+}
+
+:root {
+  /* One curve for the split: fast out of rest, long settle, no overshoot. */
+  --ease-split: cubic-bezier(0.32, 0.72, 0, 1);
+  --split-ms: 420ms;
+  /* The reader's final width per breakpoint; its content is laid out at this width from the
+     first frame, so opening slides a finished page into view instead of reflowing it. */
+  --reader-w: 50vw;
+}
+
+/* ───────────────────────────── Split ───────────────────────────── */
+
+.app {
+  height: 100dvh;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 0fr);
+  transition: grid-template-columns var(--split-ms) var(--ease-split);
+  overflow: hidden;
+}
+.app[data-open] {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+}
+
+.pane {
+  position: relative;
+  min-width: 0;
+  height: 100dvh;
+  overflow: hidden;
+  /* Each pane is a sealed box: the split resizing one never re-lays out, restyles or repaints
+     the other (the reader also has a fixed width, so its text never reflows mid-slide). */
+  contain: strict;
+}
+
+/* A closed reader is skipped entirely once its slide has finished. */
+.app:not([data-open]) .pane-reader {
+  content-visibility: hidden;
+  transition:
+    content-visibility 0s allow-discrete var(--split-ms),
+    translate var(--split-ms) var(--ease-split);
+}
+
+.pane-tree {
+  background: var(--ael-ground);
+}
+
+.pane-reader {
+  background: var(--ael-raised);
+}
+
+.tree-scroll {
+  height: 100%;
+  overflow: auto;
+  display: flex;
+  overscroll-behavior: contain;
+}
+
+.reader {
+  width: var(--reader-w);
+  height: 100dvh;
+  overflow-y: auto;
+  overflow-x: hidden;
+  border-left: 1px solid var(--ael-resting);
+  overscroll-behavior: contain;
+  opacity: 0;
+  transition: opacity 200ms ease-out;
+}
+.app[data-open] .reader {
+  opacity: 1;
+  transition-delay: 90ms;
+}
+
+/* Tablet: 42/58 while 42% still holds the stacked tree; 50/50 below 1024px, where it would not. */
+@media (min-width: 1024px) and (max-width: 1279.98px) {
+  :root {
+    --reader-w: 58vw;
+  }
+  .app[data-open] {
+    grid-template-columns: minmax(0, 42fr) minmax(0, 58fr);
+  }
+}
+@media (min-width: 768px) and (max-width: 1023.98px) {
+  .app[data-open] .tree {
+    --leaf-row: 23px;
+  }
+  .app[data-open] :is(.leaf-row, .group-title) {
+    font-size: 13px;
+  }
+}
+
+@media (max-width: 767.98px) {
+  :root {
+    --reader-w: 100vw;
+  }
+  /* Phones: the panes are stacked full-screen and the reader slides over the tree on the
+     compositor (translate only), so neither pane is re-laid out or repainted by open or close.
+     The covered tree leaves the tab order through `inert` (App.tsx). */
+  .app,
+  .app[data-open] {
+    grid-template-columns: 100%;
+    grid-template-rows: 100dvh;
+  }
+  .pane {
+    grid-area: 1 / 1;
+  }
+  .pane-reader {
+    z-index: 1;
+    translate: 100% 0;
+    transition: translate var(--split-ms) var(--ease-split);
+  }
+  .app[data-open] .pane-reader {
+    translate: 0 0;
+  }
+  .reader {
+    border-left: 0;
+  }
+}
+
+.theme-toggle {
+  position: absolute;
+  z-index: 2;
+  top: 12px;
+  right: 12px;
+  display: inline-flex;
+  width: 28px;
+  height: 28px;
+  align-items: center;
+  justify-content: center;
+  color: var(--ael-tertiary);
+  cursor: pointer;
+  transition: color 80ms ease-out;
+  & svg {
+    width: 15px;
+    height: 15px;
+  }
+  &:hover {
+    color: var(--ael-ink);
+  }
+}
+
+/* ───────────────────────────── Tree ───────────────────────────── */
+
+/* margin:auto centres the stage in both axes while it fits and lets it scroll from its true top
+   edge when it doesn't (align-items:center would clip the top out of reach). */
+.stage {
+  margin: auto;
+  padding: 32px 56px;
+  width: max-content;
+}
+.app[data-open] .stage {
+  padding: 44px 32px 64px;
+}
+@media (max-width: 1279.98px) {
+  .app[data-open] .stage {
+    padding: 40px 20px 56px;
+  }
+}
+/* A half-width tree pane under 683px can't hold lockup + whisper strip (573px) plus the stage
+   padding and a classic 17px scrollbar: the strip takes its own line under the lockup, as on a
+   phone, indented to the group dots (trunk 4px + elbow 20px). */
+@media (max-width: 1365.98px) {
+  .app[data-open] .stage-head {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+  }
+  .app[data-open] .whisper {
+    gap: 10px;
+    margin-left: 24px;
+  }
+}
+
+.stage-head {
+  display: flex;
+  align-items: baseline;
+  gap: 28px;
+}
+
+.wordmark {
+  font-family: var(--font-serif);
+  font-size: 44px;
+  line-height: 48px;
+  font-weight: 500;
+  letter-spacing: -0.025em;
+  color: var(--ael-ink);
+  /* The lockup: the tagline shares the wordmark's baseline and never wraps mid-phrase. */
+  display: inline-flex;
+  align-items: baseline;
+  gap: 10px;
+  white-space: nowrap;
+  &:hover {
+    color: var(--ael-ink);
+  }
+}
+/* "research program": the wordmark's own serif, one quiet step down, in the legend's tertiary. */
+.wordmark-tag {
+  font-size: 20px;
+  line-height: 1;
+  font-weight: 400;
+  letter-spacing: 0;
+  color: var(--ael-tertiary);
+}
+
+.legend {
+  display: inline-flex;
+  gap: 14px;
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--ael-tertiary);
+  & span {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+}
+
+/* The whisper strip: the legend, a hairline tick, then the two regime spotlights. Bare 11px
+   text in the legend's own register: no chrome, only an underline when on. */
+.whisper {
+  display: inline-flex;
+  align-items: center;
+  gap: 14px;
+}
+.whisper-tick {
+  width: 1px;
+  height: 10px;
+  flex: none;
+  background: var(--ael-resting);
+}
+.spotlight {
+  display: inline-flex;
+  gap: 12px;
+}
+.spotlight-toggle {
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--ael-tertiary);
+  cursor: pointer;
+  text-decoration: underline 1px transparent;
+  text-underline-offset: 3px;
+  transition:
+    color 80ms ease-out,
+    text-decoration-color 80ms ease-out;
+  &:hover {
+    color: var(--ael-secondary);
+  }
+  &[aria-pressed="true"] {
+    color: var(--ael-ink);
+    text-decoration-color: currentColor;
+  }
+  &[data-regime="pqai"][aria-pressed="true"] {
+    color: var(--ael-layer-intent);
+  }
+  &:focus-visible {
+    outline: 1.5px solid var(--ael-accent);
+    outline-offset: 2px;
+  }
+}
+
+.dot {
+  width: 7px;
+  height: 7px;
+  flex: none;
+  color: var(--ael-layer-architecture);
+  &[data-status="proposal"] {
+    color: var(--ael-rail);
+  }
+}
+
+.tree-cols {
+  display: grid;
+  grid-template-columns: max-content;
+  row-gap: 14px;
+}
+
+/* Two columns on the blank landing page from 1280px; once a leaf is open the tree has half
+   the window, so it stacks below 1500px, where that half can no longer hold both columns. The
+   breakpoints track the viewport, never the animating pane, so the tree never flips mid-slide. */
+@media (min-width: 1280px) {
+  .app:not([data-open]) .tree-cols {
+    grid-template-columns: max-content max-content;
+    column-gap: 88px;
+  }
+  .app:not([data-open]) .tree-aside {
+    padding-left: 0;
+  }
+}
+@media (min-width: 1500px) {
+  .app[data-open] .tree-cols {
+    grid-template-columns: max-content max-content;
+    column-gap: 56px;
+  }
+  .app[data-open] .tree-aside {
+    padding-left: 0;
+  }
+}
+
+/*
+ * Hairlines. Each li draws its own piece of its parent's vertical (::before) and its elbow into
+ * its row (::after); the last child's vertical stops at its elbow. --mid is the distance from
+ * the li's top to its row's centre: padding-top + row-height / 2.
+ */
+.tree {
+  --line: var(--ael-resting);
+  --elbow: 20px;
+  --gap: 6px; /* elbow end → row's highlight edge */
+  --dot: 7px;
+  --group-pad: 12px;
+  --group-row: 26px;
+  --leaf-row: 24px;
+}
+.tree li {
+  position: relative;
+  white-space: nowrap;
+}
+.tree-trunk > li,
+.tree-children > li {
+  padding-left: var(--elbow);
+}
+.tree-trunk > li::before,
+.tree-children > li::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  border-left: 1px solid var(--line);
+}
+.tree-trunk > li:last-child::before,
+.tree-children > li:last-child::before {
+  bottom: auto;
+  height: var(--mid);
+}
+.tree-trunk > li::after,
+.tree-children > li::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: var(--mid);
+  width: calc(var(--elbow) - var(--gap));
+  border-top: 1px solid var(--line);
+}
+.tree-group {
+  padding-top: var(--group-pad);
+  --mid: calc(var(--group-pad) + var(--group-row) / 2);
+}
+.tree-leaf {
+  --mid: calc(var(--leaf-row) / 2);
+}
+/* Children hang from the centre of their group's dot. */
+.tree-children {
+  margin-left: calc(var(--dot) / 2 - 0.5px);
+}
+/* The trunk drops from under the wordmark's first letter. */
+.tree-trunk {
+  margin-left: 4px;
+  & > li:first-child::before {
+    top: -6px;
+  }
+}
+/* Stacked, the aside's group dots line up with the trunk's. */
+.tree-aside {
+  padding-left: calc(4px + var(--elbow));
+}
+
+.group-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: var(--group-row);
+  transition: opacity 140ms ease-out;
+}
+.group-title {
+  font-size: 14px;
+  font-weight: 560;
+  color: var(--ael-ink);
+}
+.group-count {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-feature-settings: normal;
+  color: var(--ael-tertiary);
+  margin-left: -2px;
+}
+
+.leaf-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: var(--leaf-row);
+  margin-left: calc(var(--gap) * -1);
+  padding: 0 10px 0 var(--gap);
+  font-size: 14px;
+  color: var(--ael-secondary);
+  transition:
+    background-color 80ms ease-out,
+    color 80ms ease-out,
+    opacity 140ms ease-out;
+  &:hover {
+    color: var(--ael-ink);
+  }
+  &[aria-current="page"] {
+    color: var(--ael-ink);
+    background-color: var(--ael-selection);
+  }
+  &[aria-current="page"] .dot {
+    color: var(--ael-accent);
+  }
+  &[aria-current="page"] .dot[data-status="proposal"] {
+    color: var(--ael-accent);
+  }
+  &:focus-visible {
+    outline: none;
+    box-shadow: inset 0 0 0 1.5px var(--ael-accent);
+  }
+  & code {
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+    font-feature-settings: normal;
+  }
+}
+
+/* ── Regimes. At rest only PQAI-native leaves are marked: an indigo dot (filled or hollow, as
+   their status says) and a bare mono `pqai` in the register of a group's [n/m]. Classical and
+   the shared core stay unmarked. */
+.tree-leaf[data-regime="pqai"] > .leaf-row .dot,
+.tree-leaf[data-regime="pqai"] > .leaf-row[aria-current="page"] .dot,
+.crumb .crumb-status[data-regime="pqai"] .dot {
+  color: var(--ael-layer-intent);
+}
+.regime-mark {
+  flex: none;
+  margin-left: -3px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 1;
+  font-feature-settings: normal;
+  color: var(--ael-layer-intent);
+  opacity: 0.78;
+}
+
+/* A spotlight dims the other regime's leaves (and any group made only of them); the shared
+   core stays lit under both. The open leaf, a focused one and a hovered one stay legible. */
+.stage[data-spotlight="pqai"] :is(.tree-leaf[data-regime="classical"] > .leaf-row, .tree-group[data-only="classical"] > .group-row),
+.stage[data-spotlight="classical"] :is(.tree-leaf[data-regime="pqai"] > .leaf-row, .tree-group[data-only="pqai"] > .group-row) {
+  opacity: 0.24;
+  &:is([aria-current="page"], :focus-visible, :hover) {
+    opacity: 1;
+  }
+}
+
+/* ───────────────────────────── Reader strip ───────────────────────────── */
+
+.strip {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--ael-raised);
+  border-bottom: 1px solid var(--ael-resting);
+}
+.strip-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  height: 44px;
+  padding: 0 12px 0 28px;
+}
+.crumb {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 20px;
+  color: var(--ael-secondary);
+  white-space: nowrap;
+  & .crumb-sep {
+    color: var(--ael-tertiary);
+  }
+  & .crumb-status {
+    display: inline-flex;
+    flex: none;
+  }
+  & .crumb-leaf {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: var(--ael-ink);
+  }
+  & code {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-feature-settings: normal;
+  }
+}
+.close {
+  display: inline-flex;
+  width: 28px;
+  height: 28px;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  color: var(--ael-tertiary);
+  transition: color 80ms ease-out;
+  & svg {
+    width: 11px;
+    height: 11px;
+  }
+  &:hover {
+    color: var(--ael-ink);
+  }
+}
+.back {
+  display: none;
+}
+
+@media (max-width: 767.98px) {
+  .back {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex: none;
+    height: 28px;
+    padding-right: 4px;
+    font-size: 12px;
+    color: var(--ael-ink);
+  }
+  .strip-row {
+    padding: 0 12px 0 16px;
+  }
+  .crumb .crumb-group,
+  .crumb .crumb-sep,
+  .close {
+    display: none;
+  }
+  .stage {
+    padding: 40px 20px 48px;
+  }
+  .wordmark {
+    font-size: 40px;
+  }
+  /* On a phone the whisper strip always takes its own line under the wordmark (at any width up
+     to the breakpoint), indented to the group dots (trunk 4px + elbow 20px) to clear the trunk. */
+  .stage-head {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+  }
+  .whisper {
+    gap: 10px;
+    margin-left: 24px;
+  }
+  .legend {
+    gap: 10px;
+  }
+}
+
+/* ───────────────────────────── Document ───────────────────────────── */
+
+.doc {
+  max-width: 64ch;
+  margin: 0 auto;
+  padding: 52px 48px 144px;
+  box-sizing: content-box;
+}
+.doc-pending {
+  min-height: 60vh;
+}
+@media (max-width: 767.98px) {
+  .doc {
+    padding: 32px 20px 96px;
+  }
+}
+
+.typeset {
+  --typeset-size: 15px;
+  --typeset-leading: 1.65;
+  --typeset-flow: 1.05em;
+  --radius: 0;
+  --color-foreground: var(--ael-ink);
+  --color-muted-foreground: var(--ael-secondary);
+  --color-border: var(--ael-resting);
+  --color-ring: var(--ael-accent);
+  font-family: var(--font-sans);
+  font-feature-settings: "ss04";
+}
+@media (max-width: 767.98px) {
+  .typeset {
+    --typeset-size: 14px;
+  }
+}
+.typeset :where(h1) {
+  font-family: var(--font-serif);
+  font-size: 32px;
+  line-height: 38px;
+  font-weight: 500;
+  letter-spacing: -0.015em;
+  text-wrap: balance;
+}
+.typeset :where(h2) {
+  font-family: var(--font-serif);
+  font-size: 21px;
+  line-height: 28px;
+  font-weight: 500;
+  letter-spacing: -0.005em;
+  margin-block-start: 2.3em;
+  text-wrap: balance;
+}
+.typeset :where(h3) {
+  font-size: 15px;
+  line-height: 22px;
+  font-weight: 600;
+  margin-block-start: 1.8em;
+}
+.typeset :where(h4, h5, h6) {
+  font-size: 14px;
+  line-height: 22px;
+  font-weight: 600;
+}
+.typeset :where(h1, h2, h3, h4, h5, h6, [id]) {
+  scroll-margin-top: 96px;
+}
+.typeset :where(p, li) {
+  text-wrap: pretty;
+}
+.typeset :where(a) {
+  font-weight: 450;
+  text-underline-offset: 0.2em;
+  text-decoration-thickness: 1px;
+  text-decoration-color: color-mix(in oklab, var(--ael-accent) 55%, transparent);
+  transition: color 80ms ease-out;
+}
+.typeset :where(a:hover) {
+  color: var(--ael-accent);
+  text-decoration-color: currentColor;
+}
+.typeset :where(a:focus-visible, code, pre, kbd, mark, img) {
+  border-radius: 0;
+}
+.typeset :where(strong, b) {
+  font-weight: 600;
+}
+.typeset :where(:not(pre) > code) {
+  font-family: var(--font-mono);
+  font-size: 0.84em;
+  font-feature-settings: normal;
+  padding: 0.12em 0.32em;
+  background-color: color-mix(in oklab, var(--ael-ink) 6.5%, transparent);
+}
+.typeset :where(h1, h2, h3, h4, h5, h6) :where(code) {
+  font-size: 0.8em;
+  background: none;
+  padding: 0;
+}
+/* 62 columns (the lint's MAX_FENCE_COLS, tabs at stops of 8) of 12px mono plus the padding sit
+   inside the 64ch reading column: diagrams never scroll sideways on a desktop. */
+.typeset :where(pre) {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 19px;
+  tab-size: 8;
+  font-feature-settings: normal;
+  background-color: var(--ael-ground);
+  padding: 12px 14px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--ael-rail) transparent;
+}
+.typeset :where(blockquote) {
+  border-inline-start: 1px solid var(--ael-rail);
+  color: var(--ael-secondary);
+}
+.typeset :where(hr) {
+  border-block-start-color: var(--ael-resting);
+}
+.typeset :where(ul > li, ol > li)::marker {
+  color: var(--ael-tertiary);
+}
+
+/* Tables: tabular figures, hairline rows, scroll instead of squeeze. */
+.typeset :where(.typeset-scroll) {
+  margin-block-start: calc(var(--typeset-flow) * 1.4);
+  padding-bottom: 2px;
+}
+.typeset :where(table) {
+  font-feature-settings: "ss04", "tnum";
+  font-size: 13px;
+  line-height: 20px;
+  font-variant-numeric: tabular-nums;
+  border-block-end-color: var(--ael-resting);
+}
+.typeset :where(thead th) {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ael-secondary);
+  padding: 0 16px 8px;
+  vertical-align: bottom;
+  border-block-end: 1px solid var(--ael-rail);
+}
+.typeset :where(:is(tbody, tfoot) :is(td, th)) {
+  padding: 8px 16px;
+  border-block-start-color: var(--ael-resting);
+}
+.typeset :where(tbody tr:first-child) :where(td, th) {
+  border-block-start: 0;
+}
+.typeset :where(th:first-child, td:first-child) {
+  padding-inline-start: 0;
+}
+.typeset :where(th:last-child, td:last-child) {
+  padding-inline-end: 0;
+}
+.typeset :where(td, th) :where(code) {
+  background: none;
+  padding: 0;
+  font-size: 12px;
+}
+
+.builds-on {
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--ael-secondary);
+  & a {
+    color: var(--ael-secondary);
+  }
+}
+
+/* highlight.js, in the layer hues; no theme import (themes paint a background). */
+.hljs-keyword,
+.hljs-built_in,
+.hljs-type {
+  color: var(--ael-layer-intent);
+}
+.hljs-string,
+.hljs-symbol {
+  color: var(--ael-layer-reasoning);
+}
+.hljs-number,
+.hljs-literal {
+  color: var(--ael-layer-behavior);
+}
+.hljs-title,
+.hljs-attr,
+.hljs-meta {
+  color: var(--ael-layer-architecture);
+}
+.hljs-comment {
+  color: var(--ael-tertiary);
+}
+
+/* Last, so it outranks the desktop heading sizes above. */
+@media (max-width: 767.98px) {
+  .typeset :where(h1) {
+    font-size: 26px;
+    line-height: 32px;
+  }
+  .typeset :where(h2) {
+    font-size: 19px;
+    line-height: 26px;
+  }
+}
+
+/* The build-time HTML sits in one wrapper; its first block takes the heading's spacing. */
+.doc-body > :first-child {
+  margin-block-start: 0;
+}
+.typeset :where(h1 + .doc-body, .builds-on + .doc-body) {
+  margin-block-start: 1.4em;
+}
