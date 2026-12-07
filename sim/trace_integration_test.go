@@ -17,23 +17,20 @@ func TestTracingObserver_ProducesValidTrace(t *testing.T) {
 		t.Fatal(err)
 	}
 	obs := NewTracingObserver(0, tw)
-	const channel = broadcast.ChannelID("broadcast")
-	const message = broadcast.MessageID("msg-0")
+	const topic = broadcast.TopicID("broadcast")
+	objID := objectIDFromMessageID("msg-0")
 
-	obs.OnSessionStarted(channel, message, broadcast.SessionRoleRelay)
-	obs.OnPreambleOpened("peer", channel, message)
-	obs.OnRoutingUpdate("peer", channel, message)
-	obs.OnChunkSent("peer", channel, message, 1024)
-	obs.OnChunkRcvd("peer", channel, message, broadcast.VerdictAccepted)
-	obs.OnStrategyProgress(channel, message, 1, 8)
-	obs.OnSessionDecoded(channel, message)
+	obs.OnPublish(topic, objID, 1024)
+	obs.OnPieceSent(topic, objID, "peer", broadcast.SendWritten, 1024)
+	obs.OnPieceRecv(topic, objID, "peer", broadcast.VerdictAccepted, 1024)
+	obs.OnDecoded(topic, objID, 1024)
 	if err := tw.Close(); err != nil {
 		t.Fatal(err)
 	}
 
 	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
-	if len(lines) != 9 { // header + 7 events + footer
-		t.Fatalf("trace lines = %d, want 9:\n%s", len(lines), buf.String())
+	if len(lines) != 6 { // header + 4 events + footer
+		t.Fatalf("trace lines = %d, want 6:\n%s", len(lines), buf.String())
 	}
 	var header traceHeader
 	if err := json.Unmarshal([]byte(lines[0]), &header); err != nil || header.V != 1 {
@@ -43,7 +40,7 @@ func TestTracingObserver_ProducesValidTrace(t *testing.T) {
 	if err := json.Unmarshal([]byte(lines[len(lines)-1]), &footer); err != nil || !footer.End {
 		t.Fatalf("footer = %+v, %v", footer, err)
 	}
-	want := []string{"ss", "po", "ru", "cs", "cr", "sp", "sd"}
+	want := []string{"ss", "cs", "cr", "sd"}
 	for i, line := range lines[1 : len(lines)-1] {
 		var event []any
 		if err := json.Unmarshal([]byte(line), &event); err != nil {

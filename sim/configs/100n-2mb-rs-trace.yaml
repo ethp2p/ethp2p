@@ -1,5 +1,5 @@
-name: rs-500-trace
-description: "500-node RS with 16 KiB chunks, bitmaps from start, .bctrace for viz"
+name: bench-100-2mb-rs-trace
+description: "100-node, 2 MiB RS benchmark with .bctrace output"
 
 simulation:
   driver: shadow
@@ -9,19 +9,20 @@ simulation:
 topology:
   generate:
     num_nodes: 100
-    degree: 10
+    degree: 8
     type: realistic
-    seed: 1828923
+    seed: 42
     super_node_fraction: 0.05
 
 workload:
   num_messages: 2
   message_size: 2097152
-  publish_wait_seconds: 30.0
+  publish_wait_seconds: 10.0
   stop_time_minutes: 10.0
 
 strategies:
   - name: RS
-    chunk_len: 16384
-    bitmap_threshold: 0
-#  - name: gossipsub
+    data_shards: 16
+    parity_shards: 16
+    forward_multiplier: 4
+    relay_mode: VerifiedCutThrough

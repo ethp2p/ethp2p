@@ -18,23 +18,17 @@ class SimulationConfig(BaseModel):
 
 class StrategyConfig(BaseModel):
     """Strategy-specific configuration."""
-    name: Literal["RS", "gossipsub"]
+    name: Literal["RS", "Whole", "gossipsub"]
+
+    # Relay mode for ethp2p broadcast strategies (RS / Whole)
+    relay_mode: Literal["AfterValidation", "VerifiedCutThrough"] | None = None
 
     # RS options
     data_shards: int = 16
     parity_shards: int = 16
-
-    # Optional RS chunk sizing override
-    chunk_len: int | None = None
-
-    # Forward multiplier (RS relays)
     forward_multiplier: int = 4
 
-    # Bitmap options
-    disable_bitmap: bool = False
-    bitmap_threshold: int = 100
-
-    # Per-strategy override for publish wait (optional, used in experiments)
+    # Per-strategy override for publish wait (optional, used in multi-strategy runs)
     publish_wait_seconds: float | None = None
 
 
@@ -44,6 +38,7 @@ class WorkloadConfig(BaseModel):
     message_size: int = 100_000
     publish_wait_seconds: float = 10.0
     stop_time_minutes: float = 30.0
+    warmup: Literal["auto", "off"] | None = None
 
 
 class TopologyGenerate(BaseModel):
@@ -97,13 +92,11 @@ def get_strategy_dir_name(strat: StrategyConfig, num_nodes: int, msg_size: int) 
     if strat.name == "RS":
         parts.append(f"d{strat.data_shards}")
         parts.append(f"p{strat.parity_shards}")
+        if strat.forward_multiplier != 4:
+            parts.append(f"fm{strat.forward_multiplier}")
 
-    if strat.name == "RS" and strat.chunk_len is not None:
-        parts.append(f"cl{strat.chunk_len}")
-
-    if strat.name != "gossipsub":
-        parts.append(f"bm{int(not strat.disable_bitmap)}")
-        parts.append(f"t{strat.bitmap_threshold}")
+    if strat.relay_mode is not None:
+        parts.append(strat.relay_mode.lower())
 
     parts.append(f"n{num_nodes}")
     parts.append(str(msg_size))
