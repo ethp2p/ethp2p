@@ -1,0 +1,11 @@
+/* Inter and JetBrains Mono come from fontsource; Geist Serif is vendored variable woff2. */
+@import "@fontsource-variable/inter";
+@import "@fontsource-variable/jetbrains-mono";
+
+@font-face {
+  font-family: "Geist Serif";
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("./fonts/GeistSerifVF.woff2") format("woff2-variations");
+}
