@@ -28,13 +28,20 @@ jobs:
           go-version-file: go.mod
 
       - name: Run go vet
-        run: go vet ./...
+        run: |
+          go vet ./...
+          (cd compat/libp2p && go vet ./...)
+          (cd sim && go vet ./...)
 
-      - name: Install staticcheck
-        run: go install honnef.co/go/tools/cmd/staticcheck@latest
+      - uses: jdx/mise-action@v5
+        with:
+          install_args: golangci-lint
 
-      - name: Run staticcheck
-        run: staticcheck ./...
+      - name: Run staticcheck (via golangci-lint)
+        run: |
+          golangci-lint run --no-config --default=none --enable=staticcheck ./...
+          (cd compat/libp2p && golangci-lint run --no-config --default=none --enable=staticcheck ./...)
+          (cd sim && golangci-lint run --no-config --default=none --enable=staticcheck ./...)
 
   unit-tests:
     runs-on: ubuntu-latest
@@ -46,17 +53,24 @@ jobs:
           go-version-file: go.mod
 
       - name: Run tests
-        run: go test -race $(go list ./... | grep -v '/sim$')
+        run: go test -race ./...
 
-      - name: Run sim trace tests
-        run: go test -race -run 'TestTraceWriter|TestTracingObserver|TestGossipsubTrace|TestBuildTraceHeaderOptions|TestNodeIdentity' ./sim/...
+      - name: Run compat/libp2p tests
+        working-directory: compat/libp2p
+        run: go test -race ./...
+
+      - name: Run sim unit and trace tests
+        working-directory: sim
+        run: go test -race -run 'TestTraceWriter|TestTracingObserver|TestGossipsubTrace|TestBuildTraceHeaderOptions|TestNodeIdentity|TestObserver|TestCollector|TestScenario|TestTypes' ./...
 
   sim-cli-python:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - uses: astral-sh/setup-uv@v6
+      - uses: jdx/mise-action@v5
+        with:
+          install_args: uv
 
       - name: Run sim CLI tests
         run: cd sim/cli && uv sync && uv run python -m unittest discover -s tests
@@ -70,8 +84,9 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Run RS simnet tests
-        run: go test -race -v -run 'TestNetwork/RS' ./sim/...
+      - name: Run RS and Whole simnet tests
+        working-directory: sim
+        run: go test -race -v -run 'TestNetwork/(RS|Whole)' ./...
 
   simnet-gossipsub:
     runs-on: ubuntu-latest
@@ -83,4 +98,41 @@ jobs:
           go-version-file: go.mod
 
       - name: Run Gossipsub simnet tests
-        run: go test -race -v -run 'TestNetwork/Gossipsub' ./sim/...
+        working-directory: sim
+        run: go test -race -v -run 'TestNetwork/Gossipsub' ./...
+
+  site:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: site
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.32.0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: site/pnpm-lock.yaml
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck and editorial-lint falsifiers
+        run: pnpm run check
+
+      # The full editorial, fence-width, link and anchor gate over specs/, built as Pages ships it.
+      - name: Build for /ethp2p/
+        run: pnpm run build
+        env:
+          VITE_BASE: /ethp2p/
+
+      # Serve dist/ as GitHub Pages does (mounted at /ethp2p/, 404.html fallback) and walk it.
+      - name: Pages subpath walk
+        run: |
+          pnpm exec playwright install --with-deps chromium
+          node e2e/pages.mjs
