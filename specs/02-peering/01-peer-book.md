@@ -18,7 +18,7 @@ Keeping all peering state and planning in one deterministic, client-owned table 
 
 Each peer record carries a fixed-width 16-byte bitmask covering all 64 attestation subnets and 128 PeerDAS custody column subnets with zero dynamic allocation.
 
-The bounded in-memory table (`~10,000` records) tracks signed endpoints, exponential dial-failure backoffs, negative caching for legacy-only libp2p peers, disconnected-first capacity eviction, and generation-fenced disconnect transitions so delayed close notices never overwrite a reconnected session.
+The bounded in-memory table, sized by the client, tracks signed endpoints, a dial-failure backoff deadline supplied by the caller, negative caching for legacy-only libp2p peers, disconnected-first capacity eviction, and generation-fenced disconnect transitions so delayed close notices never overwrite a reconnected session.
 
 ### Connection planning & diverse cohorts
 

@@ -18,6 +18,8 @@ Separating topic membership, pluggable coding schemes, pre-body cryptographic ad
 stream / dgram = varint(1) || varint(kind) || payload
 ```
 
+Both carriers start with the broadcast protocol ID `1` and a kind, each a minimal unsigned varint ([unsigned varint](https://github.com/multiformats/unsigned-varint)).
+
 | Kind | Carrier | Purpose |
 | ---: | --- | --- |
 | `0` | Long-lived uni stream (`1`/dir) | Reliable topic membership (`SUB` = `1`, `UNSUB` = `2`, topic `<= 128 B`) |

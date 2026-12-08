@@ -8,9 +8,9 @@ Native `ethp2p` streams skip per-stream protocol negotiation and schedule outbou
 
 ## Motivation
 
-Disseminating a `2 MiB` block split into `32` Reed-Solomon shards opens dozens of concurrent unidirectional streams over a `25 Mbps` link.
+Disseminating a `2 MiB` block split into `32` Reed-Solomon shards opens dozens of concurrent unidirectional streams over the `25 Mbps` upload [EIP-7870](https://eips.ethereum.org/EIPS/eip-7870) recommends for attesters.
 
-Negotiating protocol strings per stream wastes round trips, while incremental stream scheduling interleaves packets across all concurrent shards.
+A protocol string on every stream adds header bytes and string handling, while incremental stream scheduling interleaves packets across all concurrent shards.
 Interleaving delays the first verifiable shard until every in-flight shard nearly finishes and stalls immediate shard forwarding.
 
 Non-incremental priority transmits shards sequentially within each urgency tier so relays verify and forward the first shard right away while keeping independent per-stream QUIC loss recovery.
@@ -23,7 +23,8 @@ stream = varint(proto_id) || protocol_bytes  # 1-5 B, != 19
 
 ### Zero-negotiation dispatch
 
-Once [HELLO](03-hello.md) commits the shared protocol set, every native stream opens directly with its minimal unsigned varint protocol ID.
+Once [HELLO](03-hello.md) commits the shared protocol set, every native stream opens directly with its minimal unsigned varint protocol ID ([unsigned varint](https://github.com/multiformats/unsigned-varint)).
+
 Unshared protocol IDs reset with `UnsupportedProtocol`, malformed headers reset with `BadHeader`, and stopped routes or saturated receive queues reset with `Closing`.
 
 ### Non-incremental RFC 9218 scheduling

@@ -4,7 +4,7 @@ status: shipped
 
 # RFC 9221 datagrams
 
-`ethp2p` carries ephemeral, latency-sensitive broadcast control hints over RFC 9221 unreliable QUIC datagrams using the same minimal protocol-prefix multiplexing as native streams.
+`ethp2p` carries ephemeral, latency-sensitive broadcast control hints over [RFC 9221](https://www.rfc-editor.org/rfc/rfc9221.html) unreliable QUIC datagrams using the same minimal unsigned varint protocol prefix as native streams ([unsigned varint](https://github.com/multiformats/unsigned-varint)).
 
 ## Motivation
 
@@ -28,11 +28,11 @@ Both outbound and inbound datagram handling use bounded `128`-slot drop-on-full 
 
 ### MTU budget & broadcast signals
 
-The transport initializes the QUIC datagram payload budget to `1,152 B` (fitting inside QUIC's `1,200 B` minimum packet) and clamps downward if the path reports a smaller maximum datagram size.
+The transport initializes the QUIC datagram payload budget to `1,152 B`, the payload left inside [QUIC](https://www.rfc-editor.org/rfc/rfc9000.html#section-14)'s `1,200 B` minimum packet after the short header, AEAD tag, and DATAGRAM frame overhead, and clamps downward if the path reports a smaller maximum datagram size.
 
 Each protocol's available payload cap subtracts its encoded protocol-prefix length, reporting `0` when datagrams are unavailable or the protocol is unnegotiated.
 
-Broadcast uses datagrams for `ENOUGH` completion notices (kind `3`, `~41 B` on `"blocks"`) and Reed-Solomon advisory inventory hints (kind `4`, `~73 B` on `"blocks"`).
+Broadcast uses datagrams for `ENOUGH` completion notices (kind `3`, `40 B` payload on `"blocks"`) and Reed-Solomon advisory inventory hints (kind `4`, `72 B` payload on `"blocks"`).
 When datagrams are unavailable or dropped, broadcast falls back to stream-level `STOP_SENDING(Redundant)`.
 
 ## Limits & caveats

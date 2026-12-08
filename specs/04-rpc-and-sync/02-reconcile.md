@@ -8,7 +8,7 @@ status: shipped
 
 ## Motivation
 
-Broadcasting full post-quantum mempool witnesses or raw transaction-hash inventories on a fixed heartbeat saturates `25 Mbps` home-staker uplinks even when two neighbors hold nearly identical sets, and exposes static mempool contents to passive network scrapers.
+Broadcasting full post-quantum mempool witnesses or raw transaction-hash inventories on a fixed heartbeat saturates the `25 Mbps` upload [EIP-7870](https://eips.ethereum.org/EIPS/eip-7870) recommends for attesters even when two neighbors hold nearly identical sets, and exposes static mempool contents to passive network scrapers.
 
 Algebraic set reconciliation transmits wire traffic proportional only to the symmetric difference size `t` rather than total set size, keeping reconciliation compact as mempool and witness volumes grow.
 
@@ -19,6 +19,8 @@ request  = varint(scope) || varint(capacity_t)
 response = varint(byte_len) || odd_syndromes[8 * t]
            # exact 8 * t bytes verified before allocation
 ```
+
+Framing uses the native minimal unsigned varint for the scope, capacity, and length fields ([unsigned varint](https://github.com/multiformats/unsigned-varint)).
 
 ### Compact sketches & epoch salting
 

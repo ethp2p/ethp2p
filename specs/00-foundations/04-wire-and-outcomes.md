@@ -4,11 +4,11 @@ status: shipped
 
 # Wire framing & outcome codes
 
-`ethp2p` defines a minimal unsigned varint protocol prefix, length-delimited type-length-payload (TLP) stream frames, and a partitioned one-byte outcome-code space shared across every native stream, datagram, and connection close.
+`ethp2p` defines a minimal unsigned varint protocol prefix ([unsigned varint](https://github.com/multiformats/unsigned-varint)), length-delimited type-length-payload (TLP) stream frames, and a partitioned one-byte outcome-code space shared across every native stream, datagram, and connection close.
 
 ## Motivation
 
-Opening many short-lived streams per slot rules out per-stream string negotiation.
+Every native stream and datagram carries a protocol ID, and a string ID costs tens of bytes per header where the native varint costs at most five.
 Sharing one physical QUIC connection across multiple protocols also requires bounded, pre-allocation frame parsing and unambiguous error reasons on every stream reset or connection close.
 
 ## Technical details
@@ -21,7 +21,7 @@ wire_code      = (value << 1) | ns   # 0=stack, 1=protocol
 
 ### Protocol prefixes & TLP frames
 
-Every native stream and datagram begins with a canonical minimal-length 1–5 byte unsigned LEB128 protocol ID (`<= 2^32 - 1`; non-minimal encodings are rejected).
+Every native stream and datagram begins with a minimal unsigned varint protocol ID of at most `5` bytes for a 32-bit value (`<= 2^32 - 1`; non-minimal encodings are rejected).
 
 ID `0` is [HELLO](../01-transport/03-hello.md) control, `1` is [broadcast](../03-broadcast/01-framework-and-protocol.md), and `19` (`0x13`) is globally reserved so `ethp2p_0p` distinguishes libp2p's `/multistream/1.0.0\n` prefix in one byte; all other IDs are deployment-assigned.
 
@@ -30,7 +30,7 @@ Decoders check the declared payload length against the caller's byte cap before 
 
 ### Partitioned outcome codes
 
-Outcome values below `32` fit in a single QUIC varint byte.
+Outcome values below `32` fit in a single [QUIC varint](https://www.rfc-editor.org/rfc/rfc9000.html#section-16) byte.
 Connection closes (`CONNECTION_CLOSE`, frame type `0x1d`) carry even stack codes only, while stream resets (`RESET_STREAM` and `STOP_SENDING`) carry either stack or protocol codes:
 
 | Namespace | Wire code | Name | Meaning |

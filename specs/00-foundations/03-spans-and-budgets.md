@@ -8,7 +8,7 @@ Consensus-timed spans and shared uplink budgets let an Ethereum client own its s
 
 ## Motivation
 
-Under EIP-7870's `25 Mbps` home-staker uplink envelope, background historical sync or mempool reconciliation can saturate the link and delay slot-critical blocks or attestations.
+At the `25 Mbps` upload [EIP-7870](https://eips.ethereum.org/EIPS/eip-7870) recommends for attesters, background historical sync or mempool reconciliation can saturate the link and delay slot-critical blocks or attestations.
 
 Without shared pre-stream bandwidth gating and live reprioritization tied to the consensus clock, lower-priority workloads hold QUIC stream credit and consume congestion-window space during the tightest part of a slot.
 

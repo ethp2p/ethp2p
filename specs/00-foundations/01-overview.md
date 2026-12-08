@@ -9,9 +9,9 @@ Its layers align with Ethereum's slot clock, patent-unencumbered CROPS principle
 
 ## Motivation
 
-Ethereum nodes carry multi-megabyte blocks, data-availability blobs, and post-quantum proofs across home-staker links bounded by EIP-7870's `25 Mbps` uplink envelope.
+Ethereum nodes carry multi-megabyte blocks, data-availability blobs, and post-quantum proofs across home-staker links, where [EIP-7870](https://eips.ethereum.org/EIPS/eip-7870) recommends `25 Mbps` upload for attesters and records `15 Mbps` as the minimum it tested.
 
-Negotiating protocol strings per stream, coordinating peer policies inside separate networking managers, and forwarding whole objects sequentially across gossip meshes add round trips, duplicate traffic, and multi-hop latency within tight slot deadlines.
+A protocol string on every stream, peer policies split across separate networking managers, and whole-object forwarding across gossip meshes add header bytes, duplicate traffic, and multi-hop latency within tight slot deadlines.
 
 ## Technical details
 
@@ -27,7 +27,8 @@ Wire & framing      minimal varint headers, TLP, outcomes
 ### Layered boundaries
 
 `ethp2p` splits networking into six layers while leaving the consensus clock, peer selection, and eviction policy entirely with the client.
-Peers negotiate numeric protocol IDs once in [HELLO](../01-transport/03-hello.md), so every later stream or datagram starts with a 1-byte protocol prefix and zero per-stream negotiation.
+
+Each peer sends its protocol ID set once in [HELLO](../01-transport/03-hello.md), and both compute the same shared set, so every later stream or datagram starts with an unsigned varint protocol ID prefix ([unsigned varint](https://github.com/multiformats/unsigned-varint)).
 
 ### Coexistence, scheduling & dissemination
 
@@ -40,7 +41,7 @@ Dual-stack peers run native `ethp2p` and legacy libp2p traffic over one UDP sock
 
 Peer discovery stays outside the core transport and stack; clients feed signed [ENRs](05-enr.md) from an external discovery layer.
 
-Protocol `0` (control), `1` (broadcast), and `19` (libp2p multistream prefix) are globally fixed, whereas numeric IDs for RPC, set reconciliation, oblivious pull, and host facades are deployment-assigned and require mutual agreement.
+Protocol `0` (control), `1` (broadcast), and `19` (libp2p multistream prefix) are globally fixed, whereas the IDs for RPC, set reconciliation, oblivious pull, and host facades are assigned by deployment configuration and must match on both sides.
 
 ## Upcoming work
 

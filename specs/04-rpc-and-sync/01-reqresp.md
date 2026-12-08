@@ -10,7 +10,7 @@ status: shipped
 
 Ethereum consensus clients execute many typed request/response methods (such as status handshakes, block range queries, and blob sidecar fetches) across frequent fork upgrades.
 
-Paying a per-stream `multistream-select` negotiation round trip on every RPC inflates tail latency and complicates stream teardown, while mixing application errors into transport resets obscures fault attribution.
+A `multistream-select` protocol string on every RPC costs header bytes and string handling, while mixing application errors into transport resets obscures fault attribution.
 
 ## Technical details
 
@@ -23,6 +23,7 @@ response = *(status[1] || pre(ctx) || pre(payload)) || FIN
 ### Zero-negotiation framing & limits
 
 Once [HELLO](../01-transport/03-hello.md) admits the deployment's RPC protocol ID, each call opens one bidirectional stream and immediately writes `(method, version, body)` followed by `FIN`.
+The method, version, and length fields are minimal unsigned varints ([unsigned varint](https://github.com/multiformats/unsigned-varint)).
 
 Handlers register and unregister dynamically across fork boundaries, keeping serialization codecs (such as SSZ/Snappy) and peer selection outside the RPC framing layer.
 
