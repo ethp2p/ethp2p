@@ -25,6 +25,17 @@ When in doubt about voice, structure, or density, match [HELLO & protocol inters
   Cite only the concrete numbers a protocol engineer needs and list implementing packages in `## Implementation notes`.
 - **Explicit honesty:** State real protocol limits, preconditions, and non-goals plainly in `## Limits & caveats`, and keep roadmap items and kill criteria in `## Upcoming work`.
 
+## Precision rules
+
+- **Describe the baseline as it runs:** Do not charge another stack a cost that its optimized path avoids, such as a round trip that libp2p's lazy multistream-select does not take because it sends the protocol id and the first payload bytes in one packet.
+- **No unsourced magnitudes:** Every count, rate, or size names a code constant, a cited standard, or a measurement, and an estimate is marked as one or omitted.
+- **Separate configuration from computation:** A protocol id is fixed in the registry and assigned once, while the shared set is computed per connection by intersection; do not use one verb for both.
+- **Write in the direction of the wire:** State what a peer sends, then what a receiver does with it, and never describe a receiver's local inputs as protocol messages ("each peer sends its own set", not "the wire carries two sets").
+- **Name the standard, do not explain it:** For a wire encoding, name the specific one and cite it (`unsigned varint`) instead of explaining how the encoding works.
+- **State properties by name:** When a result depends on commutativity, determinism, symmetry, or independence from the initiator role, name the property and say what makes it hold.
+- **Use the term of art:** Say protocol id or identifier, not number, and shared set or active set, not table, rather than replacing an established term with a plainer synonym.
+- **Review before rewriting:** A pass over the notes starts with findings and applies targeted fixes, and tree, filenames, titles, and section anatomy stay as they are unless the user asks for a structural change.
+
 ## Structure & length
 
 - **`shipped` notes (~45–75 lines, hard cap `<= 110` body lines except `07-benchmarks/`):**
@@ -51,7 +62,7 @@ See `.agents/skills/ethp2p-writing/SKILL.md` for the full writing standard; key 
 | Pattern | BAD (do not write) | GOOD (write this instead) |
 | --- | --- | --- |
 | Polemical framing | *"When a networking library runs its own hidden peer policies, Ethereum clients end up fighting the stack."* | *"When both the client and the networking layer manage peers (evicting, scoring, throttling, or retrying dials), their policies can conflict."* |
-| Motivational dramatization | *"Opening thousands of short-lived streams per slot leaves no budget for negotiation, burning uplink and exhausting tight slot deadlines."* | *"Negotiating protocol strings on every new stream adds round trips and framing overhead to every shard and RPC."* |
+| Motivational dramatization | *"Opening thousands of short-lived streams per slot leaves no budget for negotiation, burning uplink and exhausting tight slot deadlines."* | *"Every shard and every request opens its own stream, and each stream carries a protocol id; a string id costs tens of bytes per header."* |
 | Jargon stacks | *"erasure-coded cut-through forwarding"*, *"store-and-forward serialization"*, *"agile identity"* | *"forwarding each verified shard before full reconstruction"*, *"waiting to receive and validate the whole object at each hop"*, *"identity"* |
 
 ## Verification
