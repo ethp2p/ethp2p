@@ -4,75 +4,95 @@ status: shipped
 
 # Reed-Solomon & receiver-steered broadcast
 
-Reed-Solomon broadcast (scheme ID `2`) splits large objects into erasure-coded shards, commits each shard under a Merkle root, and forwards a shard as soon as its proof verifies.
-The receiver reserves shard indexes and steers senders with inventory hints, so neighbors do not stream the same shard twice.
+Reed-Solomon broadcast (scheme ID `2`) encodes an object into `n` shards under a Merkle root, any `k` of which reconstruct it, and relays forward each shard once its proof verifies.
+To keep neighbors from sending it the same shard twice, a receiver accepts one stream per shard index and advertises which shards it has and which it is receiving.
 
 ## Motivation
 
-An attester's uplink is finite.
-A receiver needs `k` distinct shards, the mesh has more senders than that, and without steering several neighbors can choose the same shard index for the same receiver.
+A node receives shards from several neighbors at once, and each neighbor chooses which shard to send without knowing what the others chose.
+When two choose the same index, the receiver pays for a full shard body that brings it no closer to `k`.
 
-[EIP-7870](https://eips.ethereum.org/EIPS/eip-7870) recommends `25 Mbps` upload for attesters and records `15 Mbps` as the minimum it tested.
-We plan against `25 Mbps`, which is a recommendation with a buffer, not a protocol bound.
+A duplicate of a shard already held is inexpensive, because the index travels in the stream head and the receiver stops the stream before the body.
+The expensive duplicate is concurrent: two bodies for one index in flight together.
 
-Without steering the receiver downloads and verifies duplicates before it can reconstruct, and a slow sender can hold a shard slot open until the receiver resets its stream.
-So the receiver, not the sender, decides what arrives next.
+Only the receiver knows what it holds and what is already in flight to it, so the receiver arbitrates, at the cost of per-index state, a lease timer, and one datagram to every topic member per reservation change.
+Random Linear Network Coding avoids the collision, since every coded piece is useful, but policy excludes it as patent encumbered.
 
 ## Technical details
 
-### Erasure coding & immediate shard forwarding
+```text
+shard stream = varint(1) || varint(2) || SHARD_HEAD || body
+piece header = index[2 BE] || siblings[32 * depth]
+params       = k[2 BE] || n[2 BE] || [hash_tag = 1]
+leaf   = H(0x00 || index[2] || body)
+pad    = H(0x02 || index[2])          # n <= index < 2^depth
+parent = H(0x01 || left || right)
 
-The origin encodes an object into `k = 16` data shards and `p = 16` parity shards by default, `n = 32` in total.
-The code is systematic, so the first `k` shards hold the object's own bytes and any `k` verified shards reconstruct it ([RFC 5510](https://www.rfc-editor.org/rfc/rfc5510.html)).
+bitmaps = epoch[8] || seq[8] || have[8] || receiving[8]
+          # little-endian; bit i stands for shard index i
+```
 
-The origin commits all `n` shard bodies under a domain-separated Merkle tree.
-A shard header carries its index and an `O(log n)` authentication branch, so a receiver verifies the body against the root without holding the other bodies.
+### Coding & commitment
 
-Classical manifests carry `4` parameter bytes: `k` and `n`, each a big-endian `uint16`.
-The PQAI form appends a hash tag for `5` bytes, so a node cannot read a manifest under the wrong hash.
+The origin splits an object of `L` bytes into `k` data shards of `ceil(L / k)` bytes and derives `p` parity shards; the defaults are `k = 16` and `p = 16`.
+The code is systematic: the data shards are the object itself, and any `k` of the `n = k + p` shards reconstruct it.
 
-The tree uses SHA-256 ([FIPS 180-4](https://csrc.nist.gov/pubs/fips/180-4/upd1/final)) in the Classical regime and Keccak-256 ([Keccak](https://keccak.team/keccak_specs_summary.html)) in the PQAI regime.
+Each shard is a leaf of a Merkle tree padded to a power of two, and travels with its index and the `ceil(log2 n)` sibling hashes that authenticate it against the root: at `n = 32`, a `162 B` header on each `128 KiB` shard of a `2 MiB` object.
 
-A relay admits the manifest and the evidence before it reads the shard body, verifies the branch, and forwards the shard at once instead of waiting for the whole object.
+`H` is SHA-256 ([FIPS 180-4](https://csrc.nist.gov/pubs/fips/180-4/upd1/final)) in the Classical regime and Keccak-256 ([Keccak](https://keccak.team/keccak_specs_summary.html)) in the PQAI regime, whose manifests carry the extra tag byte.
+A node rejects manifests of the other regime, and manifests whose `k` or `n` differ from its own configuration.
 
-Relay fan-out is `4` sends per shard index, counted as sends completed plus sends in flight.
-The cap does not wait for acknowledgements, and the origin is not subject to it.
+### Immediate forwarding
 
-Once the receiver holds `k` verified shards it has what it needs: it cancels the readers still open, sends `ENOUGH` in datagram kind `3` so peers stop tail sends, and starts decoding.
-`ENOUGH` rides [RFC 9221](https://www.rfc-editor.org/rfc/rfc9221.html) datagrams.
+Every shard stream opens with `SHARD_HEAD` ([broadcast framework](01-framework-and-protocol.md)), which carries the manifest and the client's evidence; the client admits the object on its first stream, before any body is read.
+A relay then forwards each shard as soon as its branch verifies, without waiting to hold `k`.
 
-When the hint is lost, the extra shards still arrive, and the receiver answers each one it already holds with `STOP_SENDING(Redundant)` ([QUIC](https://www.rfc-editor.org/rfc/rfc9000.html#section-19.5)).
+A relay forwards a shard to at most `4` peers by default, counting transfers completed and in flight; the origin is not capped.
 
-### Piece reservations, leases & inventory hints
+On verifying its `k`th shard, a receiver resets its remaining inbound streams with `Closing`, sends `ENOUGH` (datagram kind `3`) to every topic member, and decodes.
+A peer that receives `ENOUGH` cancels its transfers in flight for that object.
 
-For each shard index the receiver allows one active reader and parks one alternate offer.
-A third concurrent offer for that index is rejected with `Closing`.
+### Reservations & leases
 
-The active reader holds a `300 ms` lease scaled to the serve window.
-The receiver derives a byte floor from the shard size and the time left, and a reader below the floor loses the slot to the parked alternate.
+A receiver reserves each shard index for one inbound stream and holds at most one further stream in standby, deciding from `SHARD_HEAD` before it reads a body:
 
-The receiver advertises inventory as `64`-bit `have` and `busy` masks plus an epoch and a sequence, in datagram kind `4`.
-On topic `"blocks"` the payload is `72 B`: kind, length, the `6 B` topic, `32 B` object id, and a `32 B` snapshot.
+| Condition on arrival | Response |
+| --- | --- |
+| Object already decoded or retired | `STOP_SENDING(Redundant)` (`3`), and `ENOUGH` is resent |
+| Shard `i` already verified | `STOP_SENDING(Redundant)` (`3`) |
+| Index `i` unreserved | The stream becomes active and its body is read |
+| Index `i` reserved, no standby | The stream is held unread as standby |
+| Index `i` reserved, standby present | `STOP_SENDING(Closing)` (`20`) |
+| Scheme, `k`, `n`, or header length invalid; manifest conflicts | `STOP_SENDING(Refused)` (`2`) |
 
-A sender skips indexes the receiver has or is busy on.
-The hint is advisory: nothing depends on it arriving.
+While a standby waits, the receiver checks every `300 ms` that the active stream has kept pace to complete the shard by its read deadline; one that falls behind is reset with `Closing` and the standby takes its place.
+The standby also takes over when the active stream fails, and is reset with `Redundant` once the active stream's shard verifies.
+
+### Have & receiving bitmaps
+
+A receiver advertises two 64-bit bitmaps per object: `have`, the shards it has verified, and `receiving`, the indexes currently reserved.
+It sends both to every topic member in datagram kind `4` each time a reservation opens or closes; on topic `"blocks"` the datagram is `72 B` after the protocol prefix.
+
+A sender never sends a shard marked in `have`, and cancels a transfer in flight for one.
+It defers shards marked in `receiving`, sending one only when no other shard is eligible, and discards a `receiving` bitmap after `350 ms`.
+
+A sender ignores a datagram that is not newer by `(epoch, seq)`, that sets a bit at or above `n`, or that marks one shard in both bitmaps.
 
 ## Limits & caveats
 
-Above `n = 64` a mask cannot address a shard, so the receiver emits no snapshot and senders fall back to selection without hints.
-Reservations still work; only the hint is lost.
+The Merkle root authenticates each shard but not the code: nothing checks that the committed shards form a codeword.
+A faulty origin can commit shards that decode to different objects depending on which `k` a node receives, and only the client's validation of the decoded object detects it.
 
-Classical and PQAI manifests are deliberately incompatible, so one topic cannot mix SHA-256 and Keccak-256 roots.
+This note does not specify the parity construction, so an independent implementation cannot yet reproduce a root from it.
+`k`, `n`, and the hash are fixed per topic, and changing any of them requires every node to change together.
 
-Datagrams are lossy.
-Completion rests on proof checks, reservations, and stream resets, never on a datagram arriving.
+The lease acts only when a standby exists: a lone slow sender holds its index until the read deadline, the earlier of `10 s` and the end of the serve window.
 
-Random Linear Network Coding is out of scope: project policy excludes it because it is patent encumbered.
+The bitmaps cover `n <= 64`; above that none are sent and reservations operate alone.
+Datagrams can be lost, so completion depends on proofs, reservations, and stream resets, never on a bitmap or `ENOUGH` arriving.
 
-PeerDAS is a different construction.
-It already codes each blob's row and assigns custody to columns, and `DataColumnSidecar` carries `kzg_commitments` and per-cell `kzg_proofs` ([consensus specs](https://github.com/ethereum/consensus-specs/blob/master/specs/fulu/das-core.md#datacolumnsidecar)).
-
-A cross-blob parity shard has no commitment to verify against, which is the open problem for 2D Reed-Solomon, not an alignment with custody columns.
+PeerDAS differs in construction: it extends each blob along its row, and its sidecars carry KZG commitments and cell proofs ([consensus specs](https://github.com/ethereum/consensus-specs/blob/master/specs/fulu/das-core.md#datacolumnsidecar)).
+A parity shard across blobs has no commitment to verify against, the open problem for 2D Reed-Solomon.
 
 ## Upcoming work
 
@@ -80,10 +100,14 @@ Follow-up work covers migration between SHA-256 and Keccak-256 topics, congestio
 
 ## Implementation notes
 
-`broadcast/rs/` implements systematic RS encoding and decoding, the two Merkle hash regimes, manifest validation, and proof verification.
+`broadcast/rs/` implements coding, manifests, shard selection, and the bitmaps (`rs.go`) and the Merkle tree (`merkle.go`).
+`broadcast/reservation.go` implements reservations and leases; the code names the `receiving` bitmap `busy`.
 
-`broadcast/` (`reservation.go`, `wire.go`, `peer.go`) implements `VerifiedCutThrough`, indexed reader reservations, proportional leases, `ENOUGH`, `STOP_SENDING(Redundant)`, and kind `4` inventory hints over the async drop-on-full datagram queue.
+Parity is computed by `klauspost/reedsolomon` `v1.12.5`: the Backblaze JavaReedSolomon construction over `GF(2^8)` up to `256` shards and Leopard over `GF(2^16)` beyond, with shards padded to `64 B`.
+The scheme caps `n` at `1,024` and coding memory at `128 MiB` per object.
 
-On `500`-node Shadow (`2.0 MiB`, `k = 16`, `p = 16`, `fm = 4`), receiver-steered RS delivers `499/499` at `2,110 ms` p99 (`5.1×` faster than stock `go-libp2p` `GossipSub`).
+On the `500`-node Shadow run (`2.0 MiB`, defaults), `RS steered` lowers `p99` from `2,407 ms` to `2,110 ms` and wire bytes by `20.4%` against `RS baseline` on the first message ([benchmarks](../07-benchmarks/01-shadow-and-simnet.md)).
+Redundant verified shards fall from `8–9` at `p50` to `0`, counting fully verified bodies only.
 
-It cuts total wire bytes `-20.4%` versus unsteered RS push and drops redundant verified shards from `8–9` (`p50`) / `17–19` (`p99`) to `0 / 0` (see [500-node Shadow & Tier-1 Simnet benchmarks](../07-benchmarks/01-shadow-and-simnet.md)).
+No option in this tree selects the `RS baseline` arm, so the comparison cannot be rerun here.
+The `GossipSub` arm (`D = 8`) reaches `p99` at `10,698 ms`, `5.1×` slower.

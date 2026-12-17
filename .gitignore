@@ -25,3 +25,13 @@ ref/
 .DS_Store
 
 .agents/
+!/.agents/
+/.agents/*
+!/.agents/skills/
+/.agents/skills/*
+!/.agents/skills/ethp2p-writing/
+/.agents/skills/ethp2p-writing/*
+!/.agents/skills/ethp2p-writing/SKILL.md
+!/.agents/skills/ethp2p-writing/references/
+/.agents/skills/ethp2p-writing/references/*
+!/.agents/skills/ethp2p-writing/references/physical-constraints.md

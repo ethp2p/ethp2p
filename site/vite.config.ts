@@ -5,7 +5,7 @@ import { defineConfig, type Plugin } from 'vite'
 import react from '@vitejs/plugin-react'
 import tailwind from '@tailwindcss/vite'
 import { parse } from 'yaml'
-import { LONG_FORM, TREE, type LeafDef } from './src/tree.ts'
+import { TREE, type LeafDef } from './src/tree.ts'
 import { hrefs, lintNote } from './src/lint.ts'
 import { idsOf, toHtml } from './src/render.ts'
 import { normalizeBase, withBase } from './src/base.ts'
@@ -106,7 +106,7 @@ function validate() {
       continue
     }
     const { meta, text, offset } = split(page.file)
-    errs.push(...lintNote({ file: page.file, meta, body: text, offset, status: page.status, longForm: LONG_FORM.has(page.file) }))
+    errs.push(...lintNote({ file: page.file, meta, body: text, offset, status: page.status }))
     docs.set(page.url, { page, doc: load(page, errs) })
   }
   // Every #anchor against the ids its target actually renders.

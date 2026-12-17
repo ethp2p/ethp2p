@@ -1,6 +1,6 @@
 // Falsifiers for the editorial gate (src/lint.ts): every rule must reject its violation and
 // accept its look-alikes. Runs in plain Node (type stripping), no build needed: `pnpm run check`.
-import { CAP, columns, hrefs, lintNote, MAX_FENCE_COLS, MAX_PARA_CHARS, PROPOSAL_BANNER } from '../src/lint.ts'
+import { columns, hrefs, lintNote, MAX_FENCE_COLS, PROPOSAL_BANNER } from '../src/lint.ts'
 import { normalizeBase, stripBase, withBase } from '../src/base.ts'
 
 const shipped = body => ({ file: 'specs/00-x/01-a.md', meta: { status: 'shipped' }, body, offset: 4, status: 'shipped' })
@@ -60,39 +60,25 @@ expect('banner below prose', lintNote(proposal(PROPOSAL().replace(PROPOSAL_BANNE
 expect('banner in a fence', lintNote(proposal(PROPOSAL().replace(PROPOSAL_BANNER, `\`\`\`text\n${PROPOSAL_BANNER}\n\`\`\``))), 'opens with')
 expect('shipped with banner', lintNote(shipped(SHIPPED().replace('Why.', PROPOSAL_BANNER))), 'shipped note carries')
 
-// Length caps (body lines, front matter excluded; the templates are 18 + n lines), waived only
-// for long-form notes.
-const long = n => SHIPPED(Array.from({ length: n }, (_, i) => `- line ${i}`).join('\n'))
-const longP = n => PROPOSAL(Array.from({ length: n }, (_, i) => `- line ${i}`).join('\n'))
-expect('shipped exactly at cap', lintNote(shipped(long(CAP.shipped - 18))), null)
-expect('shipped one over cap', lintNote(shipped(long(CAP.shipped - 17))), `${CAP.shipped + 1} body lines > the shipped cap of ${CAP.shipped}`)
-expect('proposal exactly at cap', lintNote(proposal(longP(CAP.proposal - 18))), null)
-expect('proposal one over cap', lintNote(proposal(longP(CAP.proposal - 17))), `${CAP.proposal + 1} body lines > the proposal cap of ${CAP.proposal}`)
-expect('caps are 110 / 80', CAP.shipped === 110 && CAP.proposal === 80 ? [] : ['caps changed'], null)
-expect('long form waives the cap', lintNote({ ...shipped(long(200)), longForm: true }), null)
+// Notes follow the argument, including analyses without an implementation section.
+const analysis = `## Aggregate capacity
 
-// Anatomy: exactly Motivation → Technical details → Limits & caveats → (Upcoming work) →
-// Implementation notes for shipped; Limits optional and Upcoming required for proposals.
-const H = (...names) => `# A\n\nWhy.\n\n${names.map(n => `## ${n}\n\n- x\n`).join('\n')}`
-const M = 'Motivation', T = 'Technical details', L = 'Limits & caveats', U = 'Upcoming work', I = 'Implementation notes'
-expect('shipped with upcoming work', lintNote(shipped(H(M, T, L, U, I))), null)
-expect('shipped without upcoming work', lintNote(shipped(H(M, T, L, I))), null)
-expect('shipped missing limits', lintNote(shipped(H(M, T, U, I))), 'missing "## Limits & caveats" before "## Upcoming work"')
-expect('shipped missing implementation notes', lintNote(shipped(H(M, T, L))), 'missing "## Implementation notes"')
-expect('shipped upcoming before limits', lintNote(shipped(H(M, T, U, L, I))), '"## Limits & caveats" is not next')
-expect('shipped repeated section', lintNote(shipped(H(M, T, L, T, I))), '"## Technical details" is not next')
-expect('unknown section', lintNote(shipped(H(M, T, 'Wire format', L, I))), '"## Wire format" is not next')
-expect('old anatomy fails', lintNote(shipped(H('How it works', L, 'Code'))), '"## How it works" is not next')
-expect('subsections are ###', lintNote(shipped(H(M, T, L, I).replace('## Technical details\n', '## Technical details\n\n### Wire format\n'))), null)
-expect('heading in a fence is not a section', lintNote(shipped(H(M, T, L, I).replace('## Motivation\n', '## Motivation\n\n```md\n## Design\n```\n'))), null)
-expect('proposal with limits', lintNote(proposal(PROPOSAL().replace('## Upcoming work', '## Limits & caveats\n\n- l\n\n## Upcoming work'))), null)
-expect('proposal missing upcoming work', lintNote(proposal(PROPOSAL().replace('## Upcoming work', '## Limits & caveats'))), 'missing "## Upcoming work" before "## Implementation notes"')
-expect('proposal limits after upcoming', lintNote(proposal(PROPOSAL().replace('## Implementation notes', '## Limits & caveats\n\n## Implementation notes'))), '"## Limits & caveats" is not next')
-expect('long form keeps the anatomy', lintNote({ ...shipped(H(M, 'Results', I)), longForm: true }), '"## Results" is not next')
+Each receiver contributes its own uplink as soon as it has a piece that another participant needs.
+The bound credits every peer with its full capacity from the outset, although only the origin initially holds the object.
+How closely the mesh approaches that bound depends on the distribution of useful pieces and on when each relay can authenticate them.
 
-// Quarantine: Go tooling and project archaeology live in ## Implementation notes, nowhere above.
+## Results
+
+${Array.from({ length: 128 }, (_, i) => `- Trial ${i + 1}`).join('\n')}`
+expect('analytical note', lintNote(shipped(`# Capacity\n\n${analysis}`)), null)
+expect('proposal with experimental design', lintNote(proposal(`# Scheduling\n\n${PROPOSAL_BANNER}\n\n${analysis}`)), null)
+expect('alternatives follow implementation notes', lintNote(shipped(SHIPPED('', '## Alternatives considered\n\nOne stream per message.'))), null)
+expect('implementation scope ends at next section', lintNote(shipped(SHIPPED('', '## Alternatives considered\n\nSee conn.go.'))), 'Go source file')
+expect('subheadings and fences stay inside implementation notes', lintNote(shipped(SHIPPED('', '### Library\n\n```text\n## Example\n```\n\nconn.go'))), null)
+
+// Quarantine: Go tooling and project archaeology live in ## Implementation notes, nowhere else.
 for (const term of ['quic-go', 'go-libp2p', 'go-libp2p-pubsub', 'testing/synctest', 'crypto/subtle', 'Go 1.27', 'Go  1.26', 'conn.go', 'broadcast/rs/rs.go', 'stack_test.go', 'bake-off', 'Bake-off', 'Simnet', 'simnet']) {
-  expect(`"${term}" above implementation notes`, lintNote(shipped(SHIPPED(`It uses ${term} here.`))), 'above "## Implementation notes"')
+  expect(`"${term}" outside implementation notes`, lintNote(shipped(SHIPPED(`It uses ${term} here.`))), 'outside "## Implementation notes"')
   expect(`"${term}" in implementation notes`, lintNote(shipped(SHIPPED('', `- It uses ${term} here.`))), null)
 }
 expect('quarantine reaches inline code', lintNote(shipped(SHIPPED('Built on `quic-go`.'))), 'Go library "quic-go"')
@@ -104,7 +90,7 @@ expect('link URLs are not text', lintNote(shipped(SHIPPED('See [QUIC](https://gi
 expect('reference definitions are not text', lintNote(shipped(SHIPPED('See [QUIC][q].\n\n[q]: https://github.com/quic-go/quic-go'))), null)
 expect('look-alikes pass', lintNote(shipped(SHIPPED("libp2p peers, Go's TLS defaults, a simulation, algorithm.gov, ethp2p.Go, Go 2 drafts."))), null)
 expect('benchmarks are exempt', lintNote({ ...shipped(SHIPPED('Simnet, quic-go and the bake-off.')), file: 'specs/07-benchmarks/01-x.md' }), null)
-expect('no implementation notes: whole note is quarantined', lintNote(shipped(H(M, T, L).replace('- x', '- quic-go'))), 'Go library')
+expect('no implementation notes: whole note is quarantined', lintNote(shipped('# Transport\n\nUses quic-go.')), 'Go library')
 
 // Fence width: no fenced line wider than 62 columns (the reading column, no sideways scroll).
 const fence = (line, info = 'text') => SHIPPED(`\`\`\`${info}\n${line}\n\`\`\``)
@@ -118,12 +104,11 @@ expect('box drawing one over', lintNote(shipped(fence('─'.repeat(63)))), '63 c
 expect('tabs expand to stops of 8', lintNote(shipped(fence('\t'.repeat(7) + 'x'.repeat(7)))), '63 cols > 62')
 expect('tab stops, not +8', columns('abc\tx') === 9 && columns('\t\t') === 16 ? [] : [`columns: ${columns('abc\tx')}`], null)
 expect('fence cap applies in implementation notes', lintNote(shipped(SHIPPED('', `\`\`\`go\n${'z'.repeat(63)}\n\`\`\``))), '63 cols > 62')
-expect('fence cap applies to long form', lintNote({ ...shipped(fence('x'.repeat(90))), longForm: true }), '90 cols > 62')
 expect('fence cap in an indented list fence', lintNote(shipped(SHIPPED(`- x\n\n  \`\`\`text\n  ${'w'.repeat(61)}\n  \`\`\``))), '63 cols > 62')
 expect('a wide prose line is not a fence', lintNote(shipped(SHIPPED('p'.repeat(200)))), null)
 expect('a wide inline code span is not a fence', lintNote(shipped(SHIPPED(`\`${'c'.repeat(100)}\``))), null)
-expect('### subsections in limits', lintNote(shipped(H(M, T, L, I).replace('## Limits & caveats\n', '## Limits & caveats\n\n### Loss\n\n- l\n\n### Churn\n'))), null)
-expect('#### is sub-structure too', lintNote(shipped(H(M, T, L, I).replace('## Technical details\n', '## Technical details\n\n#### Frame\n'))), null)
+expect('### subsections in limits', lintNote(shipped(SHIPPED().replace('## Limits & caveats\n', '## Limits & caveats\n\n### Loss\n\n- l\n\n### Churn\n'))), null)
+expect('#### is sub-structure too', lintNote(shipped(SHIPPED().replace('## Technical details\n', '## Technical details\n\n#### Frame\n'))), null)
 
 // The deploy base: clean app paths in, base-prefixed URLs out, and back.
 const eq = (name, got, want) => expect(name, got === want ? [] : [`${JSON.stringify(got)} ≠ ${JSON.stringify(want)}`], null)
@@ -153,19 +138,6 @@ expect('em-dash in fenced block allowed', lintNote(shipped(SHIPPED('```text\na �
 expect('em-dash in link URL allowed', lintNote(shipped(SHIPPED('[note](https://example.com/a—b)'))), null)
 expect('en-dash range allowed', lintNote(shipped(SHIPPED('Payloads span 256 KiB–2 MiB.'))), null)
 expect('hyphen allowed', lintNote(shipped(SHIPPED('Zero-negotiation streams.'))), null)
-
-// Paragraph length cap: consecutive non-empty prose lines joined with spaces must be <= 350 chars.
-expect('para cap is 350', MAX_PARA_CHARS === 350 ? [] : ['para cap changed'], null)
-expect('paragraph at 350 chars passes', lintNote(shipped(SHIPPED(`\n${'a'.repeat(350)}`))), null)
-expect('paragraph at 351 chars fails', lintNote(shipped(SHIPPED(`\n${'a'.repeat(351)}`))), 'paragraph is 351 chars > 350 char cap; split into shorter paragraphs')
-expect('multi-line paragraph joined with spaces fails at start line', lintNote(shipped(SHIPPED(`\n${'a'.repeat(180)}\n${'b'.repeat(180)}`))), 'specs/00-x/01-a.md:8: paragraph is 361 chars > 350 char cap')
-expect('split paragraphs separated by blank line pass', lintNote(shipped(SHIPPED(`\n${'a'.repeat(180)}\n\n${'b'.repeat(180)}`))), null)
-expect('long table row is not a prose paragraph', lintNote(shipped(SHIPPED(`\n| ${'t'.repeat(380)} |`))), null)
-expect('long list item is not a prose paragraph', lintNote(shipped(SHIPPED(`\n- ${'l'.repeat(380)}`))), null)
-expect('long indented list continuation is not a prose paragraph', lintNote(shipped(SHIPPED(`\n- item\n  ${'c'.repeat(200)}\n  ${'d'.repeat(200)}`))), null)
-expect('long blockquote is not a prose paragraph', lintNote(shipped(SHIPPED(`\n> ${'q'.repeat(380)}`))), null)
-expect('long heading is not a prose paragraph', lintNote(shipped(SHIPPED(`\n### ${'h'.repeat(380)}`))), null)
-expect('paragraph cap applies to long form', lintNote({ ...shipped(SHIPPED(`\n${'x'.repeat(355)}`)), longForm: true }), 'paragraph is 355 chars > 350 char cap')
 
 // Link extraction ignores code.
 const links = hrefs('[a](../x.md#y) `[b](no.md)`\n\n```md\n[c](no2.md)\n```\n[d]: ./ref.md\n[e](#own)')

@@ -5,83 +5,109 @@ status: shipped
 # HELLO & protocol intersection
 
 Two peers finish the QUIC and TLS handshake knowing each other's identity, but not which protocols both speak.
-Each side sends a `HELLO` on its first unidirectional stream; every later stream and datagram opens with an unsigned varint protocol prefix ([unsigned varint](https://github.com/multiformats/unsigned-varint)) instead of a protocol string.
+Each sends one `HELLO` listing its protocol IDs and both intersect the two lists, so every later stream and datagram names its protocol with an unsigned varint prefix instead of a string.
 
 ## Motivation
 
-Every shard and every request gets its own stream, and each stream starts by naming its protocol.
+A stack that multiplexes protocols on one connection answers two questions: which protocols a peer speaks, and which protocol a given stream carries.
 
-libp2p does not have to wait for a reply: the initiator sends the protocol id and the first payload bytes together, and reads confirmation later ([multistream-select](https://github.com/multiformats/multistream-select)).
-What every stream still carries is the id, a UTF-8 path with an unsigned varint length, tens of bytes ahead of the payload.
+libp2p answers the first per connection with [Identify](https://github.com/libp2p/specs/blob/master/identify/README.md) and the second per stream with [multistream-select](https://github.com/multiformats/multistream-select).
+The initiator sends the protocol string with its first payload and reads the echo later: bytes, not a round trip.
 
-`ethp2p` assigns each protocol a fixed id in its registry, so the per-stream prefix is an unsigned varint.
-Each peer sends its own set once per connection, on its first unidirectional stream.
-A receiver intersects the set it receives with the one it sent, so the shared set is computed locally on both ends and never travels.
+For the consensus `Status` request that is `64 B` in each direction: `20 B` for `/multistream/1.0.0` and `44 B` for the protocol path, each with a length prefix and a newline.
+A receiver buffers a variable-length string before it can route the stream.
 
-The cost is one exchange at connection setup.
-The saving is the protocol string on every stream that follows.
+`ethp2p` assigns protocol IDs outside the connection, so the per-stream answer is a prefix of `1 B` for IDs below `128` and at most `5 B`, which a receiver routes on without allocating.
+`HELLO` is the per-connection answer: one message each way, after which both peers hold the shared set.
+
+Header bytes alone do not justify it: on a `128 KiB` shard (a `2 MiB` block at `k = 16`), `64 B` is under `0.1%` of the stream.
+Nor does learning a mismatch at setup, which Identify also provides.
+The case rests on the bounded header, and on admission seeing the shared set and a verified record before the connection is committed.
+
+The price is a wait at setup: a peer opens no application stream until the other side's `HELLO` has arrived and passed validation.
 
 ## Technical details
 
 ```text
-first uni stream (each way):
-  varint(0) || tlp_frame(type=1, Hello) || FIN   # <= 16 KiB
+first uni stream, each direction:
+  varint(0) || varint(1) || varint(len) || Hello || FIN
+
+message Hello {
+  repeated uint32 protocols = 1;  // ascending
+  optional bytes  enr       = 2;  // signed, <= 300 B
+}
+
+A lists {1,2,3}:  00 01 05 0a 03 01 02 03
+B lists {1,3,7}:  00 01 05 0a 03 01 03 07
+shared set on both sides: {1,3}
 ```
 
 ### One-shot exchange
 
-Both peers open protocol `0` on their first unidirectional stream and write a single `HELLO` frame before waiting on the other side, so the two messages cross in flight instead of taking turns.
+Each peer opens its first unidirectional stream, writes protocol ID `0` and one type-length-payload frame of type `1` holding `Hello`, then closes its send side.
+Neither waits for the other before writing, so the two messages cross in flight.
 
-The frame is capped at `16 KiB` before the decoder allocates anything, which bounds what a hostile peer can make a receiver buffer.
-
-Each side closes its send half after the write.
-The stream is then done: QUIC returns its credit when the peer consumes it and the stream closes.
-No control loop stays open, and no shutdown ordering is left for a later reader to get wrong.
+The stream is finished once read, and no control stream stays open for the life of the connection, which is why the shared set cannot change later.
+A receiver rejects a payload length above `16 KiB` before it allocates.
+The largest valid `HELLO`, `1,024` five-byte IDs and a `300 B` record, is about `5.3 KiB`.
 
 ### Encoding & validation
 
-`Hello` uses proto3 wire encoding: field `1` is a packed run of varints and field `2` the raw ENR bytes.
-Decoders skip unknown fields, so a later version can add metadata without changing the ALPN.
+`Hello` uses proto3 wire encoding; the prefix, frame type, and length are minimal [unsigned varints](https://github.com/multiformats/unsigned-varint) ([wire framing](../00-foundations/04-wire-and-outcomes.md)).
+A decoder accepts field `1` packed or unpacked and skips unknown fields, so a later version can add fields without a new ALPN.
 
-Field `1` holds up to `1,024` protocol ids, strictly ascending and 32 bits wide.
-Ids `0` and `19` are rejected.
-`0` is `HELLO` itself, and `19` is `0x13`, the first byte of every `multistream-select` header, which is how a receiver tells libp2p streams from native ones.
+IDs `0` and `19` never appear in the list: `0` is `HELLO` itself, and `19` is `0x13`, the first byte of a `multistream-select` header, which is how a receiver tells libp2p streams from native ones.
 
-Field `2` is optional: a signed [ENR](https://eips.ethereum.org/EIPS/eip-778) of at most `300 B`, carrying reachable QUIC endpoints and `ethp2p` capability bits.
+An attached [ENR](../00-foundations/05-enr.md) has to verify, and its peer ID has to equal the identity TLS 1.3 authenticated ([libp2p TLS](https://github.com/libp2p/specs/blob/master/tls/tls.md)).
+The record adds addresses and capability bits and never establishes identity.
 
-If an ENR is attached, its signature must verify and its peer id must equal the identity TLS 1.3 authenticated ([libp2p TLS](https://github.com/libp2p/specs/blob/master/tls/tls.md)).
-A record signed by another key closes the connection rather than being ignored.
-
-Malformed frames, unsorted or reserved ids, an invalid record, and trailing bytes close with `ControlViolation` (`22`).
-A peer that does not finish within `5 s` closes with `Timeout` (`4`).
+| Received | Connection closes with |
+| --- | --- |
+| First stream's prefix is not `0`, or its frame type is not `1` | `ControlViolation` (`22`) |
+| Length above `16 KiB`, truncated or malformed `Hello`, or any byte after the frame | `ControlViolation` (`22`) |
+| ID `0`, `19`, or above `2^32 - 1`; IDs not strictly ascending; more than `1,024` IDs | `ControlViolation` (`22`) |
+| ENR above `300 B`, failing verification, or signed by another identity | `ControlViolation` (`22`) |
+| No complete `HELLO` within `5 s` (the default deadline) | `Timeout` (`4`) |
+| Valid `HELLO` but an empty intersection, including an empty list | `NoSharedProtocols` (`24`) |
 
 ### Protocol intersection
 
-The id-to-protocol mapping is fixed by the registry and is not negotiated.
-Each side sends only its own ids and intersects the received list with the one it sent.
+Each peer intersects the list it received with the list it sent.
+Both lists are strictly ascending, so this is one merge pass, and intersection is commutative: both peers reach the same set whoever dialed, and no third message confirms it.
 
-Intersection is commutative, so both peers compute the same shared set, deterministically and symmetrically: the result does not depend on who dialed, and no third message confirms it.
+A direction-split (`ethp2p_0d`) connection has no native bidirectional streams, so a peer leaves the protocols that need them out of its list; the sender applies this filter, because `HELLO` carries no direction field.
 
-Direction-split (`ethp2p_0d`) connections omit protocols that need native bidirectional streams, because `HELLO` sends raw ids with no direction metadata.
+The intersection is an upper bound, not a promise.
+A peer that stops serving a protocol drops it locally without telling the other side, which learns of it from stream resets: `UnsupportedProtocol` if the drop came before the connection was admitted, `Closing` after.
 
-Closing a local registration removes its id from later `HELLO` exchanges and tears down the routes it already holds.
-An empty intersection closes with `NoSharedProtocols` (`24`) before application admission or duplicate tie-breaking runs.
+Admission then sees the shared set and the record; duplicate tie-breaking and the libp2p handoff follow ([connection lifecycle](04-connection-lifecycle.md)).
 
 ## Limits & caveats
 
-The active set is fixed for the connection's lifetime, so adding a protocol needs a new connection.
+`HELLO` carries IDs, not names.
+Only `0`, `1`, and `19` are fixed globally, so two deployments that assign one ID to different protocols intersect successfully and fail later, inside the protocol.
 
-`HELLO` advertises ids only: no versions, no capability flags, no direction.
-A protocol that needs richer negotiation carries it in its own first frame.
+The shared set is fixed for the connection.
+A protocol added later needs a new connection, and an updated ENR reaches a peer only on the next `HELLO`.
+`HELLO` has no versions, capability flags, or direction; a protocol that needs them uses its own first frame.
 
-An attached ENR is advisory addressing.
-A record that goes stale mid-connection cannot be refreshed in place, and identity stays whatever TLS authenticated.
+How long the setup wait lasts depends on when the listener first sends, which the protocol leaves open.
+Neither side of the trade is measured: not the setup wait, and not the bytes saved, which scale with streams opened per connection.
 
-We have not measured the saving in wall-clock terms.
-It is header bytes per stream, not a round trip, so the case rests on the number of streams a node opens, which this note does not measure.
+## Upcoming work
+
+Two measurements would settle the trade: time from handshake completion to the first application stream on a fresh connection, and streams opened per connection per slot.
+If the wait is a visible share of first-shard latency, the alternative is to open streams against the local list at once and keep `HELLO` for admission and the record.
 
 ## Implementation notes
 
-`hello.go`, `conn.go`, `peer.go`, and `stack.go` implement `HELLO` via hand-coded `protowire` (`HelloTimeout = 5 s`).
+`hello.go` holds the encoder, decoder, and intersection, and is the source of truth for the bytes above: there is no schema file.
+`conn.go` runs the exchange before admission and filters the shared set again at commit; `HelloTimeout` (`5 s` default) is set in `stack.go`.
 
-`Stack.Register` and `Stack.RegisterBidi` freeze once `Accept`, `Serve`, or `Dial` begins; `Stack.RegisterBidi` excludes bidi-required protocols from `HELLO` on `ProfileDirection` (`ethp2p_0d`) connections, and `Registration.Close()` stops advertising closed protocols in future `HELLO` exchanges while closing existing routes.
+`Stack.Register` and `Stack.RegisterBidi` freeze once `Accept`, `Serve`, or `Dial` begins.
+`RegisterBidi` protocols are left out of `HELLO` on `ProfileDirection` (`ethp2p_0d`) connections, and `Registration.Close()` closes existing routes and drops the ID from later exchanges.
+
+`stack_test.go` covers unknown fields and the failure table, except an over-length frame, an ID above `2^32 - 1`, an oversize ENR, and an empty list.
+
+The reference listener sends `HELLO` only after the dialer's `Finished` arrives, so the dialer waits about one round trip beyond its own handshake (derived, not measured).
+`go-libp2p` `v0.51.0` also waits for Identify before its host opens a stream, so the baseline has a setup wait too.

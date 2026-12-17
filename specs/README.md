@@ -1,9 +1,11 @@
 # ethp2p engineering notes
 
 `ethp2p` is a QUIC-native peer-to-peer networking stack purpose-built for Ethereum.
-This directory holds 27 succinct, protocol-focused engineering notes (`20` `shipped`, `7` `proposal`) organized in stack order from foundations through PQAI (Post-Quantum & AI) roadmap work.
+This directory holds 27 engineering notes (`20` `shipped`, `7` `proposal`) organized in stack order from foundations through PQAI (Post-Quantum & AI) roadmap work.
 
 House rules live in [AGENTS.md](AGENTS.md); all documents are dedicated to the public domain under CC0 1.0 ([LICENSE](LICENSE)).
+The [approved outline](OUTLINE.md) sets the scope and placement of notes in the website’s two-column tree.
+The index below lists the current notes.
 
 ## Foundations (`5/5` shipped)
 

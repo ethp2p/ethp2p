@@ -115,11 +115,3 @@ export const TREE: GroupDef[] = [
     leaves: [Q('roadmap', 'Classical → PQAI threat & roadmap', 'proposal', '01-roadmap.md', 'pqai')],
   },
 ]
-
-/** Exempt from src/lint.ts's length caps only: the benchmark receipts (tables) and the PQAI
- *  transition table. Anatomy, quarantine and every other rule still apply to them. */
-export const LONG_FORM = new Set([
-  'specs/07-benchmarks/01-shadow-and-simnet.md',
-  'specs/07-benchmarks/02-fault-gates-and-churn.md',
-  'specs/08-pqai/01-roadmap.md',
-])
